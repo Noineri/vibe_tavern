@@ -341,16 +341,17 @@ What never travels: this device's provider logins and its mobile access token, t
   When later turns diverge after different responses, each continuation keeps the response it followed.
   If the shared tree cannot be verified or settings or other data cannot safely be combined, **Keep both** keeps separate chats instead.
 
-A restore is prepared while the app runs and applied at the next start, so once you confirm it the app closes by itself.
+A replace is prepared while the app runs and applied at the next start, so once you confirm it the app closes by itself.
 On Android and in a Docker container with the shipped restart policy it comes back by itself, and the page you confirmed the restore on reloads when the server is ready.
 On a computer, start Vibe Tavern again by hand.
+A merge applies right away: the interface is blocked while it runs, nothing is restarted, and the page comes back by itself with the result.
 The app also saves a copy of the database, themes, skills, and character and persona avatars (thumbnails and originals) once a day at startup and keeps the last few.
 These copies include API keys, but not other media or prompt traces.
 Restoring one leaves other media in place; automatic copies from older versions restore only what their archive label lists.
 Nothing is cleaned up automatically.
 If a start has to be refused — a restore could not be completed or undone — Vibe Tavern opens a recovery screen instead, which offers the backups already in the `backups` folder.
 When the restore's note is damaged and Vibe Tavern cannot tell whether the replacement of the data began, the same screen also offers to start anyway — after a confirmation — and the Data section then asks you to check your data.
-The restore you prepared and its result are shown on the same **Settings → Data** page after the restart.
+The replace you prepared and its result are shown on the same **Settings → Data** page after the restart; a merge's result is shown there as soon as it lands.
 
 ---
 

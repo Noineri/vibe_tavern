@@ -975,3 +975,34 @@ Corollaries kept where the new walk does not touch them:
 **Evidence:** `services/api/test/openrouter-cache-window-estimator.test.ts` (each rule pinned with the removal that would fail it — the empty-band, ride-along and contradiction tests), `scripts/validate-cache-window-estimator.ts` and its test (the held-out validation, including the rarely-under-a-minute curve), `services/api/test/openrouter-cache-observation-learner.test.ts` (the bands and the pool key the walk reads).
 
 **Revisit trigger:** real observations gathered (re-threshold via the validation command's database path); the learner's band edges changed; a real pool shown to promise across a hole its data does not cover (the trade-off's case, named so the owner can overrule the agent's reading); step 5's display needing a window shape the walk cannot express.
+
+## AD-036: A Merge Applies While the Server Runs; Only a Replace Restarts
+
+**Context:** Until BR-13 both restore modes ended the same way: a marker under `backups/`, an exit with the restart request code, and the swap at the next start. The owner's order of 2026-12-16: a merge must apply without a restart, above all for chats synchronized from another device. A merge adds rows and files beside what the installation already holds — it never replaces the live database file — so the restart bought one safety only: that no write could overtake the prepared copy.
+
+**Options considered:**
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Keep the exit for both modes | One path for every restore: stage, exit, swap at the next start | Merging a chat's history costs a restart — on a phone the launcher restarting the server and the page coming back from scratch |
+| Swap the merged database file under the running server | Write the merged copy, then rename it over the live file | Open connections keep the old file, the WAL sidecars belong to it, and every holder of the old data in memory goes on reading what was replaced |
+| **Write the merge into the live database and apply the files right after, with the interface blocked while it runs** | One transaction with `BEGIN IMMEDIATE` before the classification reads; the restore hold's `applying` state answers every write with a named `503`; the busy answer refuses the merge with a named `409` before any long work and again right before the write; a library-changed signal drops what the server keeps in memory | A file operation that fails after the commit cannot unwind the database — it is recorded by name on the outcome, and the restore point stays where a replace can use it |
+
+**Decision:** A merge applies to the working installation while the server runs (`applyLiveMergeRestore`, `services/api/src/domain/backup/live-merge-restore.ts`); a replace keeps its staging and its restart, because it swaps the whole installation and a live database file cannot be replaced under a running server.
+- The engine writes its one transaction into the live database itself (`writeIntoLiveDatabase`, BR-13a); a refused merge rolls the file back to exactly what it was, and the journal mode stays WAL.
+- The hold's fourth state, `applying`, refuses every data-changing request with `503` `restore_merge_in_progress` for the length of the apply; reads and the backup routes still answer.
+- The busy answer (`services/api/src/server/server-busy.ts`) reads six registries of in-flight writes: a generation or a run that started during the validation refuses the merge with `409` `merge_while_busy` before anything is written.
+- The start-up hook's file appliers apply the media and file operations at once, without a marker; live content an operation overwrites moves aside into `backups/replaced-<timestamp>/`, never deleted.
+- The server drops what it keeps in memory about the library when the merge lands (`services/api/src/domain/library-changed.ts`); a guard test fails when a listed holder does not subscribe.
+- The page is blocked while the merge runs and comes back by itself with the outcome; the route answers `{ restartRequired: false }`.
+
+**Rationale:**
+- The owner's convenience: a merge is the ordinary way to bring a chat's history over from another device, and a restart is the most expensive thing a self-hosted app can ask of a phone.
+- The replace's freshness pass — the second pass it runs when a write overtook its copy — has no counterpart here: with no copy, no write can overtake the merge, and the transaction's write lock serializes whatever arrives.
+- The staging gate the merge borrows completes its run as `applied`, so a landed merge never passes through `staged` and arms no lift timer.
+
+**Trade-off:** A file operation that fails after the commit leaves the database merged with a file not in place; the outcome names the file, and the overwritten content is in the prior-install folder and the restore point. A replace still restarts — a whole-installation swap has no live form. The engine keeps its copy destination — a `VACUUM INTO` copy of the current database — though no restore path has used it since the live merge; it is the supervisor's step that kept it, offered to the owner for her veto.
+
+**Evidence:** `services/api/test/backup-merge-apply-live.test.ts` and `backup-merge-apply.test.ts` (the live destination), `restore-hold.test.ts` and `restore-hold-middleware.test.ts` (the `503`), `server-busy.test.ts` (the `409`), `live-merge-restore.test.ts`, `live-merge-ops.test.ts` and `merge-file-swap.test.ts` (the staged merge's guarantees kept in the live form), `restore-stage-completion.test.ts`, `library-changed.test.ts` and `library-changed-guard.test.ts`, and the Data section's `data-settings-section-live-merge.test.tsx` and `restore-return-mark.test.tsx` (the blocked state, the reload with the outcome).
+
+**Revisit trigger:** a restore mode that must replace the live database file itself; an in-flight writer the busy answer cannot see; a holder of merged content found after a merge.

@@ -22,7 +22,8 @@ Vibe Tavern for Android is one native ARM64 launcher APK for Android 10 and late
 
 The start button changes to **Stop Server** while Vibe Tavern owns the running server. Stop it there or with the notification action. The browser interface is separate from the launcher, so your browser keeps its usual keyboard, downloads, cookies, and rendering behavior.
 
-After you confirm a restore in **Settings → Data**, the server restarts by itself: the launcher shows it starting, and the browser page comes back when the server is ready.
+After you confirm a replace in **Settings → Data**, the server restarts by itself: the launcher shows it starting, and the browser page comes back when the server is ready.
+A merge restarts nothing: it runs in the application itself, the page is blocked while it lasts and comes back by itself with the result.
 A server stopped by hand stays stopped until you tap **Start Server** again.
 
 ## Keeping the server responsive
@@ -114,7 +115,7 @@ Until it is fixed, the [npm package in Termux](#alternative-the-npm-package-in-t
 
 ### The server stopped and the notification says it asked to restart twice
 
-A restore asks the server to restart once, and the launcher does it by itself.
+A replace asks the server to restart once, and the launcher does it by itself; a merge never asks.
 This notification means the server asked again before it was ready, so the launcher stopped it instead of restarting in a loop; the server log says `server asked to restart again before it was ready`.
 Copy the server log with **Copy server log** and attach it to a [GitHub issue](https://github.com/Noineri/vibe_tavern/issues), then tap **Start Server**.
 The notification goes away when the server is started again.

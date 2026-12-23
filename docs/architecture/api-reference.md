@@ -1851,14 +1851,15 @@ Get the default system prompt for an AI Assistant mode (used by the Settings pro
 ## Backups, restore and storage usage
 
 The backup and storage routes serve the Data section of the settings modal; `apps/web/src/api/backup-api.ts` is its web client.
-How the archive, the restore swap at the next start and the merge work is in [Backend Architecture](./backend.md#backups-restore-and-merge).
+How the archive, the restore swap at the next start and the live merge work is in [Backend Architecture](./backend.md#backups-restore-and-merge).
 Routes: `services/api/src/api/routes/backup.ts` and `services/api/src/api/routes/storage.ts`; the wire shapes are declared once in `services/api/src/api/contract/backup-api.ts` and `services/api/src/api/contract/storage-api.ts`, the request schemas (`backupCreateRequestSchema`, `backupRestoreRequestSchema`, `storageTraceCleanupScopeSchema`, …) in `packages/api-contracts/src/schemas/backup-schema.ts` and `packages/api-contracts/src/schemas/storage-schema.ts`.
 Every response carries `Cache-Control: no-store` — an archive can hold API keys, so a browser cache is no place for it.
 Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
 These are ordinary authenticated routes of the real app: every authorized device gets the same answers on all of them, and none carries a direct-local gate (RV-0); `services/api/test/backup-storage-access.test.ts` pins each route for the app's own device and for a token-bearing remote device (RV-17a).
-A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — with `RESTART_REQUESTED_EXIT_CODE` (75), the restart request a supervisor reads (`services/api/src/domain/update/update-orchestrator.ts`): the Android launcher starts the server again once, a container with a restart policy comes back, and the standalone desktop build is started again by hand.
+A completed replace staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — with `RESTART_REQUESTED_EXIT_CODE` (75), the restart request a supervisor reads (`services/api/src/domain/update/update-orchestrator.ts`): the Android launcher starts the server again once, a container with a restart policy comes back, and the standalone desktop build is started again by hand.
 The swap happens at the next start.
-While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6) — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status, the progress and the archives list still answer.
+A merge does not stage and does not exit: it applies to the working installation while the server runs (BR-13, `POST /api/backup/restore` below).
+While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6), and while a live merge applies, with the named `503` `restore_merge_in_progress` — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status, the progress and the archives list still answer.
 A refused staging never exits: the server keeps serving so another archive can be picked.
 The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
 
@@ -1938,8 +1939,10 @@ After a success the extracted set stays staged for the restore; after a refusal 
 
 ### `POST /api/backup/restore`
 
-Stages a restore of a validated upload; nothing live is written — the restore point, the marker and the staged set land under `backups/`, and the swap is the next start's first step.
-`mode: "replace"` stages the replace swap; `mode: "merge"` stages the merged database plus its media operations.
+Applies a restore of a validated upload.
+`mode: "replace"` stages the replace swap: nothing live is written — the restore point, the marker and the staged set land under `backups/`, and the swap is the next start's first step.
+`mode: "merge"` applies the merge to the working installation at once (BR-13): the rows in one transaction, the files right after, the outcome recorded — no marker, no exit.
+A merge is refused with `409` `merge_while_busy` while a generation or a run is in flight — before any long work, and again right before the write.
 
 **Body:**
 
@@ -1949,13 +1952,14 @@ Stages a restore of a validated upload; nothing live is written — the restore 
 
 `conflictPolicy` (`"keep-current"` | `"take-backup"` | `"keep-both"`) is the ONE choice for every conflict: required for a merge, and refused on a replace instead of being silently dropped.
 
-**Response:** `200 { restartRequired: true }` — then the process stops serving and exits with the restart request code (75); the client shows a non-dismissable restart notice and reloads when the restored server answers.
+**Response:** `200 { restartRequired: true }` for a replace — then the process stops serving and exits with the restart request code (75); the client shows a non-dismissable restart notice and reloads when the restored server answers.
+`200 { restartRequired: false }` for a merge — the server keeps serving, the outcome is already recorded (`GET /api/backup/restore/status`), and the client marks the return and reloads onto it.
 
-**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging at a time, whichever stager runs) and `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied; nothing was staged).
+**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging or one live merge at a time, whichever stager runs), `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6) and `merge_while_busy` (a generation or a run is in progress); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied — nothing was staged, and on a live merge the working database is exactly as it was).
 
 ### `GET /api/backup/restore/status`
 
-The recorded outcome of the last swap — what the start-up hook wrote to `backups/restore-result.json` — read after a restart to say how the restore went.
+The recorded outcome of the last restore — what the start-up hook wrote to `backups/restore-result.json` at the swap, or a live merge wrote as soon as it landed — read after a restart, or at once after a merge, to say how the restore went.
 
 **Response:** `null` when no outcome is recorded (no swap has ever run, or the file is unreadable), otherwise `PendingRestoreResult`:
 
@@ -1978,16 +1982,17 @@ The recorded outcome of the last swap — what the start-up hook wrote to `backu
 - `mode` — `"replace"` or `"merge"`; `null` when the outcome was recorded before the marker's mode could be read.
 - `restorePoint` — the restore point's file name in `backups/`; `null` for an emergency staging whose current state could not be archived — a restore staged on a healthy server from the archives list has one too (RV-4).
 - `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, a marker refusal such as `corrupt_marker` / `unsupported_marker_version`, or `damaged_marker_start_anyway` — the user's confirmed start over a damaged marker, OF-6).
-- `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved.
-- `appliedCount` — how many items were swapped into place; files moved aside are not counted.
-- `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons the staged result may differ from the preview; the Data section renders its count lines from it.
-- `libraryChangedAfterCopy` — `true` when a write overtook the staging's snapshot (RV-6); the outcome notice says the result may differ from the preview.
+- `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved — on a live merge, set only when a file operation moved live content aside.
+- `appliedCount` — how many items were swapped into place; files moved aside are not counted — on a live merge, 1 for the database transaction plus the operations that landed.
+- `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons a staged result may differ from the preview; a live merge records no drift reason (it has no copy to overtake); the Data section renders its count lines from it.
+- `failedFiles` — on an applied live merge, present only when a file operation did not land: an array of `{ name, reason }`; the rows are merged, and the restore point stays where a replace can use it.
+- `libraryChangedAfterCopy` — `true` when a write overtook a replace staging's snapshot (RV-6); the outcome notice says the result may differ from the preview. A live merge never carries it.
 - A start that set a damaged marker aside (RV-3b) answers the same `failed` shape with the marker's refusal code, its `detail` naming the set-aside file, and `mode` and `nonce` `null` — the marker could not be read.
 
 ### `GET /api/backup/restore/progress`
 
 What a restore preparation is doing right now, for every device the status route answers (OF-13).
-A preparation is the validation of an uploaded archive for its preview, or a staging: a replace or a merge from an upload, a restore from the archives list, the recovery screen's staging.
+A preparation is the validation of an uploaded archive for its preview, a staging, or a live merge: a replace from an upload, a live merge from an upload, a restore from the archives list, the recovery screen's staging.
 The record lives in memory alone, in one module (`services/api/src/domain/backup/restore-progress.ts`); it is never stored on disk, and after the restart the recorded outcome stays the truth.
 The waiting pages poll this route every second, the loading page's own interval, and derive no step, no order and no state from anything else.
 
@@ -2003,33 +2008,35 @@ While a preparation runs, `active` is true and the facts ride:
   "phase": "staging",
   "elapsedMs": 754000,
   "steps": [
-    { "step": "extract", "state": "done", "repeated": false, "share": null },
-    { "step": "checks", "state": "done", "repeated": false, "share": null },
-    { "step": "database", "state": "done", "repeated": false, "share": null },
-    { "step": "merge-analysis", "state": "done", "repeated": false, "share": null },
-    { "step": "merge", "state": "running", "repeated": false, "share": null },
-    { "step": "restore-point", "state": "waiting", "repeated": false, "share": null }
+    { "step": "extract", "state": "done", "share": null },
+    { "step": "checks", "state": "done", "share": null },
+    { "step": "database", "state": "done", "share": null },
+    { "step": "merge-analysis", "state": "done", "share": null },
+    { "step": "restore-point", "state": "running", "share": { "done": 412, "total": 980 } },
+    { "step": "retention", "state": "waiting", "share": null },
+    { "step": "merge", "state": "waiting", "share": null },
+    { "step": "media-ops", "state": "waiting", "share": null }
   ]
 }
 ```
 
-- `operation` — `upload` (the preview validation and both stagings from an upload), `archive-list` or `recovery`.
+- `operation` — `upload` (the preview validation, the replace staging and the live merge from an upload), `archive-list` or `recovery`.
 - `mode` — `replace` or `merge`; `null` while only the preview's validation runs, because nothing is confirmed yet: the page then shows the time and the steps alone and promises nothing about closing the page or the application.
 - `phase` — `validating` (the validator's checks over the archive) or `staging` (everything after them).
 - `elapsedMs` — milliseconds since the operation began, read from the server's clock at every answer; the page moves the time between two answers and sets it right by each.
 - `steps` — the list the server declared for THIS operation and mode, in the order the code runs it.
 - `steps[].state` — `done`, `running` or `waiting`, derived from one running mark; exactly one entry is running.
-- `steps[].repeated` — `true` on a running entry that is on its second pass, the retake a write that overtook the copy forces (RV-6).
 - `steps[].share` — `{ done, total }` on the running entry only, while the step's own loop counts: the zip extraction's file entries, the manifest checksums' entries, the restore point's packed entries; the numbers are read from the loop, never estimated.
 
 The declared lists:
 
 - the preview validation — `extract`, `checks`, `database`, `merge-analysis`;
 - a replace from an upload, and a restore from the archives list — `extract`, `checks`, `database`, `restore-point`, `retention`, `marker` (a replace validates without the merge analysis);
-- a merge from an upload — `extract`, `checks`, `database`, `merge-analysis`, `merge`, `merged-file`, `media-ops`, `restore-point`, `retention`, `marker`;
+- a live merge from an upload — `extract`, `checks`, `database`, `merge-analysis`, `restore-point`, `retention`, `merge`, `media-ops`;
 - the recovery staging — `extract`, `checks`, `database`, `marker` (no restore point and no retention can be made there).
 
-From the completed staging to the exit the route answers `{ "active": false, "staged": true, "operation": null, "mode": null, "phase": null, "elapsedMs": null, "steps": [] }` for the whole exit grace: the preparation is done and the process is about to exit, and a page that did not confirm the restore learns the completion from it.
+From a completed replace staging to the exit the route answers `{ "active": false, "staged": true, "operation": null, "mode": null, "phase": null, "elapsedMs": null, "steps": [] }` for the whole exit grace: the preparation is done and the process is about to exit, and a page that did not confirm the restore learns the completion from it.
+A live merge ends with the inactive snapshot: a page that did not confirm it reads the outcome record once and reloads onto it when it changed.
 A read like the status route, so the staged hold never refuses it (`services/api/test/restore-hold-middleware.test.ts`); its access is pinned beside the status route's (`services/api/test/backup-storage-access.test.ts`).
 
 ### `GET /api/backup/archives`

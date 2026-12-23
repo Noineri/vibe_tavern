@@ -242,11 +242,12 @@ The checks are advisory — missing files produce warnings in the log. If a late
 
 ### Restore and restart
 
-A confirmed restore is staged while the server runs and applied at the next start.
-The process then exits with code 75 — its restart request, `RESTART_REQUESTED_EXIT_CODE` in `services/api/src/domain/update/update-orchestrator.ts` — and never starts itself again (AD-011).
-The standalone Windows build has no supervisor, so after a restore the executable is started again by hand.
+A confirmed replace is staged while the server runs and applied at the next start.
+A merge is not: it applies while the server runs, blocks the interface for its duration, and restarts nothing on any channel.
+After a replace the process exits with code 75 — its restart request, `RESTART_REQUESTED_EXIT_CODE` in `services/api/src/domain/update/update-orchestrator.ts` — and never starts itself again (AD-011).
+The standalone Windows build has no supervisor, so after a replace the executable is started again by hand.
 Where a supervisor exists it reads that one code: the Android launcher starts the server again once, and a container with the shipped `restart: unless-stopped` policy comes back on any exit.
-The open page waits for the server and reloads by itself.
+The open page waits for the server and reloads by itself; after a merge it reloads onto the recorded outcome with no wait.
 
 ## Troubleshooting
 

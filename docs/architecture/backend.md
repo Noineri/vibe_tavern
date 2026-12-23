@@ -68,7 +68,7 @@ Both entry points delegate to `server-runtime.ts:startServerRuntime()`, which us
 **Phase 2 — Background initialization** (~2–7s, port already bound):
 5. Data directories are created (`dataDir`, `assetsDir`, every `extraDataDirs` entry, `logsDir`)
 6. `runStartupFileChecks()` — verify runtime files exist (data/asset directories, DB or "will be created", migrations, tokenizers, prompt assets, web bundle or embedded files)
-7. `swapPendingRestoreBeforeStore()` — a staged restore swaps the DB and the included data paths BEFORE any connection to the old database exists: a replace, or a merge — which swaps in the merged database and then applies its media operations (BR-6, BR-8; [Backups, Restore and Merge](#backups-restore-and-merge))
+7. `swapPendingRestoreBeforeStore()` — a staged replace swaps the DB and the included data paths BEFORE any connection to the old database exists (BR-6, BR-8; [Backups, Restore and Merge](#backups-restore-and-merge)); a merge marker written by an older build swaps in the merged database and then applies its media operations — since BR-13 a merge applies while the server runs and writes no marker
 8. The storage reconcile gate `ensureStorageReconcileRestorePoint()` (`storage-reconcile-gate.ts`) — before the reconcile pass could write its first byte, a complete restore-point archive is written and validated into `backups/` (or reused, or not needed on a fresh/already-reconciled install); a **denied** gate refuses the start: a typed `StartupRefusedError` is thrown and nothing is opened or changed (AD-033)
 9. `createRuntimeStore()` → `createStoreContainer()` → `createDb()` (SQLite + migrations); on an approved gate the store open carries `{ storageReconcile: { dataDir } }` so the reconcile pass runs inside `createDb`'s boot passes
 10. Seed data (default persona, default preset, UI settings defaults)
@@ -1057,17 +1057,35 @@ Each root entity of the backup is counted `new` (only in the backup), `identical
 Roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
 User themes and file-backed skills take part in the same comparison (RV-9, `merge-file-plan.ts` and `merge-file-inventory.ts`): the `themes/` folder and the skill folders of the coauthor, the experience copilot, the agent script and the agent sidechat are compared file by file — new, identical or conflicting — and the single conflict choice decides them together with the entities.
 
-**4. Staging.** `stageReplaceRestore` (`restore-service.ts`) and `stageMergeRestore` (`merge-restore-staging.ts`) write nothing live while the server runs — only inside the excluded `backups/` tree:
+**4. Staging.** `stageReplaceRestore` (`restore-service.ts`) writes nothing live while the server runs — only inside the excluded `backups/` tree:
 1. The archive is validated in full again: a refused archive must never cost a restore point.
 2. The restore point — `backups/pre-restore-<timestamp>.vtbackup`, the complete current state with secrets and traces included, because it exists to lose nothing — is written inside the staging tree, verified by the same validator in place, and only then renamed to its final name.
 3. Retention keeps the newest `RESTORE_POINT_KEEP_COUNT` (3) restore points; the only files it deletes are files directly in `backups/` matching the restore-point pattern, and never the one a live pending-restore marker names (RV-3: that file is the swap's rollback fallback).
 4. The marker `backups/pending-restore.json` is written last, under a `.tmp-` name and then renamed — a marker without a verified restore point would send the next start into a swap it could not roll back.
 
-A merge builds two more things before the restore point: the merged database (below), which becomes the marker's only staged item, and the list of media operations the next start applies.
-One staging runs at a time under one hold (`restore-hold.ts`): a staging begun while another is in flight is a `409` `staging_in_progress`, and one begun while a completed staging still awaits the exit is a `409` `restore_already_staged` — a live marker is never replaced and its material is never overtaken (RV-6).
-While a completed staging holds the exit grace, the restore-hold middleware refuses data-changing requests with a named `503`, so no write can land after the snapshot the next start will swap in.
+A merge does not stage: it applies to the working installation while the server runs (the next block).
+One staging runs at a time under one hold (`restore-hold.ts`): a staging begun while another is in flight, or while a live merge applies, is a `409` `staging_in_progress`, and one begun while a completed staging still awaits the exit is a `409` `restore_already_staged` — a live marker is never replaced and its material is never overtaken (RV-6).
+While a completed staging holds the exit grace, the restore-hold middleware refuses data-changing requests with a named `503` `restore_staged_awaiting_restart`, so no write can land after the snapshot the next start will swap in.
 
-**5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first.
+**The live merge.** A confirmed merge lands in the working installation while the server runs (`applyLiveMergeRestore`, `services/api/src/domain/backup/live-merge-restore.ts`, BR-13 — the owner's decision of 2026-12-16: a merge applies without a restart, and the interface is blocked while it runs).
+No marker is written and nothing exits; a replace keeps its restart above.
+The order:
+1. The validation with the merge analysis runs under the hold's `preparing` state: the server serves normally.
+   The schema-upgraded snapshot copy is kept for the engine (`keepMergeCopy`) — the analysis has already brought the staged tree to the current shape, and a second pass over it would fill nothing.
+2. The hold passes to `applying` (`beginRestoreApply`): from here every data-changing request is refused with the named `503` `restore_merge_in_progress` (`services/api/src/server/restore-hold-middleware.ts`); reads, the health check and the backup routes still answer.
+3. The server's busy answer is read again (`services/api/src/server/server-busy.ts`): a generation or a run that started during the validation refuses the merge with `409` `merge_while_busy`, before anything is written.
+   The adapter reads the same answer first, before any long work: a run would go on writing from state older than the merge.
+4. The restore point is written and verified through the one writer, and retention runs — before anything reaches the working database.
+5. The engine writes into the working database itself (`writeIntoLiveDatabase`, below): one transaction covers the classification reads and the writes, and a refusal rolls the file back to exactly what it was (`merge_apply_failed`).
+6. The media and file operations are derived against the staged tree and applied at once by the start-up hook's own appliers, reached without a marker (`services/api/src/server/live-merge-ops.ts`).
+   Live content an operation overwrites moves aside into a `backups/replaced-<timestamp>/` folder, never deleted.
+   A failed operation is recorded by name on the outcome (`failedFiles`): the rows are already merged, and the database is never unwound for a file.
+7. The library-changed signal fires ([What the server keeps in memory](#what-the-server-keeps-in-memory-about-the-library)): every holder of merged content drops what it holds while writes are still refused, so no request reads a stale holder after the release.
+8. The accounting and the outcome are written through `writeResultBestEffort`, awaited before the route answers.
+   The staging gate completes the run as `applied` — the hold never passes through `staged` — and the merge's `finally` releases it to `idle` whichever way the run ended; the progress record ends with it.
+
+**5. The exit.** Only after a completed replace staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first.
+A merge never exits: its route answers `{ restartRequired: false }` on a serving server, and the Data section reloads itself onto the recorded outcome.
 The process exits with `RESTART_REQUESTED_EXIT_CODE` (75) — the restart request — and never starts itself again (AD-011): the Android launcher reads that code and starts the server once more on the same thread, a container with the shipped `restart: unless-stopped` policy comes back on any exit, and the standalone desktop build waits to be started by hand.
 A refused staging never exits — the server keeps serving so another archive can be picked.
 
@@ -1084,8 +1102,9 @@ With no marker it is a no-op.
 - A replace also moves aside local files within its declared scope that the archive does not carry, never deleting them.
   A `db-only` archive swaps only the database; a `db-and-files` copy adds the file-only roots; a `db-files-and-avatars` copy also applies journaled portrait-file moves, matched to the current folder by owner ID.
   Partial portrait moves never replace a whole character or persona directory and leave galleries and other media in place.
-- A merge swaps the merged database and applies its media operations (`services/api/src/server/pending-merge-media.ts`): the character folders, persona folders and flat `assets/` files of the entities that arrived, a re-identified character's folder landing under its new name with its identity file (`.vt-storage-id`) already rewritten in the staged tree.
+- A merge marker written by an older build swaps the merged database and applies its media operations (`services/api/src/server/pending-merge-media.ts`): the character folders, persona folders and flat `assets/` files of the entities that arrived, a re-identified character's folder landing under its new name with its identity file (`.vt-storage-id`) already rewritten in the staged tree.
   A merge never moves aside the files it did not bring — it touches only its own items.
+  Since BR-13 a merge applies live and writes no marker; the hook keeps this path for the markers that already exist.
 - The database's `-wal`/`-shm` sidecars travel with the database file, and a stale sidecar left by a crashed pass is moved aside before the new database lands.
 - The journal in the marker records each completed move, but each item's state is derived from file existence, so a crash at any point leaves a state the next start brings to exactly one whole state — resumed forward, or rolled back.
 - On a failure the journal is replayed in reverse; where a rename back fails, the item is restored from the restore point.
@@ -1096,12 +1115,13 @@ With no marker it is a no-op.
 
 The outcome is always written to `<dataDir>/backups/restore-result.json` (`services/api/src/server/restore-result.ts`) — `applied`, `rolled-back` or `failed`, with its reason — which `GET /api/backup/restore/status` and the recovery status serve; the hook never throws into the boot sequence.
 After a successful swap the `replaced-<timestamp>/` folder stays where it is.
-An applied merge outcome carries its accounting (`mergeAccounting`, `merge-accounting.ts`, RV-11): how many entities were inserted, overwritten or kept as a second copy, which files moved, what was skipped and why, and the dependents that arrived with a promoted parent — the numbers the Data section shows after the restart.
-A staging whose copy was overtaken by a later write carries that fact on its record (`library_changed_after_copy`, and the merge's own drift reasons on its accounting), so the outcome notice can say the result may differ from the preview — a stale result is never applied without a word.
+An applied merge outcome carries its accounting (`mergeAccounting`, `merge-accounting.ts`, RV-11): how many entities were inserted, overwritten or kept as a second copy, which files moved, what was skipped and why, and the dependents that arrived with a promoted parent — the numbers the Data section shows at once after a live merge, and after the restart for a marker the hook applied.
+A replace staging whose copy was overtaken by a later write carries that fact on its record (`library_changed_after_copy`), so the outcome notice can say the result may differ from the preview — a stale result is never applied without a word.
+A live merge has no copy to overtake and records neither that fact nor a drift reason.
 
 ### The merge
 
-`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-statements.ts`, `merge-apply-insert.ts`, `merge-apply-skip-pass.ts`, `merge-apply-dependents.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a `VACUUM INTO` copy of the current database; the copy is what the next start swaps in, and the live database is only read.
+`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-result.ts`, `merge-apply-statements.ts`, `merge-apply-insert.ts`, `merge-apply-skip-pass.ts`, `merge-apply-dependents.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a destination it is told: the working database itself when the caller names the live destination (`writeIntoLiveDatabase`, BR-13a) — the only caller today, the live merge — or, by default, a `VACUUM INTO` copy of the current database, the engine's shape before BR-13, which no restore path uses now.
 The user makes ONE conflict choice, and it applies to every conflict per root entity:
 
 | Policy | Entities only in the backup | A conflicting entity |
@@ -1122,8 +1142,9 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 - Dependents are accounted for before a parent is replaced or re-identified (RV-8, `merge-apply-dependents.ts`): identical traces and agent threads that already exist on the current side are promoted to follow the copy that stays, arriving dependents are reattached to their exact copies, and a dependent that cannot be resolved is counted as lost — never given a guessed substitute.
   The replaced chats' traces are captured into a temporary table and read back in batches of 500, so a large merge never holds them all at once.
 - Every discriminator the inventory declares for a junction comes from its domain constant — the regex links carry `preset` and `character`, the TTS and image-generation links their own kinds — so a `keep-both` rewrite matches the value the rows really hold.
-- User themes and file-backed skills follow the same three policies (RV-9, RV-10): their planned operations ride the marker as `fileOps` and are applied with the merged database by the same move-aside-then-in primitive; `keep-both` lands a differing file beside the current one under a fresh name (`-2`, `-3`), and a file the archive does not carry is never moved aside.
-- The write phase is one transaction with deferred foreign keys: a reference nobody rewrote fails at commit, the merge refuses with `merge_apply_failed`, and its copy is removed — never half-installed.
+- User themes and file-backed skills follow the same three policies (RV-9, RV-10): their planned operations are applied with the merged database by the same move-aside-then-in primitive — at once by a live merge, and by the start-up hook for a marker an older build wrote; `keep-both` lands a differing file beside the current one under a fresh name (`-2`, `-3`), and a file the archive does not carry is never moved aside.
+- The write phase is one transaction with deferred foreign keys, opened with `BEGIN IMMEDIATE` before the classification reads for both destinations: a reference nobody rewrote fails at commit and the merge refuses with `merge_apply_failed` — a copy destination is removed, the working database is rolled back to exactly what it was — never half-installed.
+  The two rituals of a packed copy, the journal-mode switch and the removal of a failed copy, never touch the live file: they would take the working database out of WAL.
 
 ### Restore from the archives list
 
@@ -1139,14 +1160,33 @@ The rollback's restore-point fallback is absent there: a rename back that fails 
 
 ### The preparation's progress record
 
-`restore-progress.ts` is the ONE record of what a restore preparation is doing right now, in memory only: the validator and the four stagers report into it, the two progress routes read it, and after the restart the recorded outcome (`backups/restore-result.json`) stays the truth (OF-13).
-The caller that begins a preparation declares the ordered steps its operation and mode will run — the preview validation's four, a replace's six, a merge's ten, the recovery staging's four — and every later report moves one running mark inside that declaration.
+`restore-progress.ts` is the ONE record of what a restore preparation is doing right now, in memory only: the validator, the stagers and the live merge report into it, the two progress routes read it, and the recorded outcome (`backups/restore-result.json`) stays the truth after a restart (OF-13).
+The caller that begins a preparation declares the ordered steps its operation and mode will run — the preview validation's four, a replace's six, a live merge's eight, the recovery staging's four — and every later report moves one running mark inside that declaration.
 The states `done`, `running` and `waiting` are derived from the mark alone, so exactly one step runs at any moment and the list can neither gain nor lose a step: a report naming a step the declaration does not carry is dropped.
 The validator's reports are heard only while the phase is `validating`: the restore point's write runs the same validator as its read-back proof while the phase is already `staging`, and those internal steps must not steal the staging's display.
 Three loops count and feed the running step's share — the zip extraction's file entries (`server/archive-extract.ts`), the manifest checksums' entries (`backup-validator.ts`) and the restore point's packed entries (`BackupArchivePump` in `backup-service.ts`, reached from `restore-point-writer.ts`); a step without a counting loop carries none.
-A retake — a write that overtook the copy (RV-6) — moves the mark back to the merge or the restore point with `repeated` set: the list does not change, and the running entry says it is its second pass.
+A step runs a second time in one case only: the replace's restore point is retaken when a write overtakes it (RV-6), and the running mark moves back to the restore-point step — the mark moving back is what the display shows, and no second-pass flag rides the wire.
+A live merge has no copy a write could overtake, so none of its steps runs twice.
 The record is observational: every mutator runs under a guard that swallows its own failures, and the counting loops guard the observer's call too, so a throwing reporter can neither stop nor reorder a step, nor change a staging's outcome or its files.
 A begin while another preparation is tracked is refused: the running preparation keeps its record, and the refused caller never ends it.
+
+### What the server keeps in memory about the library
+
+A replace restarts the process, so every fact the server kept in memory dies with it.
+A live merge does not: the process lives on, and whatever it cached about the library would describe data the merge replaced.
+`services/api/src/domain/library-changed.ts` is the one signal: `notifyLibraryChanged("merge")` awaits every subscriber in subscription order, a listener that throws or rejects does not stop the others, and its holder's name comes back to the caller.
+The merge is its only notifier today; it fires after its writes are complete and before the restore hold is released.
+The holders are declared in `LIBRARY_CHANGED_HOLDERS` and each subscribes once, where its owner is built (`services/api/src/server/library-changed-wiring.ts`):
+
+| Holder | What it holds | On the signal |
+|---|---|---|
+| `chatOrder` | the sidebar's ordered chat ids (`ChatOrderService`, seeded from `chats.listAll()`) | re-seeded through `SessionRuntime.rebuildChatOrder()` |
+| `characterDirectories` | the character id → directory map (`CharacterDirectoryRegistry.byId`) | re-scanned from `data/characters/` |
+| `contentReadCaches` | the content read caches (`ContentStore.cache`, `textCache`) | cleared; the next read repopulates from disk |
+
+State a merge cannot make stale is not on the list and is not dropped: an in-flight generation or agent turn, a chat generation queue lane, a manual or automatic summary run, the objective and scene tracker jobs, a story-plan follow-back — the busy answer refuses a merge while any of them has work in flight.
+`services/api/test/library-changed-guard.test.ts` fails when a listed holder's module does not subscribe, and when a module outside the list subscribes.
+The coauthor's lore draft (`services/api/src/domain/coauthor/lore/lore-draft-state.ts`) holds, per draft, the values it captured when it imported its entities, and it is not subscribed; what an unapplied draft does across a merge is the owner's to decide.
 
 ### Prior installs
 
