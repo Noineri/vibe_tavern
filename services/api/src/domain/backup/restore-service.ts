@@ -478,6 +478,13 @@ const STAGING_IN_PROGRESS = "staging_in_progress";
  *  live, and the process is inside the exit grace. */
 const RESTORE_ALREADY_STAGED = "restore_already_staged";
 
+/** What a successful run's completion does to the hold: `staged` — the
+ *  replace's completion (the hold is `staged`, awaiting the process's exit,
+ *  the lift timer bounds it); `applied` — the live merge's completion (the
+ *  hold stays as the run left it — `applying`, for the caller's own
+ *  release; no `staged`, no lift timer). */
+export type StagingCompletion = "staged" | "applied";
+
 /** One staging at a time, whichever stager the caller used, through the
  *  ONE hold (restore-hold.ts): `preparing` refuses a second concurrent
  *  call with `staging_in_progress` (the check runs before the first await,
@@ -486,10 +493,14 @@ const RESTORE_ALREADY_STAGED = "restore_already_staged";
  *  with `restore_already_staged`. BR-13: `applying` — a live merge is
  *  writing into the live database — refuses with `staging_in_progress` the
  *  same way `preparing` does: the apply is in-flight work a second staging
- *  must not run against. A staging that succeeds leaves the hold
- *  `staged` (the lift timer bounds it); one that fails releases it to
- *  `idle` at once. */
-export async function runStagingExclusive<T>(staging: () => Promise<T>): Promise<T> {
+ *  must not run against. On success the hold is completed per
+ *  `completion`: the `staged` default — the replace's and the recovery
+ *  stagings' completion — leaves the hold `staged` (the lift timer bounds
+ *  it); the `applied` completion — the live merge's — leaves the hold as
+ *  the run left it (`applying`, released by the merge's own finally). A
+ *  run that fails releases the hold to `idle` at once, whichever
+ *  completion the caller named. */
+export async function runStagingExclusive<T>(staging: () => Promise<T>, completion: StagingCompletion = "staged"): Promise<T> {
 	const current = getRestoreHold();
 	if (current === "preparing" || current === "applying") {
 		throw conflict("A replace-restore staging is already in progress.", { reason: STAGING_IN_PROGRESS });
@@ -500,7 +511,11 @@ export async function runStagingExclusive<T>(staging: () => Promise<T>): Promise
 	beginRestorePreparation();
 	try {
 		const result = await staging();
-		completeRestoreStaging();
+		// The `applied` completion (the live merge) leaves the hold as the run
+		// left it — `applying`, released by the merge's own finally
+		// (endRestoreApply): a landed merge never passes through `staged` and
+		// arms no lift timer.
+		if (completion !== "applied") completeRestoreStaging();
 		return result;
 	} catch (error) {
 		abandonRestoreStaging();

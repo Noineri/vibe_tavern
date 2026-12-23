@@ -82,13 +82,11 @@
  *
  * One merge at a time, whichever stager runs: the shared single-flight
  * (`runStagingExclusive`, through the ONE hold — restore-hold.ts) admits the
- * run under `preparing` exactly as the stagings are admitted; the merge's
- * finally releases the hold unconditionally (`endRestoreApply`) — whichever
- * way the run ended, nothing may sit in `applying`, and the success path's
- * momentary staged set (the staging gate's completion answer) is subsumed
- * by the same release. The lift timer the gate arms on completion is inert:
- * it lifts only a `staged` hold, and the merge's release has already
- * returned the hold to `idle`.
+ * run under `preparing` exactly as the stagings are admitted and completes
+ * it as `applied` — a landed merge never passes through `staged` and arms
+ * no lift timer; the hold stays `applying` for the merge's own release.
+ * The merge's finally releases the hold unconditionally (`endRestoreApply`)
+ * — whichever way the run ended, nothing may sit in `applying`.
  *
  * Failure contract: the validator's refusals propagate as their named
  * `DomainError`s; an engine refusal is `merge_apply_failed` with the working
@@ -363,12 +361,13 @@ export async function applyLiveMergeRestore(input: LiveMergeRestoreInput): Promi
 		],
 	});
 	try {
-		return await runStagingExclusive(() => applyChecked(input));
+		return await runStagingExclusive(() => applyChecked(input), "applied");
 	} finally {
 		// The hold is released whichever way the run ended — the merge's
-		// finally is the only exit from `applying` (restore-hold.ts), and it
-		// also subsumes the success path's momentary staged set from the
-		// staging gate's completion answer. The progress record ends with it.
+		// finally is the only exit from `applying` (restore-hold.ts). The gate
+		// completed the run as `applied`, so there is no `staged` to subsume:
+		// the hold goes from `applying` straight to `idle`. The progress
+		// record ends with it.
 		endRestoreApply();
 		if (tracked) endRestoreProgress();
 	}

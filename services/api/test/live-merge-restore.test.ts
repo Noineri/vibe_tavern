@@ -347,6 +347,23 @@ describe("the live merge apply (BR-13c)", () => {
 		expect(await stat(join(backupStagingRoot(target.dataDir), uploadId, "extracted")).then(() => true, () => false)).toBe(false);
 	}, SLOW_TEST_TIMEOUT_MS);
 
+	it("a landed merge leaves the hold idle and never staged — the gate completes the run as applied", async () => {
+		const target = await makeTarget("vt-live-merge-target-");
+		const { outcome } = await runLiveMerge(target, "keep-both");
+		// The merge LANDED (the outcome is on disk as applied)...
+		expect(outcome?.status).toBe("applied");
+		// ...and the hold read right after applyLiveMergeRestore resolves is
+		// `idle` — never `staged`: the staging gate completed the run as
+		// `applied`, so the hold stayed `applying` for the merge's own release
+		// and passed through no staged state on the way.
+		expect(getRestoreHold()).toBe("idle");
+		// After the progress record ends (the finally's own order: the hold,
+		// then the record) the hold is still `idle` — no lift timer armed
+		// behind the release for a state that is not the merge's.
+		expect(readRestoreProgressSnapshot().active).toBe(false);
+		expect(getRestoreHold()).toBe("idle");
+	}, SLOW_TEST_TIMEOUT_MS);
+
 	it("keep-current: the thread bound to a backup-only branch skips, and the log line counts it", async () => {
 		const target = await makeTarget("vt-live-merge-target-");
 		const logs: string[] = [];

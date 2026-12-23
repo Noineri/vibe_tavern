@@ -31,10 +31,11 @@
  *   then already refused every competing staging) and the merge's `finally`
  *   leaves it (`endRestoreApply`), EITHER WAY the merge ended; nothing may
  *   sit in this state after the merge's finally — there is no lift timer
- *   here, the finally is the only exit and the apply's caller owns it. (The
- *   success path's momentary `staged` set — the staging gate's completion
- *   answer inside `runStagingExclusive` — is subsumed by the same release:
- *   no await runs between the two, so no request can see it.) While it
+ *   here, the finally is the only exit and the apply's caller owns it. The
+ *   staging gate completes the merge's run as `applied` (runStaging-
+ *   Exclusive's completion parameter): the hold never passes through
+ *   `staged` on the merge's success path, and no lift timer is armed for
+ *   a state that is not the merge's. While it
  *   lasts the middleware refuses every write with the named 503
  *   `restore_merge_in_progress` (same pass list as under `staged`), and a
  *   staging asked for during an apply is the named Conflict
@@ -42,9 +43,10 @@
  *   staging must not overwrite.
  *
  * A staging that FAILS returns the hold to `idle` — the server keeps
- * serving so the user can pick another archive (the BR-6 contract). A
- * staging that succeeds leaves the hold at `staged` until the process ends
- * — and NO LONGER than the exit grace plus a short margin: the lift timer
+ * serving so the user can pick another archive (the BR-6 contract). The
+ * gate's `staged` completion (the replace's and the recovery stagings'
+ * default) leaves the hold at `staged` until the process ends — and NO
+ * LONGER than the exit grace plus a short margin: the lift timer
  * below returns it to `idle` by itself. Why: an exit that did not happen
  * (a crash of the exit path, a test process, any future wiring that skips
  * the updater's ending) must not leave the owner with a Vibe Tavern that
