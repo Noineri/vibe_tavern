@@ -132,8 +132,8 @@ describe("prompt traces link the swipe they produced (SC-23b)", () => {
 		const beforeChat = await stores.chats.getById(chatId);
 		const beforeTraces = await stores.traces.getTracesByChat(chatId);
 		const prepared = await prepareOpenRouterManualWarm({ chatId, message: { id: reply.messageId, role: "assistant" }, profile,
-			wire: { model: "example/model", provider: { only: ["route"], allow_fallbacks: false }, service_tier: "default" },
-			endpoint: parseOpenRouterEndpoints({ data: { id: "example/model", endpoints: [{ tag: "route", provider_name: "Fixture", pricing: {} }] } }).endpoints[0]!,
+			route: { kind: "pin", wire: { model: "example/model", provider: { only: ["route"], allow_fallbacks: false }, service_tier: "default" },
+				endpoint: parseOpenRouterEndpoints({ data: { id: "example/model", endpoints: [{ tag: "route", provider_name: "Fixture", pricing: {} }] } }).endpoints[0]! },
 			chatRuntime: runtime.chatRuntime });
 		// ORR-108 widened prepare's answer with a named refusal; this fixture's plain request has
 		// nothing the preparation can refuse, so the candidate is the only answer here.

@@ -19,6 +19,7 @@ import {
 import {
   canonicalDecimalSchema,
   canonicalUtcInstantSchema,
+  chatOpenRouterManualWarmIntentSchema,
   chatOpenRouterManualWarmStartSchema,
   chatOpenRouterManualWarmStopSchema,
   chatOpenRouterQuotaQuerySchema,
@@ -445,6 +446,12 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     };
     expect(chatOpenRouterQuotaRecordSchema.parse(valid)).toEqual(valid);
     const intent = { actionId: "123e4567-e89b-42d3-a456-426614174000", requestId: "req_1", branchId: "brnch_1", profileId: "prov_1", model: "model", route: "route" };
+    // The intent's route: a pinned tag parses, and the empty string names OpenRouter Auto (ORR-109) —
+    // a missing route is still refused, it is not read as Auto.
+    expect(chatOpenRouterManualWarmIntentSchema.parse(intent)).toEqual(intent);
+    expect(chatOpenRouterManualWarmIntentSchema.parse({ ...intent, route: "" })).toEqual({ ...intent, route: "" });
+    const { route: _droppedRoute, ...withoutRoute } = intent;
+    expect(chatOpenRouterManualWarmIntentSchema.safeParse(withoutRoute).success).toBe(false);
     for (const cachedTokens of [null, 0, 123]) {
       const manualWarm = { status: "ready", intent, lastResult: { outcome: "hit", costUsd: "0", cachedTokens } } as const;
       expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm }).manualWarm).toEqual(manualWarm);

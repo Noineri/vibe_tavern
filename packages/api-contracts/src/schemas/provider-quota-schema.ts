@@ -336,7 +336,9 @@ export const chatOpenRouterManualWarmIntentSchema = z.object({
   branchId: z.string().min(1),
   profileId: z.string().min(1),
   model: z.string().min(1),
-  route: z.string().min(1),
+  /** The empty string names OpenRouter Auto — the model's preference has no pinned route, and the
+   * request goes where OpenRouter routes it; a non-empty value is the pinned route's tag. */
+  route: z.string(),
 }).strict();
 export type ChatOpenRouterManualWarmIntent = z.infer<typeof chatOpenRouterManualWarmIntentSchema>;
 

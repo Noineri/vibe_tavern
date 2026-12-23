@@ -776,7 +776,7 @@ export class OpenRouterCacheWarmService {
    * (owner ruling 2026-12-18): the flight record keeps a reservation only where one exists, and
    * the cost-against-reservation check applies only then. */
   private dispatchWarm(episode: ActiveEpisode | ManualDispatch, fetcher: ProviderFetch, profile: StoredProviderProfileWithAuthorization,
-    decision: { reservationUsd?: string | null; wire: OpenRouterPinWire }, now: number, timeoutMs: number,
+    decision: { reservationUsd?: string | null; wire: OpenRouterPinWire | null }, now: number, timeoutMs: number,
     classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome): Promise<WarmDispatchOutcome | undefined> {
     return dispatchWarmFlight({ flights: this.flights, clock: this.clock, meter: this.deps.meter,
       canAttempt: (candidate) => this.canAttempt(candidate),

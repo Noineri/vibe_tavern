@@ -93,8 +93,12 @@ export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: 
   return { ...identity, replayIdentity, messagesBytes, settings };
 }
 
-export function serializeOpenRouterWarmRequest(candidate: { settings: Readonly<Record<string, unknown>>; messagesBytes: string }, wire: OpenRouterPinWire): string {
-  const envelope = JSON.stringify({ ...candidate.settings, ...wire, max_tokens: 1, stream: false });
+/** The warm envelope: the prepared settings, the pin's wire where the lane flies pinned, and the
+ * one-token answer cap. `wire: null` is Auto (ORR-109): the envelope spreads nothing — no
+ * `provider`, no `service_tier`, no cache markers — exactly the body an ordinary Auto generation
+ * sends, with `max_tokens: 1` and `stream: false`. */
+export function serializeOpenRouterWarmRequest(candidate: { settings: Readonly<Record<string, unknown>>; messagesBytes: string }, wire: OpenRouterPinWire | null): string {
+  const envelope = JSON.stringify({ ...candidate.settings, ...(wire ?? {}), max_tokens: 1, stream: false });
   // Use the foreground messages exactly, without persisting or rebuilding their serialized text.
   return `${envelope.slice(0, -1)},"messages":${candidate.messagesBytes}}`;
 }

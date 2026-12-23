@@ -286,7 +286,12 @@ test.each([
     chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now }) });
   // ORR-108: the answer can now be a named refusal; this fixture's plain request is always admitted.
   if (!manual || !("candidate" in manual)) throw new Error("Expected manual admission");
-  const unmarked = await prepareOpenRouterManualWarm({ chatId, message: { id: answer.messageId, role: "assistant" }, wire: manual.decision.wire, endpoint,
+  // This fixture's profile is pinned, so the admitted decision carries the pin's wire (ORR-109's
+  // null wire is the Auto arm this fixture does not ride).
+  const wire = manual.decision.wire;
+  if (!wire) throw new Error("Expected the pinned manual wire");
+  const unmarked = await prepareOpenRouterManualWarm({ chatId, message: { id: answer.messageId, role: "assistant" },
+    route: { kind: "pin", wire, endpoint },
     profile: { ...profile, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: false, ttl } } } }, chatRuntime: runtime.chatRuntime });
   if (!unmarked || !("messagesBytes" in unmarked)) throw new Error("Expected unmarked preparation");
   let foreground: Record<string, unknown> | undefined;

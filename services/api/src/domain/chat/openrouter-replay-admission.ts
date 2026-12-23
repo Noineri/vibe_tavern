@@ -135,14 +135,15 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
   return isWarmCount(bound) ? bound : null;
 }
 
-/** The manual warm's admission result: the wire only. The manual lane reserves nothing and bounds
- * nothing (owner ruling 2026-12-18); OpenRouterReplayDecision's reservationUsd, inputTokensUpperBound
- * and outputTokensUpperBound keep serving the automatic lane. The output estimate survives inside
+/** The manual warm's admission result: the wire only — `null` is Auto (ORR-109), a request that
+ * names no endpoint. The manual lane reserves nothing and bounds nothing (owner ruling
+ * 2026-12-18); OpenRouterReplayDecision's reservationUsd, inputTokensUpperBound and
+ * outputTokensUpperBound keep serving the automatic lane. The output estimate survives inside
  * admission solely as the sanity check on malformed reasoning settings — its number never leaves,
  * because it never bounds the provider's answer. */
 export type OpenRouterManualDecision =
-  | { admissible: true; wire: OpenRouterPinWire }
-  | { admissible: false; reason: "invalid-preference" | "unverified-route" | "unmatched-replay" | "unsupported-body" };
+  | { admissible: true; wire: OpenRouterPinWire | null }
+  | { admissible: false; reason: "unverified-route" | "unmatched-replay" | "unsupported-body" };
 
 const denyManual = (reason: Extract<OpenRouterManualDecision, { admissible: false }>["reason"]): OpenRouterManualDecision =>
   ({ admissible: false, reason });
@@ -150,23 +151,39 @@ const denyManual = (reason: Extract<OpenRouterManualDecision, { admissible: fals
 /** Admit the freshly assembled manual swipe on authority and wire shape alone; a manual request has no
  * foreground receipt. The manual warm is a deliberate paid action of the user, like an ordinary
  * generation (owner ruling 2026-12-18): no input bound, no output bound, no allowance, no price read —
- * OpenRouter's own error answers insufficient funds, and the metering ledger keeps recording actual charges. */
+ * OpenRouter's own error answers insufficient funds, and the metering ledger keeps recording actual charges.
+ * A pinned route verifies its pin against the catalogue exactly as before; without one the warm is
+ * admitted as Auto (ORR-109): no catalogue and no endpoint are read — the endpoint's `max_tokens`
+ * support is not checked there, because the request names no endpoint and OpenRouter's own error
+ * answers a refusal the way it answers insufficient funds (owner ruling of 2026-12-18). The binding
+ * check and the malformed-reasoning-settings check stay in both arms. */
 export function decideOpenRouterManual(input: {
   now: number;
   binding: OpenRouterReplayAdmissionInput["binding"];
-  route: OpenRouterReplayAdmissionInput["route"];
+  /** The click's verified catalogue; absent on an Auto click, which consults none. */
+  route?: OpenRouterReplayAdmissionInput["route"];
   settings: OpenRouterPreparedReplay["settings"];
 }): OpenRouterManualDecision {
   const { now, binding, route, settings } = input;
   const tag = binding.preference?.routeTag;
-  if (!tag) return denyManual("invalid-preference");
-  const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag, connection: binding.connection });
-  if (!pin) return denyManual("unverified-route");
-  if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return denyManual("unmatched-replay");
   // The output estimate stays as the admission-side sanity check on malformed reasoning settings (a
   // non-numeric budget is unsendable); its number no longer leaves admission and never bounds the
   // provider's answer — the manual lane classifies on the answer's shape and the reported counts.
   const outputTokensUpperBound = estimateOutputBound(settings);
+  // Auto (ORR-109): no catalogue, no endpoint — the two checks that survive are the binding's and
+  // the malformed-reasoning-settings one above.
+  if (!tag) {
+    if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return denyManual("unmatched-replay");
+    if (outputTokensUpperBound === null) return denyManual("unsupported-body");
+    return { admissible: true, wire: null };
+  }
+  // The pinned arm always arrives with the click's verified catalogue; the absent-route shape is
+  // the Auto one, handled above — a zero window with no refresh keeps the types honest and can
+  // only answer the same `unverified-route` refusal.
+  const pin = resolvePaidWarmRoute({ refresh: route?.refresh, pricesFreshSince: route?.pricesFreshSince ?? 0, now,
+    model: binding.model, tag, connection: binding.connection });
+  if (!pin) return denyManual("unverified-route");
+  if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return denyManual("unmatched-replay");
   if (!pin.endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return denyManual("unsupported-body");
   return { admissible: true, wire: pin.wire };
 }

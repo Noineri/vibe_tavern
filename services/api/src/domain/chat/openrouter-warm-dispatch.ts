@@ -35,7 +35,9 @@ export async function dispatchWarmFlight(input: {
   episode: ActiveEpisode | ManualDispatch;
   fetcher: ProviderFetch;
   profile: StoredProviderProfileWithAuthorization;
-  decision: { reservationUsd?: string | null; wire: OpenRouterPinWire };
+  /** The pin's wire; `null` is the manual lane's Auto warm (ORR-109) — the body names no endpoint
+   * and the ledger row keeps the null route an ordinary Auto row keeps. */
+  decision: { reservationUsd?: string | null; wire: OpenRouterPinWire | null };
   now: number;
   timeoutMs: number;
   classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome;
@@ -65,7 +67,7 @@ export async function dispatchWarmFlight(input: {
     const fingerprint = warmFlightFingerprint(meter.fingerprintKey, warmBody);
     const { requestId, settle } = meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
       sentAt: now, purpose: "warm", freeAttempt: false, warmKind: episode.lane === "manual" ? "manual" : "automatic",
-      routeTag: decision.wire.provider.only[0], ...(fingerprint ? { fingerprint } : {}) });
+      routeTag: decision.wire?.provider.only[0] ?? null, ...(fingerprint ? { fingerprint } : {}) });
     // The row id rides the flight the moment it exists: an unsettled flight's row is not a settled
     // charge and must not enter the key's settled spend — the no-double-charge rule is the owner's
     // (2026-12-18), and that the in-flight row stays out while its reservation counts once is the

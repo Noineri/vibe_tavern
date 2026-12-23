@@ -22,11 +22,12 @@ export async function refreshOpenRouterEndpoints(mirror: OpenRouterEndpointsMirr
 /** Where the catalogue of one manual warm click comes from (owner ruling 2026-12-18): the local mirror's
  * snapshot while it is valid — no mandatory catalogue request before every click — otherwise exactly one
  * keyless lookup; null when no verified catalogue is available, so the click is not sent without a
- * verified pin. A snapshot is valid when no refresh has failed since it was taken (error null), it is
- * not mid-refresh, it belongs to the model, and its age is inside the window measured with the warm
- * service's clock — the clock resolvePaidWarmRoute compares the observation against; the pin accepts
- * the same window as its earliest acceptable observation (now minus validMs). The RP lane keeps its own
- * rule: a refresh before every pinned request. */
+ * verified pin. Only a pinned click consults it — a pinned click needs a verified pin; an Auto click
+ * needs no catalogue (ORR-109) and the action never asks. A snapshot is valid when no refresh has
+ * failed since it was taken (error null), it is not mid-refresh, it belongs to the model, and its age
+ * is inside the window measured with the warm service's clock — the clock resolvePaidWarmRoute compares
+ * the observation against; the pin accepts the same window as its earliest acceptable observation
+ * (now minus validMs). The RP lane keeps its own rule: a refresh before every pinned request. */
 export async function resolveManualWarmCatalogue(input: {
   mirror: OpenRouterEndpointsMirror;
   model: string;

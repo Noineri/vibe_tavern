@@ -40,13 +40,29 @@ test("admits a priceless endpoint observed inside the window, without an input b
   expect(decision).not.toHaveProperty("outputTokensUpperBound");
 });
 
-test("refuses an unknown tag, a preference without one, an incomplete binding, an unsendable body and an unverified catalogue", () => {
+test("admits Auto with a null wire and no catalogue; a broken binding and a malformed budget still refuse", () => {
+  // ORR-109 — a model whose preference carries no tag rides OpenRouter Auto: the decision reads no
+  // catalogue and no endpoint (the request names no endpoint, and OpenRouter's own error answers a
+  // refusal the way it answers insufficient funds — the owner's ruling of 2026-12-18). Pinned here
+  // instead of the old truth this line held before ("a preference without a tag" denied
+  // `invalid-preference`).
+  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: undefined }), route: undefined, settings: {} }))
+    .toEqual({ admissible: true, wire: null });
+  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: null }), settings: {} }))
+    .toEqual({ admissible: true, wire: null });
+  // The checks that survive under Auto: an incomplete binding — no key revision identifies the
+  // credential the charge belongs to — and a malformed reasoning budget.
+  expect(decideOpenRouterManual({ now, binding: { ...binding({ routeTag: undefined }), keyRevision: "" }, settings: {} }))
+    .toEqual({ admissible: false, reason: "unmatched-replay" });
+  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: undefined }), settings: { reasoning: "high" } }))
+    .toEqual({ admissible: false, reason: "unsupported-body" });
+});
+
+test("refuses an unknown tag, an incomplete binding, an unsendable body and an unverified catalogue on a pinned route", () => {
   const verified = catalogue({}, now - 3_600_000);
   // A tag the catalogue does not know cannot be verified as a pin.
   expect(decideOpenRouterManual({ now, binding: binding({ routeTag: "google-vertex/global" }), route: route(verified), settings: {} }))
     .toEqual({ admissible: false, reason: "unverified-route" });
-  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: undefined }), route: route(verified), settings: {} }))
-    .toEqual({ admissible: false, reason: "invalid-preference" });
   // Incomplete binding: no key revision identifies the credential the charge belongs to.
   expect(decideOpenRouterManual({ now, binding: { ...binding(), keyRevision: "" }, route: route(verified), settings: {} }))
     .toEqual({ admissible: false, reason: "unmatched-replay" });

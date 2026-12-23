@@ -67,7 +67,9 @@ export interface OpenRouterManualActionsDeps {
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   /** Where one manual click's catalogue comes from: the local snapshot while valid, otherwise exactly one
-   * keyless lookup; null when no verified catalogue is available, so nothing is sent. */
+   * keyless lookup; null when no verified catalogue is available, so nothing is sent. Only a pinned
+   * click consults it — a verified pin needs a verified catalogue, an Auto click needs no catalogue
+   * (ORR-109) and is never asked. */
   catalogue(model: string, transport: ProviderFetch, signal: AbortSignal, now: number): Promise<OpenRouterEndpointsRefresh | null>;
   dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
     decision: ApprovedManualReplay, now: number, timeoutMs: number, authority: string, history: string, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
@@ -138,7 +140,10 @@ export class OpenRouterManualActions {
     const current = resolved;
     const profile = current.profile;
     const model = profile.defaultModel;
-    const route = model && profile.openRouterModelPreferences?.[model]?.routeTag;
+    // The pinned route's tag, or the empty string for Auto (ORR-109): a model whose preference has
+    // no `routeTag` — no preference object at all, or a null tag — sends the warm where OpenRouter
+    // routes it, exactly as an ordinary generation under Auto does.
+    const route = (model && profile?.openRouterModelPreferences?.[model]?.routeTag) ?? "";
     const revision = "keyRevision" in profile ? profile.keyRevision : undefined;
     // No assistant-reply condition (owner ruling 2026-12-23): the warm is offered wherever an
     // ordinary generation can be sent from the chat, so an empty branch stands in the scope with
@@ -153,8 +158,9 @@ export class OpenRouterManualActions {
     if (!authority) return { unavailable: "no-character" };
     if (message && (message.chatId !== chatId || message.branchId !== branchId)) return undefined;
     // The profile the request is built on: the official OpenRouter preset and address, Chat
-    // Completions, an API key with its revision, the model and — until ORR-109 — the pinned route.
-    if (!model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
+    // Completions, an API key with its revision and the model. No pinned route is demanded (ORR-109):
+    // the empty route is Auto, an ordinary request that needs no endpoint named.
+    if (!model || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
       || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return { unavailable: "unsupported-profile" };
     const variant = message ? await this.deps.selectedVariant(message.id) : undefined;
     const { apiKey: _apiKey, updatedAt: _updatedAt, openRouterModelPreferences: preferences, ...settings } = profile;
@@ -244,10 +250,12 @@ export class OpenRouterManualActions {
       if (!before) return notSent;
       const transport = await this.deps.resolveFetch(before.current.profile) ?? fetch;
       if (!await valid()) return notSent;
-      const catalogue = await this.deps.catalogue(intent.model, transport, controller.signal, this.deps.clock.now());
+      // Only a pinned click consults the catalogue (ORR-109): a verified pin needs a verified
+      // catalogue — no verified catalogue, no paid request, the pin is never asserted against an
+      // unverified view — while an Auto click goes straight to the preparation and is never asked.
+      const catalogue = intent.route !== "" ? await this.deps.catalogue(intent.model, transport, controller.signal, this.deps.clock.now()) : null;
       const current = await valid();
-      // No verified catalogue, no paid request: the pin is never asserted against an unverified view.
-      if (!current || !catalogue) return notSent;
+      if (!current || (intent.route !== "" && !catalogue)) return notSent;
       // One clock reading after the catalogue step dates the pin's verification and bounds how old the
       // catalogue may be: the pin accepts it as an observation no older than the local-catalogue window.
       const catalogueAt = this.deps.clock.now();
@@ -255,7 +263,7 @@ export class OpenRouterManualActions {
       const media = this.deps.media ? await this.deps.media(current.current.profile) : undefined;
       const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, message: current.message ?? null,
         profile: current.current.profile, chatRuntime: this.deps.chatRuntime, media,
-        route: { refresh: catalogue, pricesFreshSince: catalogueAt - this.deps.catalogueValidMs }, now: catalogueAt,
+        route: catalogue ? { refresh: catalogue, pricesFreshSince: catalogueAt - this.deps.catalogueValidMs } : undefined, now: catalogueAt,
         revalidate: async () => {
           const latest = await valid();
           const now = this.deps.clock.now();

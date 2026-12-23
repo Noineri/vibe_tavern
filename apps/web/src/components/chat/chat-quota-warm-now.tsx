@@ -48,9 +48,12 @@ function currentIntent(scope: ChatQuotaScope): ChatOpenRouterManualWarmIntent | 
   const snapshot = useSnapshotStore.getState();
   const profile = useProviderDataStore.getState().profiles.find((item) => item.id === scope.providerProfileId);
   const { chat } = chatQuotaModel.getState();
+  // The route reads through the scope's own mapping (ORR-109): no preference object and a null tag
+  // both reach the scope as the empty string, so a model without a pinned route matches an Auto
+  // intent exactly as a pinned model matches its tag.
   if (useChatStore.getState().activeChatId !== scope.chatId || snapshot.activeChat?.id !== scope.chatId
     || snapshot.activeBranch?.id !== scope.branchId || !profile || !isOfficialOpenRouterChatRoute(profile)
-    || profile.defaultModel !== scope.model || profile.openRouterModelPreferences?.[scope.model]?.routeTag !== scope.route
+    || profile.defaultModel !== scope.model || (profile.openRouterModelPreferences?.[scope.model]?.routeTag ?? "") !== scope.route
     || chat?.chatId !== scope.chatId || chat.manualWarm?.status !== "ready" || !matchesScope(scope, chat.manualWarm.intent)) return;
   return chat.manualWarm.intent;
 }
@@ -144,11 +147,12 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
 
   // While the quota record has not arrived (or names no state this scope can act on) no line
   // shows and the button stays disabled; an `unavailable` state renders its own sentence instead
-  // of the one false line every absence used to share (ORR-108).
+  // of the one false line every absence used to share (ORR-108). No route line: a warm goes
+  // where Auto routes it too (ORR-109), so the manual warm never demands a pinned route — the
+  // `quota_chat_warming_needs_route` sentence stays only on the automatic warming's toggle.
   const reason = pending ? t("quota_chat_warm_now_pending")
     : current?.status === "busy" ? t("quota_chat_warm_now_busy")
-      : !scope.route ? t("quota_chat_warming_needs_route")
-        : current?.status === "unavailable" ? t(UNAVAILABLE_REASON_KEYS[current.reason]) : null;
+      : current?.status === "unavailable" ? t(UNAVAILABLE_REASON_KEYS[current.reason]) : null;
   const result = current?.status === "ready" ? current.lastResult : undefined;
   // A confirmed hit, a confirmed miss, the provider's own failure answer, a request that was not
   // sent, and the absence of statistics stay apart (owner ruling 2026-12-18); the user's cancel
@@ -167,7 +171,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
   return (
     <div className="mt-2 flex min-w-0 flex-col items-start gap-1.5 border-t border-border pt-2">
       <button type="button" className={`${warmButtonCls} disabled:cursor-default disabled:opacity-50`}
-        disabled={current?.status !== "ready" || pending || !scope.route} aria-describedby={hintId} onClick={() => void run()}>
+        disabled={current?.status !== "ready" || pending} aria-describedby={hintId} onClick={() => void run()}>
         {t("quota_chat_warm_now")}
       </button>
       <div id={hintId} className="break-words font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">

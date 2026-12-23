@@ -45,6 +45,10 @@ export type ManualWarmMedia = {
  * the deadline, or the older profile-shape checks the scope has already passed. */
 export type ManualWarmPreparationRefusal = { notSentReason: ChatOpenRouterManualWarmNotSentReason };
 
+/** The route the warm flies under: a verified pin — today's pinned click — or Auto (ORR-109), the
+ * ordinary request that goes where OpenRouter routes it and names no endpoint. */
+export type ManualWarmRoute = { kind: "pin"; wire: OpenRouterPinWire; endpoint: OpenRouterEndpoint } | { kind: "auto" };
+
 /** Prepare the warm request with the real provider serializer, never a network transport. The
  * prompt follows the branch's last message: an assistant reply keeps today's swipe prompt byte
  * for byte; otherwise the ordinary reply's prompt. The request is what the generation sends,
@@ -55,17 +59,18 @@ export async function prepareOpenRouterManualWarm(input: {
   chatId: ChatId;
   message: ManualWarmAnchor;
   profile: StoredProviderProfileRecord & { keyRevision?: string | null };
-  wire: OpenRouterPinWire;
-  endpoint: OpenRouterEndpoint;
+  route: ManualWarmRoute;
   chatRuntime: { assemblePromptPreview(chatId: ChatId, options: (RegenerationPromptOptions | ManualWarmReplyPromptOptions) & { readOnly: true }):
     Promise<AssemblePromptResponse & { tools?: ToolSet; coauthorModuleId?: string }> };
   /** The attachment media seam (see {@link ManualWarmMedia}); resolved once per click's scope
    * profile by the caller. Absent — a branch with attachments stays unsent; nothing is stripped. */
   media?: ManualWarmMedia;
 }): Promise<OpenRouterPreparedReplay | ManualWarmPreparationRefusal | undefined> {
-  const { chatId, message, profile, wire, endpoint, chatRuntime, media } = input;
+  const { chatId, message, profile, route, chatRuntime, media } = input;
   const model = profile.defaultModel;
-  if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
+  // The wire's model match is the pin arm's check: the pin asserts the profile's own model, while
+  // an Auto click asserts no endpoint and so has no wire to match.
+  if (!model || (route.kind === "pin" && model !== route.wire.model) || !profile.keyRevision || profile.providerPreset !== "openrouter"
     || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat) return undefined;
   const provider = { profile, model };
   const prompt = await withTokenContext(provider, () => chatRuntime.assemblePromptPreview(chatId, message?.role === "assistant"
@@ -141,13 +146,21 @@ export async function prepareOpenRouterManualWarm(input: {
   // The allowlist's refusal of the serialized request names itself too (ORR-108): the request
   // cannot be repeated exactly, so it is not sent.
   if (!isRecord(request) || !reusableWarmText(request, true)) return { notSentReason: "unsupported-request" };
-  const policy = deriveOpenRouterCachePolicy({ model, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
-  const marked = applyOpenRouterCacheMarkers(request, policy, profile.openRouterModelPreferences?.[model]?.cache);
+  // The endpoint's cache policy and the preference's cache markers are a pinned click's own (the
+  // verified endpoint's policy, the pin's markers). Under Auto no policy is derived and no marker
+  // is applied — the ordinary Auto request carries none (ORR-109).
+  const policy = route.kind === "pin"
+    ? deriveOpenRouterCachePolicy({ model, endpoint: route.endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions })
+    : null;
+  const marked = policy ? applyOpenRouterCacheMarkers(request, policy, profile.openRouterModelPreferences?.[model]?.cache) : null;
   const output = marked?.request ?? request;
   const messagesBytes = JSON.stringify(output.messages);
   const settings = warmRequestSettings(output);
+  // Under Auto the identity names the empty route and the "default" tier — the tier OpenRouter
+  // applies to a request that names none (ORR-109).
   const identity = { providerProfileId: profile.id, keyRevision: profile.keyRevision, model,
-    routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
+    routeTag: route.kind === "pin" ? route.wire.provider.only[0] : "",
+    serviceTier: route.kind === "pin" ? route.wire.service_tier : "default" };
   const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
   return { ...identity, replayIdentity, messagesBytes, settings };
 }

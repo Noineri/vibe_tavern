@@ -71,15 +71,18 @@ function manualWarmCompletion(value: unknown): boolean {
   return reasoning == null || (isWarmCount(reasoning) && reasoning <= output);
 }
 
-/** Shared receipt interpretation: the lane's answer-shape check, then the reported counts and the
- * verified pin. `inputTokensUpperBound` is null for a lane with no local input estimate. */
-function replayClassifier(shape: (value: unknown) => boolean, inputTokensUpperBound: number | null, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
+/** Shared receipt interpretation: the lane's answer-shape check, then the reported counts and — on a
+ * pinned lane — the verified pin's echo. `inputTokensUpperBound` is null for a lane with no local
+ * input estimate; `pin` is null on the Auto manual lane (ORR-109), whose receipt is read as
+ * reported, whatever provider it names — the request named no endpoint, so there is no echo to
+ * confirm. */
+function replayClassifier(shape: (value: unknown) => boolean, inputTokensUpperBound: number | null, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>> | null) {
   return (value: unknown, receipt: OpenRouterObservation): ObservedReplayOutcome => {
     if (!shape(value) || !isWarmCount(receipt.cacheReadTokens)
       || !isWarmCount(receipt.inputTokens) || receipt.cacheReadTokens > receipt.inputTokens
       || (inputTokensUpperBound !== null && receipt.inputTokens > inputTokensUpperBound)
-      || !matchesPaidWarmEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null,
-        endpointTag: receipt.endpointTag ?? null, pinMismatch: receipt.pinMismatch ?? null }, pin)) return "unknown";
+      || (pin !== null && !matchesPaidWarmEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null,
+        endpointTag: receipt.endpointTag ?? null, pinMismatch: receipt.pinMismatch ?? null }, pin))) return "unknown";
     return receipt.cacheReadTokens > 0 ? "hit" : "miss";
   };
 }
@@ -94,7 +97,8 @@ export function classifyReplay(decision: ApprovedReplay, pin: NonNullable<Return
 /** The manual lane classifies on the answer's shape and the reported counts only (owner ruling
  * 2026-12-18): the input-token bound was the byte estimate and the output bound was the output half of
  * the cost quote, both deleted with the manual money gates — a provider statistic is never rejected
- * because a local estimate says otherwise. */
-export function classifyManualReplay(pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
-  return replayClassifier(manualWarmCompletion, null, pin);
+ * because a local estimate says otherwise. The route is the preparation's (ORR-109): under a pin the
+ * echo check stays, under Auto the reported counts alone decide, whatever provider the receipt names. */
+export function classifyManualReplay(route: { kind: "pin"; pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>> } | { kind: "auto" }) {
+  return replayClassifier(manualWarmCompletion, null, route.kind === "pin" ? route.pin : null);
 }
