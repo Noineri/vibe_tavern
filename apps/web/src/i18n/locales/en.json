@@ -2692,6 +2692,8 @@
   "coauthor.lore.review.scope_global": "global",
   "coauthor.lore.review.scope_chat": "chat",
   "coauthor.lore.review.no_content": "No content — the entry will be created empty.",
+  "coauthor.lore.review.lorebook_name": "Name",
+  "coauthor.lore.review.lorebook_description": "Description",
   "coauthor.tracker_template.review.title": "Tracker template",
   "coauthor.tracker_template.review.defaults": "Differences from default settings",
   "coauthor.tracker_template.review.current": "Current",

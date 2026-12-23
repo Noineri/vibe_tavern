@@ -442,6 +442,13 @@ function CoauthorCharacterFormInner({ character }: CoauthorCharacterFormInnerPro
     lorebook: t("coauthor.lore.review.lorebook"),
     keys: t("coauthor.lore.review.keys"),
     secondaryKeys: t("coauthor.lore.review.secondary_keys"),
+    // The four words the refusal reads (see CoauthorLoreReviewLabels): an
+    // entry's title/content and a lorebook's name/description, so a refused
+    // Apply names those fields in the user's language too.
+    entryTitle: t("lore_entry_title"),
+    entryContent: t("lore_entry_content"),
+    lorebookName: t("coauthor.lore.review.lorebook_name"),
+    lorebookDescription: t("coauthor.lore.review.lorebook_description"),
     constant: t("coauthor.lore.review.constant"),
     editing: t("coauthor.lore.review.editing"),
     existingLorebook: t("coauthor.lore.review.existing_lorebook"),

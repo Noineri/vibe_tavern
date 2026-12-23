@@ -11,11 +11,15 @@
  * or the lorebook's name in «quotes» (the house quoting for names —
  * `lore_overflow_toast`), a colon, the field's label as the review words it —
  * a setting through the review's setting labels, `keys` and `secondaryKeys`
- * through the review's own labels for them, any other field by its name (the
- * review words no label for it — the same raw-name fallback the review's
- * `ChangedSettings` renders, `settingLabels[field] ?? field`). The lorebook
- * with an empty name falls back to the review's own unnamed-book word
- * (`lb.name || labels.lorebook`).
+ * through the review's own labels for them, an entry's `title` and `content`
+ * and a lorebook's `name` and `description` through the review's four
+ * refusal-read words (owner decision 2026-12-23 — a refusal names its cause
+ * in the user's language, never as a raw field name inside a Russian
+ * sentence), any other field by its name (the review words no label for it —
+ * the same
+ * raw-name fallback the review's `ChangedSettings` renders,
+ * `settingLabels[field] ?? field`). The lorebook with an empty name falls
+ * back to the review's own unnamed-book word (`lb.name || labels.lorebook`).
  *
  * Pinned by `coauthor-lore-conflict.test.ts` beside it, one case per shape.
  */
@@ -28,17 +32,33 @@ export interface CoauthorLoreConflictLabels {
   secondaryKeys: string;
   /** The review's fallback word for an unnamed lorebook. */
   lorebook: string;
+  /** The review's word for an entry's `title` (`lore_entry_title`) — the
+   *  refusal names the field with it, never by its raw name. */
+  entryTitle: string;
+  /** The review's word for an entry's `content` (`lore_entry_content`). */
+  entryContent: string;
+  /** The review's word for a lorebook's `name` (`…review.lorebook_name`). */
+  lorebookName: string;
+  /** The review's word for a lorebook's `description`
+   *  (`…review.lorebook_description`). */
+  lorebookDescription: string;
   lorebookSettingLabels: Record<string, string>;
   entrySettingLabels: Record<string, string>;
 }
 
 /** The one field label the refusal names: the review's setting label, its
- *  own `keys`/`secondaryKeys` words, or the raw field name. */
+ *  own `keys`/`secondaryKeys` words, its word for an entry's
+ *  `title`/`content` or a lorebook's `name`/`description`, or — for a field
+ *  the review words no label for — the raw field name. */
 function conflictFieldLabel(field: string, labels: CoauthorLoreConflictLabels): string {
   const setting = labels.entrySettingLabels[field] ?? labels.lorebookSettingLabels[field];
   if (setting !== undefined) return setting;
   if (field === "keys") return labels.keys;
   if (field === "secondaryKeys") return labels.secondaryKeys;
+  if (field === "title") return labels.entryTitle;
+  if (field === "content") return labels.entryContent;
+  if (field === "name") return labels.lorebookName;
+  if (field === "description") return labels.lorebookDescription;
   return field;
 }
 

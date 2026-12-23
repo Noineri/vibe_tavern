@@ -512,6 +512,8 @@ export default interface Resources {
     "coauthor.lore.review.existing_lorebook": "Existing lorebook",
     "coauthor.lore.review.keys": "Keys",
     "coauthor.lore.review.lorebook": "Lorebook",
+    "coauthor.lore.review.lorebook_description": "Description",
+    "coauthor.lore.review.lorebook_name": "Name",
     "coauthor.lore.review.no_content": "No content — the entry will be created empty.",
     "coauthor.lore.review.scope_chat": "chat",
     "coauthor.lore.review.scope_entity": "entity",

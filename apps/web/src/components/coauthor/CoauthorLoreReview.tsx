@@ -33,6 +33,17 @@ export interface CoauthorLoreReviewLabels {
   lorebook: string;
   keys: string;
   secondaryKeys: string;
+  /** The four words the lore-conflict refusal reads (owner decision
+   *  2026-12-23): an entry's `title` and `content` and a lorebook's `name`
+   *  and `description` have no entry in the setting-label maps below, so the
+   *  refusal (`coauthorLoreConflictList`) names a conflicting field of those
+   *  with them instead of the field's raw name. The review renders none of
+   *  the four itself — it carries them because its ONE labels object is also
+   *  the refusal's word source. */
+  entryTitle: string;
+  entryContent: string;
+  lorebookName: string;
+  lorebookDescription: string;
   constant: string;
   /** CE-B2: badge for an edit node (mode:"edit") — modifying an existing persisted entity. */
   editing: string;

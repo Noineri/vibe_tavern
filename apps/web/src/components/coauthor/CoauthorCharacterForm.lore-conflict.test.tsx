@@ -274,9 +274,10 @@ describe("CoauthorCharacterForm — the refused lore draft (owner 2026-12-23)", 
 		expect(message).toContain("Changed:");
 		// The list reads THE review's labels object: the lorebook's setting
 		// shows the labels' value under the seam's raw-key echo
-		// ("lore_scan_depth" — the raw field name would read "scanDepth"), the
-		// entry names its content field raw.
-		expect(message).toContain("Eldoria: content");
+		// ("lore_scan_depth" — the raw field name would read "scanDepth"), and
+		// the entry names its content field with the review's word
+		// ("lore_entry_content" — the raw field name would read "content").
+		expect(message).toContain("Eldoria: lore_entry_content");
 		expect(message).toContain("«World Lore»: lore_scan_depth");
 		// Nothing applied: the Apply RPC fired exactly once (no retry), the
 		// turn's proposal is still pending, the review is still up, the card
@@ -303,7 +304,7 @@ describe("CoauthorCharacterForm — the refused lore draft (owner 2026-12-23)", 
 		const message = String((errorSpy.mock.calls[0] ?? [])[0] ?? "");
 		expect(message).toContain("The card was updated, the lore was not");
 		expect(message).toContain("Changed:");
-		expect(message).toContain("Eldoria: content");
+		expect(message).toContain("Eldoria: lore_entry_content");
 	});
 
 	it("a plain failure shows what it showed before (the shared mapping's message)", async () => {

@@ -2756,6 +2756,8 @@
   "coauthor.lore.review.scope_global": "глобальный",
   "coauthor.lore.review.scope_chat": "чат",
   "coauthor.lore.review.no_content": "Нет содержания — запись будет создана пустой.",
+  "coauthor.lore.review.lorebook_name": "Название",
+  "coauthor.lore.review.lorebook_description": "Описание",
   "coauthor.tracker_template.review.title": "Заготовка трекеров",
   "coauthor.tracker_template.review.defaults": "Отличия от настроек по умолчанию",
   "coauthor.tracker_template.review.current": "Сейчас",
