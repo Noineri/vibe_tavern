@@ -1,7 +1,7 @@
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
 import { resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
-import { useState } from "react";
-import { formatLocalizedChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
+import { useEffect, useRef, useState } from "react";
+import { chatQuotaModel, formatLocalizedChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
 import { isOfficialOpenRouterChatRoute } from "../modals/provider-profile-to-form.js";
 import { ChatQuotaWarmNow } from "./chat-quota-warm-now.js";
 import { formatWarmingUsdForLocale } from "../../lib/openrouter-warming-limits.js";
@@ -108,6 +108,21 @@ export function ChatQuotaDetailsForProfile({ providerProfileId }: { providerProf
   const scope = chatId && chatId === snapshotChatId && branchId
     ? { chatId, branchId, providerProfileId, model, route } : null;
   const data = useChatQuotaModel(scope);
+  // A profile saved while the host stays mounted (the mobile Model sheet, the desktop Quota
+  // popover) hands out a NEW record — the provider store replaces its whole `profiles` array —
+  // and a save that moves none of the scope's five parts (chat, branch, profile, model, route)
+  // re-reads nothing by itself, so the block would keep the pre-save answer until the host was
+  // closed and opened again: a named refusal that outlives its cause. The save itself is the
+  // signal: the effect skips its first run (the mount already read through `useChatQuotaModel`'s
+  // own setScope) and re-reads the chat quota record through the shared model on any later
+  // change; the chat id comes from the model's own current scope, never a render closure's.
+  const previousProfile = useRef(profile);
+  useEffect(() => {
+    if (previousProfile.current === profile) return;
+    previousProfile.current = profile;
+    const scopeChatId = chatQuotaModel.getState().scope?.chatId;
+    if (scopeChatId) void chatQuotaModel.invalidate(scopeChatId);
+  }, [profile]);
   const nowMs = useCacheExpiryNow();
   const selection = scope ? { providerProfileId: scope.providerProfileId, model: scope.model, routeTag: scope.route, branchId: scope.branchId } : null;
   return (
