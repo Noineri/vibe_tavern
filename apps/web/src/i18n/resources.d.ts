@@ -3037,7 +3037,6 @@ export default interface Resources {
     "quota_chat_warm_now_paid": "A paid request with the current prompt and a 1-token response limit.",
     "quota_chat_warm_now_pending": "Waiting for the warming request…",
     "quota_chat_warm_now_provider_error": "OpenRouter error: {message}",
-    "quota_chat_warm_unavailable_no_character": "Warming needs a character, and this chat has none.",
     "quota_chat_warm_unavailable_no_profile": "Warming needs an active provider profile.",
     "quota_chat_warm_unavailable_non_rp": "Warming works in roleplay chats.",
     "quota_chat_warm_unavailable_unsupported_profile": "Warming needs the official OpenRouter address, Chat Completions and an API key.",

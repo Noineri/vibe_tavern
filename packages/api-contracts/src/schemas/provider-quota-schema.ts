@@ -354,9 +354,9 @@ export type ChatOpenRouterManualWarmOutcome = z.infer<typeof manualWarmOutcomeSc
 export const manualWarmProviderErrorSchema = z.object({ status: z.number().int(), message: z.string() }).strict();
 export type ChatOpenRouterManualWarmProviderError = z.infer<typeof manualWarmProviderErrorSchema>;
 /** Why the server offers no manual warm action here (ORR-108): what the scope read knows cheaply
- * and exactly, without assembling anything — a non-RP chat, no active provider profile, a chat
- * whose character is gone, or a profile the request cannot be built on. */
-export const manualWarmUnavailableReasonSchema = z.enum(["non-rp-chat", "no-profile", "no-character", "unsupported-profile"]);
+ * and exactly, without assembling anything — a non-RP chat, no active provider profile, or a
+ * profile the request cannot be built on. */
+export const manualWarmUnavailableReasonSchema = z.enum(["non-rp-chat", "no-profile", "unsupported-profile"]);
 export type ChatOpenRouterManualWarmUnavailableReason = z.infer<typeof manualWarmUnavailableReasonSchema>;
 /** Why a click's request never left (ORR-108): the warm runs no describe or transcribe step (owner
  * ruling 2026-12-18), so an image with no stored description and a voice note with no transcript

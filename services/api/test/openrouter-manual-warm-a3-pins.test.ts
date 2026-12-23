@@ -597,11 +597,12 @@ test("A3.9 a rejected claim answers 409 with a body that says so, and spends not
 });
 
 // ORR-108 — the scope read names the absence it sees and the quota record projects it as
-// `unavailable`, so the page says why no action is offered. `no-character` has no route-level
-// fixture: deleting a character cascades its chat row away (chats.character_id ON DELETE
-// CASCADE), so the route 404s before the scope read could name it — its mapping is pinned on the
-// class in openrouter-manual-actions.test.ts. A ready offer, a pending claim and the busy answer
-// are unchanged: every A3 test above reads them through the same readiness route.
+// `unavailable`, so the page says why no action is offered. There is no route-level fixture for
+// a missing character, and no `no-character` reason any more: deleting a character cascades its
+// chat row away (chats.character_id ON DELETE CASCADE), so the route 404s before any scope read
+// could see the gap, and the reason left the contract — a null authority is no offer and no name
+// (its pin is on the class in openrouter-manual-actions.test.ts). A ready offer, a pending claim
+// and the busy answer are unchanged: every A3 test above reads them through the same readiness route.
 
 test("a non-RP chat projects the non-rp-chat absence on its quota record", async () => {
   const h = await setup();

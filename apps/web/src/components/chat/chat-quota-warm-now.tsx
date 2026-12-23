@@ -35,7 +35,6 @@ function matchesScope(scope: ChatQuotaScope, intent: ChatOpenRouterManualWarmInt
 const UNAVAILABLE_REASON_KEYS = {
   "non-rp-chat": "quota_chat_warm_unavailable_non_rp",
   "no-profile": "quota_chat_warm_unavailable_no_profile",
-  "no-character": "quota_chat_warm_unavailable_no_character",
   "unsupported-profile": "quota_chat_warm_unavailable_unsupported_profile",
 } as const;
 const NOT_SENT_REASON_KEYS = {

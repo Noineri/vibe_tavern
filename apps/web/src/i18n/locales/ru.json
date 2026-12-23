@@ -5099,7 +5099,6 @@
   "quota_chat_warm_now_busy": "Дождитесь завершения текущего запроса.",
   "quota_chat_warm_unavailable_non_rp": "Прогрев работает в ролевых чатах.",
   "quota_chat_warm_unavailable_no_profile": "Для прогрева нужен активный профиль провайдера.",
-  "quota_chat_warm_unavailable_no_character": "Для прогрева нужен персонаж, а у этого чата его нет.",
   "quota_chat_warm_unavailable_unsupported_profile": "Для прогрева нужны официальный адрес OpenRouter, режим Chat Completions и API-ключ.",
   "quota_chat_warm_now_failed": "Не удалось подтвердить запрос прогрева. Проверьте «Квоту», прежде чем повторить попытку.",
   "quota_chat_warm_now_hit": "Зафиксировано попадание в кеш.",

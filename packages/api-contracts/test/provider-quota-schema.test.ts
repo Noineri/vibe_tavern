@@ -495,8 +495,10 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
   });
 
   // ORR-108 — the absence and the not-sent refusal name their cause: every `unavailable` reason
-  // parses as the record's manualWarm state, an unknown one is refused, and each `notSentReason`
-  // parses on a `not-sent` result while an unknown one is refused. Both objects are strict.
+  // parses as the record's manualWarm state, an unknown one is refused (`no-character` among
+  // them — it left the contract: a chat cannot outlive its character, so no consistent install
+  // holds a chat whose character row is gone), and each `notSentReason` parses on a `not-sent`
+  // result while an unknown one is refused. Both objects are strict.
   test("the manual warm's unavailable reasons and the not-sent reasons parse strictly", () => {
     const valid = {
       chatId: "chat_1",
@@ -509,11 +511,12 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
       lastReply: null,
     };
     const intent = { actionId: "123e4567-e89b-42d3-a456-426614174000", requestId: "req_1", branchId: "brnch_1", profileId: "prov_1", model: "model", route: "route" };
-    for (const reason of ["non-rp-chat", "no-profile", "no-character", "unsupported-profile"] as const) {
+    for (const reason of ["non-rp-chat", "no-profile", "unsupported-profile"] as const) {
       const unavailable = { status: "unavailable", reason } as const;
       expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: unavailable }).manualWarm).toEqual(unavailable);
     }
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable", reason: "no-reply" } }).success).toBe(false);
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable", reason: "no-character" } }).success).toBe(false);
     // Strict and exact: no reason, or any extra field beside the reason, refuses.
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable" } }).success).toBe(false);
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable", reason: "non-rp-chat", intent } }).success).toBe(false);

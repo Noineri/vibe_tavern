@@ -452,15 +452,15 @@ test("an empty branch stands in the scope with a null requestId and a landing me
 });
 
 // ORR-108 — the absence the scope read can name rides out of getManualReplay with the other
-// answers: the resolver's own two conditions, and the authority read's `no-character`. The quota
-// route itself cannot produce the no-character state through a fixture — deleting a character
-// cascades its chat row away (chats.character_id ON DELETE CASCADE), so the route 404s first —
-// and these two pins are the mapping fixtures on the real scope code.
-test("a chat without prompt authority offers the named absence instead of silence", async () => {
+// answers: the resolver's own two conditions. A null authority is a store inconsistency or a
+// race — a chat cannot outlive its character (chats.character_id NOT NULL ON DELETE CASCADE) —
+// so it is no offer and no name, and no route-level fixture can produce that state either:
+// deleting a character cascades its chat row away, so the route 404s first; the stub pins it.
+test("a chat whose prompt authority read answers null offers nothing, and no name", async () => {
   const h = await setup();
   h.deps.authority = async () => null;
   const actions = new OpenRouterManualActions(h.deps);
-  expect(await actions.getManualReplay(h.chatId, h.branchId)).toEqual({ unavailable: "no-character" });
+  expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
   actions.dispose();
 });
 

@@ -31,7 +31,6 @@ const intent: ChatOpenRouterManualWarmIntent = { actionId: "123e4567-e89b-42d3-a
 const UNAVAILABLE_KEYS: Readonly<Record<ChatOpenRouterManualWarmUnavailableReason, string>> = {
   "non-rp-chat": "quota_chat_warm_unavailable_non_rp",
   "no-profile": "quota_chat_warm_unavailable_no_profile",
-  "no-character": "quota_chat_warm_unavailable_no_character",
   "unsupported-profile": "quota_chat_warm_unavailable_unsupported_profile",
 };
 const NOT_SENT_KEYS: Readonly<Record<ChatOpenRouterManualWarmNotSentReason, string>> = {

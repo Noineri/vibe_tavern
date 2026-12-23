@@ -4963,7 +4963,6 @@
   "quota_chat_warm_now_busy": "Wait for the current request to finish.",
   "quota_chat_warm_unavailable_non_rp": "Warming works in roleplay chats.",
   "quota_chat_warm_unavailable_no_profile": "Warming needs an active provider profile.",
-  "quota_chat_warm_unavailable_no_character": "Warming needs a character, and this chat has none.",
   "quota_chat_warm_unavailable_unsupported_profile": "Warming needs the official OpenRouter address, Chat Completions and an API key.",
   "quota_chat_warm_now_failed": "Couldn’t confirm the warming request. Check Quota before trying again.",
   "quota_chat_warm_now_hit": "Cache hit reported.",

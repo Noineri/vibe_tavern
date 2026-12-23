@@ -26,7 +26,7 @@ export type ManualActionResult =
 type Current = { profile: StoredProviderProfileWithAuthorization };
 /** The absence the scope read itself can name without assembling anything (ORR-108): the two
  * conditions the resolver sees — a non-RP chat and no active provider profile. The scope adds
- * `no-character` and `unsupported-profile` on top; the union of all four is the contract's. */
+ * `unsupported-profile` on top; the union of all three is the contract's. */
 export type ManualScopeAbsence = { unavailable: Extract<ChatOpenRouterManualWarmUnavailableReason, "non-rp-chat" | "no-profile"> };
 type PreparedInput = Parameters<typeof prepareManualDispatch>[0];
 type Message = NonNullable<Awaited<ReturnType<StoreContainer["messages"]["getLastMessage"]>>>;
@@ -143,7 +143,7 @@ export class OpenRouterManualActions {
     // The pinned route's tag, or the empty string for Auto (ORR-109): a model whose preference has
     // no `routeTag` — no preference object at all, or a null tag — sends the warm where OpenRouter
     // routes it, exactly as an ordinary generation under Auto does.
-    const route = (model && profile?.openRouterModelPreferences?.[model]?.routeTag) ?? "";
+    const route = (model && profile.openRouterModelPreferences?.[model]?.routeTag) ?? "";
     const revision = "keyRevision" in profile ? profile.keyRevision : undefined;
     // No assistant-reply condition (owner ruling 2026-12-23): the warm is offered wherever an
     // ordinary generation can be sent from the chat, so an empty branch stands in the scope with
@@ -152,10 +152,12 @@ export class OpenRouterManualActions {
     // attachments included, so an attachment anywhere on the branch withholds nothing. The binding
     // still hashes the message: in its JSON `undefined` serializes as `null` and a message as an
     // object, so an empty branch and a message can never collide.
-    // A chat whose character is gone has no prompt authority to bind — the absence the authority
-    // read names (ORR-108). A last message that does not belong to this branch is a store
-    // inconsistency no user-facing sentence can claim, so it stays unnamed.
-    if (!authority) return { unavailable: "no-character" };
+    // A null authority is a store inconsistency or a race — the chat row or its character row
+    // moved under the read (a chat cannot outlive its character: `chats.characterId` is `notNull`
+    // with `onDelete: "cascade"`) — and no user-facing sentence can claim it, so it is no offer
+    // and no name. A last message that does not belong to this branch is the same kind of
+    // inconsistency and stays unnamed too.
+    if (!authority) return undefined;
     if (message && (message.chatId !== chatId || message.branchId !== branchId)) return undefined;
     // The profile the request is built on: the official OpenRouter preset and address, Chat
     // Completions, an API key with its revision and the model. No pinned route is demanded (ORR-109):
