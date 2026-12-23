@@ -12,7 +12,7 @@ import type { ValidatedBackup, DroppedArchiveEntry } from "../../domain/backup/b
 import type { MergeAnalysis } from "../../domain/backup/backup-merge-analysis.js";
 import type { AppliedMergeRestore } from "../../domain/backup/live-merge-restore.js";
 import type { RestorableArchive, RestorableArchiveKind, StagedReplaceRestore } from "../../domain/backup/restore-service.js";
-import type { PriorInstallBlockedReason, PriorInstallEntry } from "../../domain/backup/prior-installs.js";
+import type { PriorInstallBlockedReason, PriorInstallEntry, PriorInstallKind } from "../../domain/backup/prior-installs.js";
 import type { RestoreProgressSnapshot } from "../../domain/backup/restore-progress.js";
 import type { RecoveryRestoreResponse } from "./recovery-api.js";
 import type { PendingRestoreResult } from "../../server/pending-restore.js";
@@ -241,28 +241,34 @@ export type { RestorableArchive, RestorableArchiveKind };
 export type { MergeAccounting, MergePreviewDriftReason } from "../../domain/backup/merge-accounting.js";
 
 /**
- * The Data section's prior-install surface (RV-15, plan item 15 — the
- * owner's decision of 2026-12-12: show the disk space occupied by prior
- * installs in `backups/replaced-<timestamp>/` in Settings → Data and offer
- * manual removal of completed copies; protect any copy still required for
- * recovery). The inventory lists EVERY entry directly in `backups/` whose
- * WHOLE name matches the replaced-folder pattern the startup swap itself
- * writes — with the recursive size, the name's own moment (identity), and
- * per-entry `removable` answered through the ONE classifier the domain's
- * manual removal rechecks at deletion time. NO automatic deletion exists
- * anywhere on this surface: the removal is the user's explicit, confirmed
- * choice (the confirmation dialog is RV-16's), one named folder at a time.
- * Refusals are the domain's named `DomainError`s through the shared error
- * mapping, with the stable reasons documented on the operations below.
+ * The Data section's surface of the folders completed restores moved aside
+ * (RV-15, plan item 15 — the owner's decision of 2026-12-12: show the disk
+ * space occupied by prior installs in `backups/replaced-<timestamp>/` in
+ * Settings → Data and offer manual removal of completed copies; protect any
+ * copy still required for recovery; the owner's decision of 2026-12-23: the
+ * list carries two kinds of rows — "Prior install" and "Files overwritten
+ * by a merge" — under the two folder names, `replaced-<timestamp>` and
+ * `replaced-by-merge-<timestamp>`). The inventory lists EVERY entry
+ * directly in `backups/` whose WHOLE name matches either folder pattern the
+ * writers themselves write — with the recursive size, the name's own moment
+ * (identity), the row's `kind`, and per-entry `removable` answered through
+ * the ONE classifier the domain's manual removal rechecks at deletion time.
+ * NO automatic deletion exists anywhere on this surface: the removal is the
+ * user's explicit, confirmed choice (the confirmation dialog is RV-16's),
+ * one named folder at a time. Refusals are the domain's named
+ * `DomainError`s through the shared error mapping, with the stable reasons
+ * documented on the operations below.
  */
-/** One prior-install row — aliased from the domain module's own export (one
+/** One moved-aside row — aliased from the domain module's own export (one
  *  source per shape). The fields RV-16 renders: `name` (the folder's whole
- *  name, the identity the delete names), `replacedAt` (ISO UTC — the stamp
- *  the swap encoded in the name, the moment the old install was set aside),
- *  `bytes` (the recursive size, links never followed), `removable` (may be
- *  removed NOW), and `blockedReason` — null when removable, else one of the
- *  stable codes below. */
-export type { PriorInstallEntry, PriorInstallBlockedReason };
+ *  name, the identity the delete names), `kind` (the row's two kinds —
+ *  "install", the copy a replace's swap set aside, or "merge", the files a
+ *  live merge overwrote), `replacedAt` (ISO UTC — the stamp encoded in the
+ *  name, the moment the folder's name says), `bytes` (the recursive size,
+ *  links never followed), `removable` (may be removed NOW), and
+ *  `blockedReason` — null when removable, else one of the stable codes
+ *  below. */
+export type { PriorInstallEntry, PriorInstallBlockedReason, PriorInstallKind };
 
 /** The body of the prior-install delete: the folder's whole NAME directly in
  *  `<dataDir>/backups/` — it travels as the DELETE path parameter, and the
@@ -394,19 +400,22 @@ export interface BackupRuntimeApi {
   readRestoreStatus: () => Promise<BackupRestoreStatus>;
   /**
    * The prior-install inventory (RV-15): every `backups/replaced-<timestamp>`
-   * entry with its recursive size, the name's moment, and per-entry
+   * and `backups/replaced-by-merge-<timestamp>` entry with its recursive
+   * size, the name's moment, the row's `kind`, and per-entry
    * `removable`/`blockedReason` — see {@link PriorInstallEntry}. Read-only;
    * nothing here deletes.
    */
   listPriorInstalls: () => Promise<readonly PriorInstallEntry[]>;
   /**
-   * Remove ONE completed prior-install folder BY HAND (RV-15) — the user's
+   * Remove ONE completed moved-aside folder BY HAND (RV-15) — the user's
    * explicit choice, one named folder at a time, never automatic. The
-   * domain re-gates the name behind its ONE whole-name pattern and rechecks
-   * recovery ownership at deletion time. Stable refusal reasons in
+   * domain re-gates the name behind either whole folder pattern
+   * (`replaced-<timestamp>` or `replaced-by-merge-<timestamp>`) and
+   * rechecks recovery ownership at deletion time. Stable refusal reasons in
    * `details.reason` (RV-16's i18n keys):
-   * `invalid_prior_install_name` (the name is not the whole
-   * `replaced-<stamp>` pattern), `prior_install_not_found`,
+   * `invalid_prior_install_name` (the name is not a whole
+   * `replaced-<timestamp>` or `replaced-by-merge-<timestamp>` folder
+   * directly in the backups folder), `prior_install_not_found`,
    * `unsafe_prior_install_path` (the entry is a plain file or a symbolic
    * link — never followed, never removed), `protected_by_pending_restore`
    * (a live pending-restore marker exists — the same code the archive

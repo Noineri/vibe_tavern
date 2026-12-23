@@ -2183,7 +2183,10 @@ describe("the changed-after-copy record (RV-6)", () => {
 // and a completed swap names it on the recorded applied result — so "no
 // unexplained replaced folder and a live database present" proves no swap
 // began, the damaged file is set aside by a rename, the outcome is recorded,
-// and the boot proceeds; anything unexplained keeps today's refusal.
+// and the boot proceeds; anything unexplained keeps today's refusal. A live
+// merge's aside folder carries a name of its own (`replaced-by-merge-<stamp>`,
+// the owner's decision of 2026-12-23) and is never swap evidence — the scan
+// reads `replaced-` names only.
 describe("the damaged marker's launch rule (RV-3b)", () => {
 	it("RV-3b (supervisor's fault F2, found 2026-12-13): a garbled marker on an intact install starts ordinarily — the damaged file is set aside by a rename and the outcome says the restore did not happen", async () => {
 		const install = await makeInstall("A");
@@ -2284,6 +2287,39 @@ describe("the damaged marker's launch rule (RV-3b)", () => {
 		expect(outcome.reason).toBe("corrupt_marker");
 		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
 		expect(await readLiveRestoreMarker(install.dataDir)).not.toBeNull();
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	// The owner's decision of 2026-12-23: a live merge's aside folder carries
+	// a name of its own (`replaced-by-merge-<stamp>`), so the disk-truth scan
+	// — which reads `replaced-` names only — never meets a merge's leftover
+	// under the swap's name. A merge's folder standing alone (no recorded
+	// applied restore names it — the merge writes no marker and holds every
+	// write off while it runs) is NOT evidence that a swap began: the boot
+	// sets the damaged marker aside and proceeds, exactly as on an intact
+	// install, and the merge's folder survives untouched.
+	it("RV-3b: a merge's aside folder standing alone is no evidence that a swap began — the damaged marker is set aside and the boot proceeds", async () => {
+		const install = await makeInstall("A");
+		const garbled = "{ this is not json";
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), garbled, "utf-8");
+		const mergeAsideName = `replaced-by-merge-${FIXED_STAMP}`;
+		await mkdir(join(install.backupsDir, mergeAsideName, "characters", "shared"), { recursive: true });
+		await writeFile(join(install.backupsDir, mergeAsideName, "characters", "shared", "avatar.png"), "aside-by-merge", "utf-8");
+		const filesBefore = await fileHashes(install, [...install.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = expectStatus(await runHook(install), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// The damaged file is set aside — the swap-evidence scan found nothing
+		// in the merge's folder to hold the install hostage for.
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(false);
+		await setAsideMarkerName(install);
+		expect(await readLiveRestoreMarker(install.dataDir)).toBeNull();
+		// The merge's aside folder survives the boot whole — never a sweep's
+		// or a scan's food.
+		expect(await readFile(join(install.backupsDir, mergeAsideName, "characters", "shared", "avatar.png"), "utf-8")).toBe("aside-by-merge");
+		// Nothing else moved.
+		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
 	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("RV-3b: a damaged marker beside a missing live database never starts — refused and kept (the swap may sit mid-move)", async () => {

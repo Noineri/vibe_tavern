@@ -203,10 +203,11 @@ function requestIsDirectLocal(c: Context): boolean {
  *
  * GET /api/backup/prior-installs + DELETE /api/backup/prior-installs/:name
  * (RV-15, plan item 15 — the owner's decision on the review's choice 5):
- * the Data section's prior-install surface — the inventory of the kept
- * `backups/replaced-<timestamp>/` folders with their recursive size,
- * identity and per-entry `removable`, and the BY-HAND removal of ONE
- * completed copy. The routes add nothing: both delegate to the domain
+ * the Data section's surface of the folders completed restores moved aside —
+ * the inventory of the kept `backups/replaced-<timestamp>/` and
+ * `backups/replaced-by-merge-<timestamp>/` folders with their recursive
+ * size, identity, `kind` and per-entry `removable`, and the BY-HAND removal
+ * of ONE completed copy. The routes add nothing: both delegate to the domain
  * module (`domain/backup/prior-installs.ts`), whose name-pattern gate,
  * shape rule and DELETION-TIME recovery-ownership recheck are the safety
  * (a wrong removal there deletes the user's whole prior install). There is
@@ -434,8 +435,9 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
     .delete("/api/backup/prior-installs/:name", async (c) => {
       // Hono decodes the percent-encoding; the name reaches the domain
       // module's own gate, which refuses anything that is not the whole
-      // `replaced-<timestamp>` pattern before any path is built — and
-      // rechecks recovery ownership right before the removal (RV-15).
+      // `replaced-<timestamp>` or `replaced-by-merge-<timestamp>` pattern
+      // before any path is built — and rechecks recovery ownership right
+      // before the removal (RV-15).
       await runtime.deletePriorInstall({ name: c.req.param("name") });
       return c.json({ deleted: true }, 200, { "Cache-Control": "no-store" });
     });

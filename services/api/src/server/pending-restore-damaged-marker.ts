@@ -41,8 +41,10 @@
  * directory) out of the path the boot reads — never deleted, byte-preserved
  * for inspection as `pending-restore.json.set-aside-<stamp>` directly in
  * `backups/` (a name no lister, sweep or retention rule matches: the
- * prior-install inventory takes `replaced-<stamp>` only, the archive list
- * `.vtbackup`, the start-up sweep only `backups/staging/` children).
+ * prior-install inventory takes the two folder-name patterns only —
+ * `replaced-<stamp>` and the merge's `replaced-by-merge-<stamp>` — the
+ * archive list `.vtbackup`, the start-up sweep only `backups/staging/`
+ * children).
  * Best-effort: a failed rename answers null and the caller keeps today's
  * refusal — the boot then refuses over the still-live marker exactly as
  * before. The rename goes through the hook's own move seam (the bounded

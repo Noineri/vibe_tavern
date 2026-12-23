@@ -558,14 +558,19 @@ export type PriorInstallsOutcome =
   | { readonly kind: "refused" };
 
 /**
- * `GET /api/backup/prior-installs` — the inventory of completed prior-install
- * copies in `backups/replaced-<timestamp>/` (RV-15): name, the name's moment,
- * recursive size, and the per-entry removability the server's ONE classifier
- * derived (a live pending-restore marker protects everything; the delete
- * rechecks it at deletion time). Field-by-field over exactly the fields the
- * rows read — a list this build cannot trust is the failed-list line, never
- * half-usable rows; `removable` and `blockedReason` are the classifier's pair
- * and must hold together, so a body splitting them is refused too.
+ * `GET /api/backup/prior-installs` — the inventory of the folders completed
+ * restores moved aside, in `backups/replaced-<timestamp>/` and
+ * `backups/replaced-by-merge-<timestamp>/` (RV-15): name, the row's `kind`
+ * ("install" — the copy a replace's swap set aside; "merge" — the files a
+ * live merge overwrote), the name's moment, recursive size, and the
+ * per-entry removability the server's ONE classifier derived (a live
+ * pending-restore marker protects everything; the delete rechecks it at
+ * deletion time). Field-by-field over exactly the fields the rows read — a
+ * list this build cannot trust is the failed-list line, never half-usable
+ * rows; `kind` is the row's own identity of what its name carries, so an
+ * entry without it or with a foreign one is refused; `removable` and
+ * `blockedReason` are the classifier's pair and must hold together, so a
+ * body splitting them is refused too.
  */
 export async function listPriorInstalls(): Promise<PriorInstallsOutcome> {
   let response: Response;
@@ -588,8 +593,11 @@ export async function listPriorInstalls(): Promise<PriorInstallsOutcome> {
     if (typeof item !== "object" || item === null) return { kind: "refused" };
     const entry = item as Record<string, unknown>;
     if (typeof entry["name"] !== "string" || entry["name"] === "") return { kind: "refused" };
-    // `replacedAt` is the stamp the swap encoded in the folder's name — the
-    // rows render it through the ONE archive date formatter (FIX-V1), never a
+    // `kind` is the row's two kinds — a missing or foreign one is a body
+    // this build cannot trust (the failed-list line, never a guessed row).
+    if (entry["kind"] !== "install" && entry["kind"] !== "merge") return { kind: "refused" };
+    // `replacedAt` is the stamp the folder's name encodes — the rows render
+    // it through the ONE archive date formatter (FIX-V1), never a
     // component-side re-derivation.
     if (typeof entry["replacedAt"] !== "string") return { kind: "refused" };
     if (typeof entry["bytes"] !== "number" || !Number.isFinite(entry["bytes"])) return { kind: "refused" };
@@ -611,12 +619,12 @@ export type PriorInstallDeleteOutcome =
  * `DELETE /api/backup/prior-installs/:name` — one named copy, removed by the
  * user's explicit confirmed choice (the confirm dialog is the block's). No
  * client-side name gate: the server's ONE pattern gate refuses anything that
- * is not the whole `replaced-<stamp>` name before any path is built, and its
- * deletion-time recheck re-reads the pending-restore marker — the named
- * refusals (`prior_install_not_found`, `unsafe_prior_install_path`,
- * `protected_by_pending_restore`) map to the section's sentences. A failed
- * removal (the connection died) answers the answer-less facts — a retryable
- * state, never a throw.
+ * is not the whole `replaced-<timestamp>` or `replaced-by-merge-<timestamp>`
+ * name before any path is built, and its deletion-time recheck re-reads the
+ * pending-restore marker — the named refusals (`prior_install_not_found`,
+ * `unsafe_prior_install_path`, `protected_by_pending_restore`) map to the
+ * section's sentences. A failed removal (the connection died) answers the
+ * answer-less facts — a retryable state, never a throw.
  */
 export async function deletePriorInstall(name: string): Promise<PriorInstallDeleteOutcome> {
   let response: Response;

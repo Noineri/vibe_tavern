@@ -1,22 +1,24 @@
 /**
- * RV-15_prior_install_api — the prior-install surface at the wire (DATA_
- * BACKUP_RESTORE_PLAN wave 9, item 15): GET /api/backup/prior-installs (the
- * Data section's inventory of the `backups/replaced-<timestamp>/` folders —
- * size, identity, `removable` and the stable blocked reasons) and DELETE
- * /api/backup/prior-installs/:name (the explicit manual removal of one
- * completed copy), through the real adapter and the shared error mapping
- * (the backup-archives-api.test.ts construction: real stores, one Hono app
- * with the backup routes, `app.request(...)`).
+ * RV-15_prior_install_api — the Data section's moved-aside surface at the
+ * wire (DATA_BACKUP_RESTORE_PLAN wave 9, item 15): GET
+ * /api/backup/prior-installs (the inventory of the
+ * `backups/replaced-<timestamp>/` and `backups/replaced-by-merge-<timestamp>/`
+ * folders — size, identity, `kind`, `removable` and the stable blocked
+ * reasons) and DELETE /api/backup/prior-installs/:name (the explicit manual
+ * removal of one completed copy), through the real adapter and the shared
+ * error mapping (the backup-archives-api.test.ts construction: real stores,
+ * one Hono app with the backup routes, `app.request(...)`).
  *
  * Pinned here: the wire shape RV-16 renders — `{ priorInstalls: [{ name,
- * replacedAt, bytes, removable, blockedReason }] }` with `Cache-Control:
- * no-store` (a prior install can hold API keys, exactly like the archive
- * list); the removal answers `{ deleted: true }` and removes exactly the
- * named folder; the domain's refusals surface as their named rejections —
- * `invalid_prior_install_name` (400), `prior_install_not_found` (404),
- * `protected_by_pending_restore` (409), `unsafe_prior_install_path` (422).
- * The routes add no logic of their own: the domain module
- * (domain/backup/prior-installs.ts) is the one that answers.
+ * kind, replacedAt, bytes, removable, blockedReason }] }` with
+ * `Cache-Control: no-store` (a prior install can hold API keys, exactly like
+ * the archive list); the removal answers `{ deleted: true }` and removes
+ * exactly the named folder; the domain's refusals surface as their named
+ * rejections — `invalid_prior_install_name` (400),
+ * `prior_install_not_found` (404), `protected_by_pending_restore` (409),
+ * `unsafe_prior_install_path` (422). The routes add no logic of their own:
+ * the domain module (domain/backup/prior-installs.ts) is the one that
+ * answers.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
@@ -31,6 +33,7 @@ import { pendingRestoreMarkerPath } from "../src/domain/backup/pending-restore-m
 
 const LIST_URL = "/api/backup/prior-installs";
 const OLD_NAME = "replaced-2026-12-01T10-00-00-000Z";
+const MERGE_NAME = "replaced-by-merge-2026-12-03T10-00-00-000Z";
 
 interface ErrorEnvelope {
 	error: { kind: string; message: string; resource?: string; details?: Record<string, unknown> };
@@ -38,6 +41,7 @@ interface ErrorEnvelope {
 
 interface WirePriorInstall {
 	name: string;
+	kind: string;
 	replacedAt: string;
 	bytes: number;
 	removable: boolean;
@@ -90,20 +94,24 @@ afterEach(async () => {
 });
 
 describe("GET /api/backup/prior-installs — the inventory", () => {
-	it("answers the wire shape RV-16 renders, with no-store", async () => {
+	it("answers the wire shape RV-16 renders, with no-store — each row carrying the kind its own pattern says", async () => {
 		await seedPriorInstall(OLD_NAME);
+		await seedPriorInstall(MERGE_NAME);
 		const res = await app.request(LIST_URL);
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
 		const body = (await res.json()) as { priorInstalls: WirePriorInstall[] };
-		expect(body.priorInstalls).toHaveLength(1);
-		const entry = body.priorInstalls[0];
-		if (entry === undefined) throw new Error("the list answered no entry for the seeded folder");
-		expect(entry.name).toBe(OLD_NAME);
-		expect(entry.replacedAt).toBe("2026-12-01T10:00:00.000Z");
-		expect(entry.bytes).toBe(Buffer.byteLength("prior install bytes", "utf-8"));
-		expect(entry.removable).toBe(true);
-		expect(entry.blockedReason).toBeNull();
+		expect(body.priorInstalls).toHaveLength(2);
+		expect(body.priorInstalls.map((entry) => entry.name)).toEqual([MERGE_NAME, OLD_NAME]);
+		expect(body.priorInstalls.map((entry) => entry.kind)).toEqual(["merge", "install"]);
+		for (const entry of body.priorInstalls) {
+			expect(entry.removable).toBe(true);
+			expect(entry.blockedReason).toBeNull();
+		}
+		const install = body.priorInstalls.find((entry) => entry.name === OLD_NAME);
+		if (install === undefined) throw new Error("the list answered no entry for the seeded install");
+		expect(install.replacedAt).toBe("2026-12-01T10:00:00.000Z");
+		expect(install.bytes).toBe(Buffer.byteLength("prior install bytes", "utf-8"));
 	});
 
 	it("carries the stable blocked reason when a live marker protects the folder", async () => {

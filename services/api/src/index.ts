@@ -25,9 +25,10 @@ export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/ba
 // and the live merge's answer — the ONE declaration, re-exported for the
 // client (type-only, like every wire shape above).
 export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/backup-api.js";
-// RV-15: the prior-install surface's wire shapes — the inventory row and its
-// stable blocked reasons (type-only, like every wire shape above).
-export type { PriorInstallEntry, PriorInstallBlockedReason } from "./api/contract/backup-api.js";
+// RV-15: the prior-install surface's wire shapes — the inventory row, its
+// two kinds and its stable blocked reasons (type-only, like every wire
+// shape above).
+export type { PriorInstallEntry, PriorInstallBlockedReason, PriorInstallKind } from "./api/contract/backup-api.js";
 // OF-13: the running restore preparation's step facts — the progress routes'
 // wire answer and the step codes the interface words (type-only, like every
 // wire shape above).

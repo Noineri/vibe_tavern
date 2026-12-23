@@ -664,8 +664,19 @@ describe("the archives already in backups/", () => {
 describe("the prior installs (RV-16)", () => {
 	const ENTRY: PriorInstallEntry = {
 		name: "replaced-2026-12-02T00-00-00-000Z",
+		kind: "install",
 		replacedAt: "2026-12-02T00:00:00.000Z",
 		bytes: 7340032,
+		removable: true,
+		blockedReason: null,
+	};
+	// The merge's own kind of row — the files a live merge overwrote, under
+	// the merge's own folder name (the owner's decision of 2026-12-23).
+	const MERGE_ENTRY: PriorInstallEntry = {
+		name: "replaced-by-merge-2026-12-03T00-00-00-000Z",
+		kind: "merge",
+		replacedAt: "2026-12-03T00:00:00.000Z",
+		bytes: 1048576,
 		removable: true,
 		blockedReason: null,
 	};
@@ -673,16 +684,24 @@ describe("the prior installs (RV-16)", () => {
 	it("lists a valid body and refuses a hostile item", async () => {
 		globalThis.fetch = mockFetch(async (input) => {
 			record(String(input), "GET", null);
-			return jsonOk({ priorInstalls: [ENTRY] });
+			return jsonOk({ priorInstalls: [ENTRY, MERGE_ENTRY] });
 		});
 		const listed = await backupApi.listPriorInstalls();
-		expect(listed).toEqual({ kind: "list", priorInstalls: [ENTRY] });
+		expect(listed).toEqual({ kind: "list", priorInstalls: [ENTRY, MERGE_ENTRY] });
 		expect(calls[0]?.url).toBe("/api/backup/prior-installs");
 
 		// A blocked reason this build does not know is a body it cannot trust.
 		globalThis.fetch = mockFetch(async () =>
 			jsonOk({ priorInstalls: [{ ...ENTRY, removable: false, blockedReason: "mysterious" }] }),
 		);
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+
+		// The row's `kind` is the row's own identity of what its name carries:
+		// a missing or foreign one is a body this build cannot trust.
+		const { kind: _missing, ...withoutKind } = ENTRY;
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [withoutKind] }));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [{ ...ENTRY, kind: "prior" }] }));
 		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
 
 		// The server's classifier derives removable and blockedReason together —

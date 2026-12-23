@@ -55,8 +55,11 @@
  *      identity file is rewritten to the NEW id in the staged tree, so its
  *      media lands under a folder carrying the new identity — never the old
  *      one. Live content an operation overwrites moves aside WHOLE into the
- *      `replaced-<stamp>` folder in `backups/` (the prior-install
- *      inventory's own name shape) — never deleted.
+ *      `replaced-by-merge-<stamp>` folder in `backups/` — a name of its own
+ *      kind (restore-point-retention.ts's merge-aside pattern), so the Data
+ *      section's list tells the files a merge overwrote from a swap's prior
+ *      install, and the start-up swap's own scan never meets the merge's
+ *      leftovers under the swap's name — never deleted.
  *   7. the library-changed signal (BR-13d) — after the writes are complete
  *      (the transaction and the operations) and BEFORE the hold is released:
  *      `notifyLibraryChanged("merge")` awaits every holder's drop while
@@ -534,10 +537,14 @@ async function applyAdmitted(
 	} else {
 		mediaOps = await deriveMediaOps(input, scopeRoot, planResult.mediaPlan);
 	}
-	// The aside folder for live content an operation overwrites — the
-	// prior-install inventory's own name shape (`replaced-` plus the stamp;
-	// restore-point-retention.ts), the spelling the start-up hook uses.
-	const asideDirName = `replaced-${backupTimestamp(createdAt)}`;
+	// The aside folder for live content an operation overwrites — a name of
+	// its own kind, `replaced-by-merge-` plus the stamp (restore-point-
+	// retention.ts's merge-aside pattern, the SAME stamp the swap's name
+	// spells): the Data section's list tells a row by it — the files a merge
+	// overwrote are not a prior install — and the start-up swap's own scan
+	// (which reads `replaced-` names only) no longer meets the merge's
+	// leftovers under the swap's name.
+	const asideDirName = `replaced-by-merge-${backupTimestamp(createdAt)}`;
 	const opsReport = await applyMergeOpsLive({
 		dataDirAbs: dataDir,
 		scopeRoot,

@@ -291,9 +291,13 @@ let archiveDeleteRefusal: "not_found" | null = null;
 
 /** One removable completed copy, one copy a live pending-restore marker
  *  protects, and one foreign non-folder entry with a replaced name — the
- *  three row states the inventory answers (RV-15's classifier). */
+ *  three row states the inventory answers (RV-15's classifier). Each row
+ *  carries `kind` — the row's own identity of what its name carries (the
+ *  owner's decision of 2026-12-23); a fixture without it would render the
+ *  section's failed-list line, which is not the test's subject. */
 const PRIOR_REMOVABLE = {
   name: "replaced-2026-12-02T00-00-00-000Z",
+  kind: "install",
   replacedAt: "2026-12-02T00:00:00.000Z",
   bytes: 7340032,
   removable: true,
@@ -301,6 +305,7 @@ const PRIOR_REMOVABLE = {
 };
 const PRIOR_PROTECTED = {
   name: "replaced-2026-12-03T00-00-00-000Z",
+  kind: "install",
   replacedAt: "2026-12-03T00:00:00.000Z",
   bytes: 15728640,
   removable: false,
@@ -308,6 +313,7 @@ const PRIOR_PROTECTED = {
 };
 const PRIOR_UNSAFE = {
   name: "replaced-2026-12-04T00-00-00-000Z",
+  kind: "install",
   replacedAt: "2026-12-04T00:00:00.000Z",
   bytes: 52428800,
   removable: false,

@@ -24,6 +24,12 @@
  * - the `applying` window: the hold reads `preparing` during the validation,
  *   `applying` from the transition to the release — also when the run throws
  *   — and `idle` after;
+ * - an operation that overwrites live content moves the original aside WHOLE
+ *   into the merge's OWN aside folder `backups/replaced-by-merge-<stamp>/`,
+ *   the outcome's `movedAsideDir` names it, and no folder with the startup
+ *   swap's `replaced-<stamp>` name is ever created (the owner's decision of
+ *   2026-12-23: the list tells the merge's files from a prior install by the
+ *   name alone);
  * - a failing file operation is on the outcome by name, with the database
  *   already merged, and never absorbs into a clean answer;
  * - a failed ENGINE run leaves the working file and its rows exactly as they
@@ -65,6 +71,7 @@ import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.j
 import { __resetRestoreHoldForTests, getRestoreHold } from "../src/domain/backup/restore-hold.js";
 import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot, type RestoreProgressStep } from "../src/domain/backup/restore-progress.js";
 import { applyLiveMergeRestore } from "../src/domain/backup/live-merge-restore.js";
+import { isReplacedDirName } from "../src/domain/backup/restore-point-retention.js";
 import { __resetLibraryChangedForTests, onLibraryChanged } from "../src/domain/library-changed.js";
 import { pendingRestoreResultPath, readPendingRestoreResult, type PendingRestoreResult } from "../src/server/restore-result.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
@@ -345,6 +352,44 @@ describe("the live merge apply (BR-13c)", () => {
 		// The staged extraction is consumed: this upload's extracted tree is
 		// gone (the upload dir itself stays BR-4's — the start-up sweep's).
 		expect(await stat(join(backupStagingRoot(target.dataDir), uploadId, "extracted")).then(() => true, () => false)).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("an operation that overwrites live content lands the original under backups/replaced-by-merge-<stamp>/ — the outcome names it, and no swapped-named folder is created", async () => {
+		const target = await makeTarget("vt-live-merge-target-");
+		// «Take from backup»: the shared character is a CONFLICT and arrives as
+		// an overwrite — its live folder moves aside whole before the staged
+		// folder takes its name (the live merge's own aside move).
+		const { answer, outcome } = await runLiveMerge(target, "take-backup");
+
+		expect(outcome?.status).toBe("applied");
+		// The outcome's moved-aside folder carries the merge's OWN name kind —
+		// `replaced-by-merge-` plus the stamp — never the startup swap's
+		// `replaced-<stamp>` (the owner's decision of 2026-12-23: the Data
+		// section's list tells the files a merge overwrote from a prior
+		// install by the name alone).
+		const movedAsideDir = outcome?.movedAsideDir;
+		if (movedAsideDir === null || movedAsideDir === undefined) throw new Error("the overwriting merge recorded no moved-aside folder");
+		expect(movedAsideDir).toMatch(/^replaced-by-merge-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/);
+		// The backups folder holds NO folder with the swap's own name — the
+		// merge's leftover must never stand under it.
+		const backupsNames = await readdir(join(target.dataDir, "backups"));
+		expect(backupsNames.filter((name) => isReplacedDirName(name))).toEqual([]);
+		// The original live content sits whole in the merge's aside folder:
+		// the shared character's identity file (the TARGET's id) and the
+		// target's own avatar bytes.
+		const asideIdentity = (await readFile(join(target.dataDir, "backups", movedAsideDir, "characters", SHARED_CHAR_ID, CHARACTER_IDENTITY_FILE), "utf8")).trim();
+		expect(asideIdentity).toBe(SHARED_CHAR_ID);
+		const asideAvatar = await readFile(join(target.dataDir, "backups", movedAsideDir, "characters", SHARED_CHAR_ID, "avatar.png"));
+		expect(Buffer.from(asideAvatar).equals(Buffer.from(AVATAR_A))).toBe(true);
+		// The live tree carries the staged folder under the SAME name (the
+		// registry's mapping for the id keeps pointing there) with the
+		// backup's bytes — the overwrite landed.
+		expect(await target.stores.characterDirectory.resolve(SHARED_CHAR_ID)).toBe(SHARED_CHAR_ID);
+		const liveAvatar = await readFile(join(target.dataDir, "characters", SHARED_CHAR_ID, "avatar.png"));
+		expect(Buffer.from(liveAvatar).equals(Buffer.from(AVATAR_B))).toBe(true);
+		// The overwrite's aside folder is the ONLY moved-aside folder: every
+		// other operation landed fresh.
+		expect(answer.mediaOpCount).toBe(2);
 	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a landed merge leaves the hold idle and never staged — the gate completes the run as applied", async () => {

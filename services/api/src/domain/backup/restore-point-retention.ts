@@ -40,7 +40,21 @@ const RESTORE_POINT_NAME_PATTERN = new RegExp(`^pre-restore-${BACKUP_TIMESTAMP_S
  * {@link isReplacedDirName} for the marker gate, which must accept nothing
  * else (BR-6b/B).
  */
-const REPLACED_DIR_NAME_PATTERN = new RegExp(`^replaced-${BACKUP_TIMESTAMP_STAMP_PATTERN}$`);
+const REPLACED_DIR_NAME_PREFIX = "replaced-";
+const REPLACED_DIR_NAME_PATTERN = new RegExp(`^${REPLACED_DIR_NAME_PREFIX}${BACKUP_TIMESTAMP_STAMP_PATTERN}$`);
+
+/**
+ * The whole-name pattern of the folders a LIVE merge's own aside moves write
+ * — `replaced-by-merge-` plus the SAME stamp, never a second spelling of it.
+ * The merge's folder takes a name of its own kind so the Data section's list
+ * can tell the files a merge overwrote from a swap's prior install, and the
+ * start-up swap's own scan (which reads `replaced-` names only) never meets
+ * a merge's leftovers under the swap's name. The swap's pattern answers
+ * false for this name and this pattern answers false for the swap's — the
+ * two kinds never blur.
+ */
+const MERGE_ASIDE_DIR_NAME_PREFIX = "replaced-by-merge-";
+const MERGE_ASIDE_DIR_NAME_PATTERN = new RegExp(`^${MERGE_ASIDE_DIR_NAME_PREFIX}${BACKUP_TIMESTAMP_STAMP_PATTERN}$`);
 
 /** True when this whole name is one of THIS unit's restore-point files —
  *  exported for the startup hook's marker gate, which reuses the one
@@ -57,6 +71,18 @@ export function isReplacedDirName(name: string): boolean {
 	return REPLACED_DIR_NAME_PATTERN.test(name);
 }
 
+/** True when this whole name is one of the LIVE merge's aside folders — the
+ *  name the merge's overwritten live content moves aside into (`replaced-by-
+ *  merge-` plus the same stamp). Exported beside {@link isReplacedDirName}
+ *  for the prior-install inventory, which lists each kind by its own
+ *  pattern, and for the delete's name gate. The swap's own pattern answers
+ *  false for this name on purpose: the marker gate and the damaged-marker
+ *  scan must never meet a merge's leftover under the swap's name (the merge
+ *  writes no marker and holds every write off while it runs). */
+export function isMergeAsideDirName(name: string): boolean {
+	return MERGE_ASIDE_DIR_NAME_PATTERN.test(name);
+}
+
 /** Parse THIS unit's own name pattern; null for anything else. Exported (not
  *  restated) for the restorable-archive listing's `archivedAt` (FIX-V1): the
  *  ONE parser of THIS pattern, consumed where the archive row is built. */
@@ -67,16 +93,41 @@ export function parseRestorePointTimestamp(name: string): number | null {
 	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
 }
 
+/**
+ * The ONE stamp-to-moment conversion the two folder parsers answer through:
+ * the captured groups to their UTC moment, refused (null) unless the moment
+ * re-encodes through `backupTimestamp` into exactly the name it came from.
+ * A shaped-but-impossible stamp (`…-13-40T99-99-99-999Z`) normalizes to some
+ * other moment — and a name neither writer could have written (both encode
+ * their stamps through `backupTimestamp`) is never a folder of either kind.
+ */
+function folderStampMomentOf(name: string, prefix: string, match: RegExpExecArray): number | null {
+	const [, year, month, day, hour, minute, second, ms] = match;
+	const moment = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+	return `${prefix}${backupTimestamp(new Date(moment))}` === name ? moment : null;
+}
+
 /** Parse the replaced-folder pattern above into the moment the swap took the
- *  old install aside; null for anything else. Exported for the prior-install
- *  inventory's `replacedAt` (RV-15): the ONE parser of THIS pattern, beside
- *  the restore-point parser above — the identity a consumer renders, never
- *  restated. */
+ *  old install aside; null for anything else — including a stamp whose
+ *  calendar fields do not round-trip (no writer's name). Exported for the
+ *  prior-install inventory's `replacedAt` (RV-15): the ONE parser of THIS
+ *  pattern, beside the restore-point parser above — the identity a consumer
+ *  renders, never restated. */
 export function parseReplacedDirTimestamp(name: string): number | null {
 	const match = REPLACED_DIR_NAME_PATTERN.exec(name);
 	if (match === null) return null;
-	const [, year, month, day, hour, minute, second, ms] = match;
-	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+	return folderStampMomentOf(name, REPLACED_DIR_NAME_PREFIX, match);
+}
+
+/** Parse the merge-aside pattern above into the moment the merge's operation
+ *  took the live content aside; null for anything else — including a stamp
+ *  whose calendar fields do not round-trip (no writer's name). The ONE
+ *  parser of THIS pattern, the prior-install inventory's `replacedAt` for a
+ *  merge-kind row — the same FIX-V1 principle as its sibling above. */
+export function parseMergeAsideDirTimestamp(name: string): number | null {
+	const match = MERGE_ASIDE_DIR_NAME_PATTERN.exec(name);
+	if (match === null) return null;
+	return folderStampMomentOf(name, MERGE_ASIDE_DIR_NAME_PREFIX, match);
 }
 
 /**

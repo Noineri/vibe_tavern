@@ -25,7 +25,13 @@ import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { retainRestorePoints } from "../src/domain/backup/restore-point-retention.js";
+import {
+	isMergeAsideDirName,
+	isReplacedDirName,
+	parseMergeAsideDirTimestamp,
+	parseReplacedDirTimestamp,
+	retainRestorePoints,
+} from "../src/domain/backup/restore-point-retention.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/pending-restore-marker-live.js";
 
 /** Restore-point names with DISTINCT chronological stamps — retention's own
@@ -181,5 +187,43 @@ describe("retainRestorePoints — RV-3: a live marker's restore point survives",
 		});
 		const removed = await retainRestorePoints(backupsDir, 3, QUIET_LOG);
 		expect(removed).toEqual([NAMES[0]]);
+	});
+});
+
+// The owner's decision of 2026-12-23: the live merge's aside folder takes a
+// name of its own (`replaced-by-merge-<stamp>`), so the Data section's list
+// can tell the files a merge overwrote from a swap's prior install, and the
+// start-up swap's own scan (which reads `replaced-` names only) never meets
+// a merge's leftover under the swap's name. The two whole-name patterns are
+// built from the ONE stamp pattern in the module — each name matches its own
+// pattern and never the other's.
+describe("the merge's aside name — its own pattern beside the swap's", () => {
+	const SWAP_NAME = "replaced-2026-12-01T10-00-00-000Z";
+	const MERGE_NAME = "replaced-by-merge-2026-12-01T10-00-00-000Z";
+	const MERGE_STAMP_ISO = "2026-12-01T10:00:00.000Z";
+
+	it("the merge's name matches its own pattern and NOT the swap's — the kinds never blur", () => {
+		expect(isMergeAsideDirName(MERGE_NAME)).toBe(true);
+		expect(isReplacedDirName(MERGE_NAME)).toBe(false);
+	});
+
+	it("the swap's name does not match the merge's pattern", () => {
+		expect(isReplacedDirName(SWAP_NAME)).toBe(true);
+		expect(isMergeAsideDirName(SWAP_NAME)).toBe(false);
+	});
+
+	it("the merge parser answers the stamp's moment — and null for anything else, including the swap's name, a foreign shape and a shaped-but-impossible stamp", () => {
+		expect(parseMergeAsideDirTimestamp(MERGE_NAME)).toBe(Date.parse(MERGE_STAMP_ISO));
+		expect(parseMergeAsideDirTimestamp(SWAP_NAME)).toBeNull();
+		expect(parseMergeAsideDirTimestamp("replaced-by-merge-not-a-stamp")).toBeNull();
+		expect(parseMergeAsideDirTimestamp(`../${MERGE_NAME}`)).toBeNull();
+		// A stamp whose calendar fields cannot round-trip normalizes to some
+		// other moment — a name no writer could have encoded is not a folder
+		// name of this kind.
+		expect(parseMergeAsideDirTimestamp("replaced-by-merge-2026-13-40T99-99-99-999Z")).toBeNull();
+		// The swap parser keeps the same truth for its own pattern.
+		expect(parseReplacedDirTimestamp(SWAP_NAME)).toBe(Date.parse(MERGE_STAMP_ISO));
+		expect(parseReplacedDirTimestamp(MERGE_NAME)).toBeNull();
+		expect(parseReplacedDirTimestamp("replaced-2026-13-40T99-99-99-999Z")).toBeNull();
 	});
 });
