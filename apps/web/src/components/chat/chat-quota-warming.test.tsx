@@ -354,13 +354,19 @@ describe("One-shot warming in both Quota hosts", () => {
     expect(h.view.queryByText(/Cached tokens:/)).toBeNull();
   });
 
-  // Rewritten with the retired `settled` status (owner ruling 2026-12-18): the state after a warm is
-  // `ready` + `lastResult`, so the stale-selection pins run on ready offers and the receipt legs
-  // render through lastResult — the same boundary the old fixture pinned.
+  // Rewritten twice with the same boundary — the state the block cannot act on renders no foreign
+  // receipt and leaves the button alone. With the retired `settled` status (owner ruling
+  // 2026-12-18) the receipt legs moved to `ready` + `lastResult`; with ORR-108 the stale
+  // selection no longer shows the one false line either: a record that names no state this scope
+  // can act on renders no reason line at all.
   test("ignores a receipt for a stale selection; the receipt renders through lastResult", async () => {
-    const h = fixture("desktop", { status: "ready", intent: { ...intent, route: "different" } });
+    const stale: ChatOpenRouterManualWarmState = { status: "ready", intent: { ...intent, route: "different" } };
+    const h = fixture("desktop", stale);
     const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
-    expect(await h.view.findByText("quota_chat_warm_now_new_reply")).toBeTruthy();
+    // The stale record is served deterministically before the no-line assertions read the DOM.
+    await h.update(stale);
+    expect(h.view.queryByText("quota_chat_warm_now_new_reply")).toBeNull();
+    expect(h.view.queryByRole("status")).toBeNull();
     expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
     expect(button.hasAttribute("disabled")).toBe(true);
     fireEvent.click(button);

@@ -351,13 +351,27 @@ export type ChatOpenRouterManualWarmOutcome = z.infer<typeof manualWarmOutcomeSc
  * provider-error body reader returned. Carried on `lastResult` only when the outcome is `provider-error`. */
 export const manualWarmProviderErrorSchema = z.object({ status: z.number().int(), message: z.string() }).strict();
 export type ChatOpenRouterManualWarmProviderError = z.infer<typeof manualWarmProviderErrorSchema>;
+/** Why the server offers no manual warm action here (ORR-108): what the scope read knows cheaply
+ * and exactly, without assembling anything — a non-RP chat, no active provider profile, a chat
+ * whose character is gone, or a profile the request cannot be built on. */
+export const manualWarmUnavailableReasonSchema = z.enum(["non-rp-chat", "no-profile", "no-character", "unsupported-profile"]);
+export type ChatOpenRouterManualWarmUnavailableReason = z.infer<typeof manualWarmUnavailableReasonSchema>;
+/** Why a click's request never left (ORR-108): the warm runs no describe or transcribe step (owner
+ * ruling 2026-12-18), so an image with no stored description and a voice note with no transcript
+ * stay unsent, and a serialized request the replay allowlist refuses is named too. A not-sent
+ * result without one of these — a changed authority, a missing catalogue, the deadline before
+ * dispatch — keeps the plain line. */
+export const manualWarmNotSentReasonSchema = z.enum(["image-not-described", "voice-not-transcribed", "unsupported-request"]);
+export type ChatOpenRouterManualWarmNotSentReason = z.infer<typeof manualWarmNotSentReasonSchema>;
 const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ready"), intent: chatOpenRouterManualWarmIntentSchema, lastResult: z.object({
     outcome: manualWarmOutcomeSchema, costUsd: openRouterNonNegativeUsdSchema.nullable(), cachedTokens: z.number().int().min(0).nullable(),
     providerError: manualWarmProviderErrorSchema.optional(),
+    notSentReason: manualWarmNotSentReasonSchema.optional(),
   }).strict().optional() }).strict(),
   z.object({ status: z.literal("busy") }).strict(),
   z.object({ status: z.literal("pending"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
+  z.object({ status: z.literal("unavailable"), reason: manualWarmUnavailableReasonSchema }).strict(),
 ]);
 export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
 

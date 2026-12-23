@@ -27,6 +27,23 @@ function matchesScope(scope: ChatQuotaScope, intent: ChatOpenRouterManualWarmInt
     && scope.model === intent.model && scope.route === intent.route;
 }
 
+/** ORR-108 — every absence and every not-sent result names its cause and what to do next (the
+ * owner's standing ruling: a refusal always names its cause and what to do next). One key per
+ * reason, both locales. The sentences are the supervisor's readings, offered to the owner for her
+ * veto. The plain not-sent line stays for a not-sent result without a reason: a changed authority,
+ * a missing catalogue, the deadline before dispatch. */
+const UNAVAILABLE_REASON_KEYS = {
+  "non-rp-chat": "quota_chat_warm_unavailable_non_rp",
+  "no-profile": "quota_chat_warm_unavailable_no_profile",
+  "no-character": "quota_chat_warm_unavailable_no_character",
+  "unsupported-profile": "quota_chat_warm_unavailable_unsupported_profile",
+} as const;
+const NOT_SENT_REASON_KEYS = {
+  "image-not-described": "quota_chat_warm_not_sent_image",
+  "voice-not-transcribed": "quota_chat_warm_not_sent_voice",
+  "unsupported-request": "quota_chat_warm_not_sent_request",
+} as const;
+
 function currentIntent(scope: ChatQuotaScope): ChatOpenRouterManualWarmIntent | undefined {
   const snapshot = useSnapshotStore.getState();
   const profile = useProviderDataStore.getState().profiles.find((item) => item.id === scope.providerProfileId);
@@ -47,7 +64,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
   // a stop succeeds or the projection rotates past the action id (the supervisor's acceptance
   // reading, 2026-12-18).
   const [stopFailedFor, setStopFailedFor] = useState<string>();
-  const current = state && (state.status === "busy" || matchesScope(scope, state.intent)) ? state : undefined;
+  const current = state && (state.status === "busy" || state.status === "unavailable" || matchesScope(scope, state.intent)) ? state : undefined;
   const intent = current && "intent" in current ? current.intent : undefined;
   const actionId = intent?.actionId;
   const pending = current?.status === "pending" || (current?.status === "ready" && local?.actionId === actionId && local?.status === "pending");
@@ -125,10 +142,13 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
     return () => clearTimeout(timer);
   }, [pending, deadlineMs, actionId]);
 
+  // While the quota record has not arrived (or names no state this scope can act on) no line
+  // shows and the button stays disabled; an `unavailable` state renders its own sentence instead
+  // of the one false line every absence used to share (ORR-108).
   const reason = pending ? t("quota_chat_warm_now_pending")
     : current?.status === "busy" ? t("quota_chat_warm_now_busy")
       : !scope.route ? t("quota_chat_warming_needs_route")
-        : !current ? t("quota_chat_warm_now_new_reply") : null;
+        : current?.status === "unavailable" ? t(UNAVAILABLE_REASON_KEYS[current.reason]) : null;
   const result = current?.status === "ready" ? current.lastResult : undefined;
   // A confirmed hit, a confirmed miss, the provider's own failure answer, a request that was not
   // sent, and the absence of statistics stay apart (owner ruling 2026-12-18); the user's cancel
@@ -141,7 +161,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
   const resultLine = result ? (result.outcome === "hit" ? t("quota_chat_warm_now_hit")
     : result.outcome === "miss" ? t("quota_chat_warm_now_miss")
       : result.outcome === "provider-error" ? t("quota_chat_warm_now_provider_error", { message: providerErrorMessage })
-        : result.outcome === "not-sent" ? t("quota_chat_warm_now_not_sent")
+        : result.outcome === "not-sent" ? (result.notSentReason ? t(NOT_SENT_REASON_KEYS[result.notSentReason]) : t("quota_chat_warm_now_not_sent"))
           : result.outcome === "cancelled" ? t("quota_chat_warm_now_cancelled")
             : noStatistics ? t("quota_chat_warm_now_no_statistics") : null) : null;
   return (

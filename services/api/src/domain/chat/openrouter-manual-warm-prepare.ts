@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ChatOpenRouterManualWarmNotSentReason } from "@vibe-tavern/api-contracts";
 import { COAUTHOR_TRANSPORT, effectiveContextBudget, GENERATION_MODE, isRecord, normalizeProviderType } from "@vibe-tavern/domain";
 import type { AssemblePromptResponse, ChatId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import { generateText } from "ai";
@@ -38,6 +39,11 @@ export type ManualWarmMedia = {
   hasVision: boolean;
   assetLoader: (assetId: string) => Promise<Buffer | null>;
 };
+/** The preparation's named refusal (ORR-108): the warm stays unsent and says why. The vision
+ * gate's two named impossibilities and the replay allowlist's refusal of the serialized request
+ * are the three; every other `undefined` stays bare — a changed authority, a missing catalogue,
+ * the deadline, or the older profile-shape checks the scope has already passed. */
+export type ManualWarmPreparationRefusal = { notSentReason: ChatOpenRouterManualWarmNotSentReason };
 
 /** Prepare the warm request with the real provider serializer, never a network transport. The
  * prompt follows the branch's last message: an assistant reply keeps today's swipe prompt byte
@@ -56,7 +62,7 @@ export async function prepareOpenRouterManualWarm(input: {
   /** The attachment media seam (see {@link ManualWarmMedia}); resolved once per click's scope
    * profile by the caller. Absent — a branch with attachments stays unsent; nothing is stripped. */
   media?: ManualWarmMedia;
-}): Promise<OpenRouterPreparedReplay | undefined> {
+}): Promise<OpenRouterPreparedReplay | ManualWarmPreparationRefusal | undefined> {
   const { chatId, message, profile, wire, endpoint, chatRuntime, media } = input;
   const model = profile.defaultModel;
   if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
@@ -106,8 +112,10 @@ export async function prepareOpenRouterManualWarm(input: {
   } catch (error) {
     // The gate's named impossibilities — an image the model cannot take with no stored
     // description, a voice note no transcript exists for — leave the warm unsent: the request
-    // cannot be reproduced correctly, so it is not sent (owner ruling 2026-12-18).
-    if (error instanceof VisionNotSupportedError || error instanceof VoiceTranscribeUnavailableError) return undefined;
+    // cannot be reproduced correctly, so it is not sent (owner ruling 2026-12-18). Each refusal
+    // names itself (ORR-108) so the page can say what to do next.
+    if (error instanceof VisionNotSupportedError) return { notSentReason: "image-not-described" };
+    if (error instanceof VoiceTranscribeUnavailableError) return { notSentReason: "voice-not-transcribed" };
     throw error;
   }
   let body: string | undefined;
@@ -130,7 +138,9 @@ export async function prepareOpenRouterManualWarm(input: {
   }
   if (body === undefined) throw new Error("Provider did not serialize a chat request");
   const request: unknown = JSON.parse(body);
-  if (!isRecord(request) || !reusableWarmText(request, true)) return undefined;
+  // The allowlist's refusal of the serialized request names itself too (ORR-108): the request
+  // cannot be repeated exactly, so it is not sent.
+  if (!isRecord(request) || !reusableWarmText(request, true)) return { notSentReason: "unsupported-request" };
   const policy = deriveOpenRouterCachePolicy({ model, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
   const marked = applyOpenRouterCacheMarkers(request, policy, profile.openRouterModelPreferences?.[model]?.cache);
   const output = marked?.request ?? request;

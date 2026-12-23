@@ -131,10 +131,14 @@ describe("prompt traces link the swipe they produced (SC-23b)", () => {
 			code: "context.state.set('turns', context.state.get('turns', 0) + 1); context.chat.injectMessage('script injection');" });
 		const beforeChat = await stores.chats.getById(chatId);
 		const beforeTraces = await stores.traces.getTracesByChat(chatId);
-		const candidate = await prepareOpenRouterManualWarm({ chatId, message: { id: reply.messageId, role: "assistant" }, profile,
+		const prepared = await prepareOpenRouterManualWarm({ chatId, message: { id: reply.messageId, role: "assistant" }, profile,
 			wire: { model: "example/model", provider: { only: ["route"], allow_fallbacks: false }, service_tier: "default" },
 			endpoint: parseOpenRouterEndpoints({ data: { id: "example/model", endpoints: [{ tag: "route", provider_name: "Fixture", pricing: {} }] } }).endpoints[0]!,
 			chatRuntime: runtime.chatRuntime });
+		// ORR-108 widened prepare's answer with a named refusal; this fixture's plain request has
+		// nothing the preparation can refuse, so the candidate is the only answer here.
+		if (!prepared || !("messagesBytes" in prepared)) throw new Error("Expected the prepared warm candidate");
+		const candidate = prepared;
 		expect(candidate?.messagesBytes).toContain("current user content");
 		expect(candidate?.messagesBytes).toContain("script injection");
 		expect(candidate?.messagesBytes).toContain("activated lore content");

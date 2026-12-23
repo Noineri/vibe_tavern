@@ -4,7 +4,9 @@ import { decideOpenRouterManual, resolvePaidWarmRoute, type OpenRouterReplayAdmi
 import { classifyManualReplay } from "./openrouter-warm-replay-schedule.js";
 
 /** Prepare offline, then revalidate the authority immediately before admission. The request
- * follows the branch at dispatch: the anchor is read from the fresh scope, never from the intent. */
+ * follows the branch at dispatch: the anchor is read from the fresh scope, never from the intent.
+ * A named preparation refusal (ORR-108) is carried out as-is; every other dead end stays a bare
+ * `undefined` and the action settles the bare not-sent. */
 export async function prepareManualDispatch(input: {
   chatId: ChatId;
   branchId: string;
@@ -30,6 +32,8 @@ export async function prepareManualDispatch(input: {
   if (!pin) return undefined;
   const candidate = await prepareOpenRouterManualWarm({ chatId, message: input.message, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime, media: input.media });
   if (!candidate) return undefined;
+  // A named refusal is not a dead end: it rides to the action's settlement (ORR-108).
+  if ("notSentReason" in candidate) return candidate;
   const final = await input.revalidate();
   if (!final) return undefined;
   const decision = decideOpenRouterManual({ now: final.now, binding: { chatId, branchId, providerProfileId: profile.id, keyRevision,

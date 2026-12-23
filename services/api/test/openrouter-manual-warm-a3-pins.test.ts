@@ -99,7 +99,10 @@ async function setup() {
   });
 
   let meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db), events);
-  let service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id),
+  // ORR-108: the tests below flip the active profile to reach the `no-profile` absence.
+  let activeProfileId: string | null = profile.id;
+  const resolveActive = async () => (activeProfileId ? stores.providers.getById(activeProfileId) : null);
+  let service = createOpenRouterCacheWarmService(meter, mirror, stores, resolveActive,
     { clock, resolveFetch: async () => transport, chatRuntime: runtime.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   const mountRoutes = () => {
     const next = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
@@ -124,22 +127,31 @@ async function setup() {
     },
     post: (chatId: string, intent: ChatOpenRouterManualWarmIntent) => app.request(`/api/chats/${chatId}/warming-once`,
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intent) }),
-    addChat: async (id: string) => {
+    addChat: async (id: string, mode?: string) => {
       const branchId = `branch-${id}`;
-      stores.db.insert(chats).values({ id, characterId: "character", activeBranchId: branchId, title: id, createdAt: timestamp, updatedAt: timestamp }).run();
+      stores.db.insert(chats).values({ id, characterId: "character", activeBranchId: branchId, title: id, createdAt: timestamp, updatedAt: timestamp,
+        ...(mode ? { mode } : {}) }).run();
       stores.db.insert(chatBranches).values({ id: branchId, chatId: id, label: "Branch", createdAt: timestamp }).run();
       await stores.messages.addMessage({ chatId: id, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
       const target = await stores.messages.addMessage({ chatId: id, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
       return { chatId: id, branchId, targetId: target.id };
     },
+    /** A user turn whose attachment the fixture's model cannot take natively (vision: false) and
+     *  that carries no stored description — the vision gate's named refusal for ORR-108. */
+    addAttachmentTurn: async (id: string, attachment: Record<string, unknown>) => {
+      const branchId = `branch-${id}`;
+      return stores.messages.addMessage({ chatId: id, branchId, role: "user", authorType: "user", content: "Look at this",
+        attachmentsJson: JSON.stringify([attachment]) });
+    },
     rowsOf: (chatId: string) => meter.cacheReceipts(chatId),
     restart: () => {
       service.dispose();
       meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db), events);
-      service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id),
+      service = createOpenRouterCacheWarmService(meter, mirror, stores, resolveActive,
         { clock, resolveFetch: async () => transport, chatRuntime: runtime.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
       app = mountRoutes();
     },
+    setActiveProfile: (id: string | null) => { activeProfileId = id; },
     waitForWarm: (chatId: string) => service.waitForWarm(chatId),
     reply,
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
@@ -581,5 +593,83 @@ test("A3.9 a rejected claim answers 409 with a body that says so, and spends not
     await h.waitForWarm(chatId);
     expect(h.warms).toHaveLength(1);
     expect(h.rowsOf(chatId)).toHaveLength(1);
+  } finally { h.dispose(); }
+});
+
+// ORR-108 — the scope read names the absence it sees and the quota record projects it as
+// `unavailable`, so the page says why no action is offered. `no-character` has no route-level
+// fixture: deleting a character cascades its chat row away (chats.character_id ON DELETE
+// CASCADE), so the route 404s before the scope read could name it — its mapping is pinned on the
+// class in openrouter-manual-actions.test.ts. A ready offer, a pending claim and the busy answer
+// are unchanged: every A3 test above reads them through the same readiness route.
+
+test("a non-RP chat projects the non-rp-chat absence on its quota record", async () => {
+  const h = await setup();
+  try {
+    await h.addChat("chat", "coauthor");
+    expect(await h.readiness("chat")).toEqual({ status: "unavailable", reason: "non-rp-chat" });
+  } finally { h.dispose(); }
+});
+
+test("a chat without an active provider profile projects the no-profile absence, and restoring the profile restores the offer", async () => {
+  const h = await setup();
+  try {
+    const { chatId } = await h.addChat("chat");
+    expect(await h.readiness(chatId)).toMatchObject({ status: "ready" });
+    h.setActiveProfile(null);
+    expect(await h.readiness(chatId)).toEqual({ status: "unavailable", reason: "no-profile" });
+    h.setActiveProfile(h.profile.id);
+    expect(await h.readiness(chatId)).toMatchObject({ status: "ready" });
+  } finally { h.dispose(); }
+});
+
+test("a profile the request cannot be built on projects the unsupported-profile absence", async () => {
+  const h = await setup();
+  try {
+    const { chatId } = await h.addChat("chat");
+    expect(await h.readiness(chatId)).toMatchObject({ status: "ready" });
+    // A non-official address: the request is no longer the official OpenRouter Chat Completions
+    // request the warm builds, whatever else the profile keeps.
+    await h.stores.providers.update(h.profile.id, { endpoint: "https://proxy.example/v1" });
+    expect(await h.readiness(chatId)).toEqual({ status: "unavailable", reason: "unsupported-profile" });
+  } finally { h.dispose(); }
+});
+
+/** Claims, settles through the vision gate's named refusal, and answers the rotated readiness. */
+async function driveRefusedClick(h: Harness, chatId: string, attachment: Record<string, unknown>) {
+  await h.addChat(chatId);
+  await h.addAttachmentTurn(chatId, attachment);
+  const ready = await h.readiness(chatId);
+  if (ready?.status !== "ready") throw new Error("Expected a ready action for the attachment turn");
+  const settled = settledReady(h, chatId, ready.intent.actionId);
+  expect((await h.post(chatId, ready.intent)).status).toBe(202);
+  const after = await settled.done;
+  settled.stop();
+  return after;
+}
+
+test("a click whose image has no stored description settles not-sent with its reason", async () => {
+  const h = await setup();
+  try {
+    const after = await driveRefusedClick(h, "chat",
+      { id: "att-1", assetId: "asset-1", type: "image", name: "pic.png", mimeType: "image/png", sizeBytes: 96 });
+    // The warm runs no describe step (owner ruling 2026-12-18): the request stays unsent, and the
+    // outcome names why (ORR-108). Nothing reached the provider and nothing landed in the ledger.
+    expect(after).toMatchObject({ status: "ready",
+      lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null, notSentReason: "image-not-described" } });
+    expect(h.warms).toHaveLength(0);
+    expect(h.rowsOf("chat")).toHaveLength(0);
+  } finally { h.dispose(); }
+});
+
+test("a click whose voice note has no transcript settles not-sent with its reason", async () => {
+  const h = await setup();
+  try {
+    const after = await driveRefusedClick(h, "chat",
+      { id: "att-2", assetId: "asset-2", type: "audio", name: "note.webm", mimeType: "audio/webm", sizeBytes: 96 });
+    expect(after).toMatchObject({ status: "ready",
+      lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null, notSentReason: "voice-not-transcribed" } });
+    expect(h.warms).toHaveLength(0);
+    expect(h.rowsOf("chat")).toHaveLength(0);
   } finally { h.dispose(); }
 });

@@ -284,10 +284,11 @@ test.each([
   const route = { refresh, pricesFreshSince: Date.parse(refresh.snapshot.lastSuccessAt) };
   const manual = await prepareManualDispatch({ chatId, branchId: chat.activeBranchId, message: { id: answer.messageId, role: "assistant" }, profile,
     chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now }) });
-  if (!manual) throw new Error("Expected manual admission");
+  // ORR-108: the answer can now be a named refusal; this fixture's plain request is always admitted.
+  if (!manual || !("candidate" in manual)) throw new Error("Expected manual admission");
   const unmarked = await prepareOpenRouterManualWarm({ chatId, message: { id: answer.messageId, role: "assistant" }, wire: manual.decision.wire, endpoint,
     profile: { ...profile, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: false, ttl } } } }, chatRuntime: runtime.chatRuntime });
-  if (!unmarked) throw new Error("Expected unmarked preparation");
+  if (!unmarked || !("messagesBytes" in unmarked)) throw new Error("Expected unmarked preparation");
   let foreground: Record<string, unknown> | undefined;
   const transport = testFetch((url, init) => {
     if (String(url).endsWith("/endpoints")) return Response.json(payload);

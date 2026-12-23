@@ -487,6 +487,39 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     }).success).toBe(false);
   });
 
+  // ORR-108 — the absence and the not-sent refusal name their cause: every `unavailable` reason
+  // parses as the record's manualWarm state, an unknown one is refused, and each `notSentReason`
+  // parses on a `not-sent` result while an unknown one is refused. Both objects are strict.
+  test("the manual warm's unavailable reasons and the not-sent reasons parse strictly", () => {
+    const valid = {
+      chatId: "chat_1",
+      branchId: "brnch_1",
+      totals: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+      byPurpose: {
+        chat: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+        warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+      },
+      lastReply: null,
+    };
+    const intent = { actionId: "123e4567-e89b-42d3-a456-426614174000", requestId: "req_1", branchId: "brnch_1", profileId: "prov_1", model: "model", route: "route" };
+    for (const reason of ["non-rp-chat", "no-profile", "no-character", "unsupported-profile"] as const) {
+      const unavailable = { status: "unavailable", reason } as const;
+      expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: unavailable }).manualWarm).toEqual(unavailable);
+    }
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable", reason: "no-reply" } }).success).toBe(false);
+    // Strict and exact: no reason, or any extra field beside the reason, refuses.
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable" } }).success).toBe(false);
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "unavailable", reason: "non-rp-chat", intent } }).success).toBe(false);
+    for (const notSentReason of ["image-not-described", "voice-not-transcribed", "unsupported-request"] as const) {
+      const notSent = { status: "ready", intent, lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null, notSentReason } } as const;
+      expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: notSent }).manualWarm).toEqual(notSent);
+    }
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent,
+      lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null, notSentReason: "no-reply" } } }).success).toBe(false);
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent,
+      lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null, notSentReason: "image-not-described", extra: 1 } } }).success).toBe(false);
+  });
+
   // The learned cache window (implicit-cache report step 5): optional and nullable like the
   // estimate, strict, and honest about what it promises — a collecting window carries zeros
   // for the window and the rate, a supported one carries the estimator's figures.

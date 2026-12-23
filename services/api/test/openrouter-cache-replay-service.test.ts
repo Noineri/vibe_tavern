@@ -272,7 +272,8 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   const visibleThrough = async (from: number, to: number) => visibleThroughOn({ chatId, branchId }, from, to);
   const intentFor = async (id: string, branch: string) => {
     const action = await service.getManualReplay(id, branch);
-    if (!action) throw new Error(`Missing local manual replay offer for ${id}`);
+    // ORR-108: the answer can now be a named absence; this fixture's chat always offers the action.
+    if (!action || !("intent" in action)) throw new Error(`Missing local manual replay offer for ${id}`);
     return action.intent;
   };
   const manualIntent = async () => intentFor(chatId, branchId);
@@ -1904,9 +1905,12 @@ test("B1.10 the allowlist refuses unknown request fields and unknown part shapes
 });
 
 // B1.11 pinned (research row B1.11) plus the chat record's own mode: a profile in
-// completion mode and a chat whose record is not the roleplay one each offer no
-// action — both answers are one read the scope already makes, caught before any click.
-test("B1.11 a completion-mode profile and a non-roleplay chat each offer no action; nothing leaves", async () => {
+// completion mode and a chat whose record is not the roleplay one each carry a NAMED absence
+// since ORR-108 (owner ruling 2026-12-23: a refusal always names its cause and what to do next) —
+// the answers are one read the scope already makes, caught before any click, and nothing leaves.
+// Rewritten from "each offer no action" (manualWarm undefined, getManualReplay undefined): the
+// boundary is unchanged, the answer now names why.
+test("B1.11 a completion-mode profile and a non-roleplay chat each name their absence; nothing leaves", async () => {
   const h = await setup(routes[0], { warmingEnabled: false });
   try {
     await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
@@ -1914,9 +1918,9 @@ test("B1.11 a completion-mode profile and a non-roleplay chat each offer no acti
     expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm?.status).toBe("ready");
     const stale = await h.manualIntent();
     await h.stores.providers.update(h.profile.id, { generationMode: "completion" });
-    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toBeUndefined();
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toEqual({ status: "unavailable", reason: "unsupported-profile" });
     expect((await h.postManual(stale)).status).toBe(409);
-    // The chat record's own kind: a non-roleplay chat is withheld the same way.
+    // The chat record's own kind: a non-roleplay chat names that instead.
     const coChatId = "chat-co";
     const coBranchId = "branch-co";
     const timestamp = new Date(origin).toISOString();
@@ -1925,8 +1929,8 @@ test("B1.11 a completion-mode profile and a non-roleplay chat each offer no acti
     await h.stores.messages.addMessage({ chatId: coChatId, branchId: coBranchId, role: "user", authorType: "user", content: "Question" });
     await h.stores.messages.addMessage({ chatId: coChatId, branchId: coBranchId, role: "assistant", authorType: "character", content: "Answer" });
     const coQuota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quotaForChat(coChatId, coBranchId)).json());
-    expect(coQuota.manualWarm).toBeUndefined();
-    expect(await h.service.getManualReplay(coChatId, coBranchId)).toBeUndefined();
+    expect(coQuota.manualWarm).toEqual({ status: "unavailable", reason: "non-rp-chat" });
+    expect(await h.service.getManualReplay(coChatId, coBranchId)).toEqual({ unavailable: "non-rp-chat" });
     expect(h.warms).toHaveLength(0);
     expect(h.completionsPosts()).toBe(0);
     expect(h.rows()).toHaveLength(0);
@@ -1936,11 +1940,13 @@ test("B1.11 a completion-mode profile and a non-roleplay chat each offer no acti
 // B1.12 rewritten into the map it describes (research row B1.12; owner ruling
 // 2026-12-23 on the follow-up: the warm is available wherever an ordinary generation can be
 // sent from the chat, so a branch that carries no reply behind the action warms the ordinary
-// reply's prompt): caught before the click — completion mode; a deliberate warm, refused
-// nowhere — empty branch, pending user turn, deleted tail, greeting-only, plain tail,
-// reasoning tail, tool history, text prefill, attachment on the branch (ORR-107: the image
-// part rides); only after the click — a hypothetical future unknown SDK field (unit-proven
-// by the B1.10 pin above). Nothing is ever stripped to make a warm possible.
+// reply's prompt): named before the click — completion mode answers its absence since ORR-108
+// (rewritten from a bare silence: the boundary — caught before the click, nothing leaves — is
+// unchanged); a deliberate warm, refused nowhere — empty branch, pending user turn, deleted
+// tail, greeting-only, plain tail, reasoning tail, tool history, text prefill, attachment on
+// the branch (ORR-107: the image part rides); only after the click — a hypothetical future
+// unknown SDK field (unit-proven by the B1.10 pin above). Nothing is ever stripped to make a
+// warm possible.
 const withheldCases: { name: string; arrange: (h: Harness) => Promise<void> }[] = [
   {
     name: "completion mode",
@@ -1952,13 +1958,13 @@ const withheldCases: { name: string; arrange: (h: Harness) => Promise<void> }[] 
   },
 ];
 
-test.each(withheldCases)("B1.12 withheld before the click: $name", async ({ arrange }) => {
+test.each(withheldCases)("B1.12 named before the click: $name", async ({ arrange }) => {
   const h = await setup(routes[0], { warmingEnabled: false });
   try {
     await arrange(h);
     const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
-    expect(quota.manualWarm).toBeUndefined();
-    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+    expect(quota.manualWarm).toEqual({ status: "unavailable", reason: "unsupported-profile" });
+    expect(await h.service.getManualReplay(chatId, branchId)).toEqual({ unavailable: "unsupported-profile" });
     expect((await h.postManual(ghostIntentFor(h))).status).toBe(409);
     expect(h.warms).toHaveLength(0);
     expect(h.completionsPosts()).toBe(0);
@@ -2726,6 +2732,9 @@ async function setupSliding(options: { prove?: boolean } = {}): Promise<SlideFix
       reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }) }),
     manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id),
       historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
+      // The fixture's scope never lacks the profile, so the naming view (ORR-108) answers the
+      // same profile the narrowed automatic-lane view does.
+      resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))! }),
       notify: () => meter.notifyManualWarmState(chatId, branchId, profile.id) },
   });
   service.bindForegroundRuns(registry);
@@ -2776,7 +2785,8 @@ async function setupSliding(options: { prove?: boolean } = {}): Promise<SlideFix
     },
     manualIntent: async () => {
       const action = await service.getManualReplay(chatId, branchId);
-      if (!action) throw new Error("Missing runtime manual action offer");
+      // ORR-108: the answer can now be a named absence; this fixture's chat always offers the action.
+      if (!action || !("intent" in action)) throw new Error("Missing runtime manual action offer");
       return action.intent;
     },
     warms,

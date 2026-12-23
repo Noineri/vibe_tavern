@@ -100,7 +100,7 @@ test("a message with an image the model accepts warms the same image part the ge
   const h = await setup();
   const candidate = await prepareOpenRouterManualWarm({ chatId: h.chatId, message: { id: h.user.id, role: "user" }, profile: h.profile,
     wire: h.wire, endpoint: h.endpoint, chatRuntime: h.runtime.chatRuntime, media: { hasVision: true, assetLoader: h.assetLoader } });
-  if (!candidate) throw new Error("Expected the warm candidate the generation can send");
+  if (!candidate || !("messagesBytes" in candidate)) throw new Error("Expected the warm candidate the generation can send");
   const body = await generationBody(h);
   const genMessages = body.messages;
   if (!Array.isArray(genMessages)) throw new Error("Expected the captured generation messages");
@@ -123,9 +123,30 @@ test("two assemblies give the same bytes and the same replayIdentity", async () 
     wire: h.wire, endpoint: h.endpoint, chatRuntime: h.runtime.chatRuntime, media: { hasVision: true, assetLoader: h.assetLoader } });
   const first = await prepare();
   const second = await prepare();
-  if (!first || !second) throw new Error("Expected both warm candidates");
+  if (!first || !("messagesBytes" in first) || !second || !("messagesBytes" in second)) throw new Error("Expected both warm candidates");
   expect(second.messagesBytes).toBe(first.messagesBytes);
   expect(second.replayIdentity).toBe(first.replayIdentity);
+});
+
+// ORR-108 — the preparation's named refusals: the warm runs no describe or transcribe step (owner
+// ruling 2026-12-18), so the vision gate's two impossibilities each answer their reason instead of
+// a bare `undefined`, and the page can say what to do next.
+test("an image the model cannot take with no stored description refuses as image-not-described", async () => {
+  const h = await setup();
+  const refusal = await prepareOpenRouterManualWarm({ chatId: h.chatId, message: { id: h.user.id, role: "user" }, profile: h.profile,
+    wire: h.wire, endpoint: h.endpoint, chatRuntime: h.runtime.chatRuntime, media: { hasVision: false, assetLoader: h.assetLoader } });
+  expect(refusal).toEqual({ notSentReason: "image-not-described" });
+});
+
+test("a voice note with no transcript refuses as voice-not-transcribed", async () => {
+  const h = await setup();
+  // A second user turn carries the voice note; the earlier image gets the earlier-message note
+  // policy (hasVision false), so the untranscribed voice note is the only gate refusal here.
+  await h.stores.messages.addMessage({ chatId: h.chatId, branchId: h.branchId, role: "user", authorType: "user", content: "Listen to this",
+    attachmentsJson: JSON.stringify([{ id: "att-2", assetId: "asset-2", type: "audio", name: "note.webm", mimeType: "audio/webm", sizeBytes: 96 }]) });
+  const refusal = await prepareOpenRouterManualWarm({ chatId: h.chatId, message: null, profile: h.profile,
+    wire: h.wire, endpoint: h.endpoint, chatRuntime: h.runtime.chatRuntime, media: { hasVision: false, assetLoader: h.assetLoader } });
+  expect(refusal).toEqual({ notSentReason: "voice-not-transcribed" });
 });
 
 test("the generation's image body carries the serialized part shapes the allowlist reads", async () => {

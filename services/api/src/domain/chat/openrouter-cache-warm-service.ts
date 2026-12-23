@@ -66,7 +66,7 @@ export interface WarmDeps {
   historyStampThrough?(branchId: string, rows: number): Promise<string>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
-  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "historyStamp"> & {
+  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "historyStamp" | "resolveCurrent"> & {
     /** The attachment media seam the warm's serialization needs (openrouter-manual-warm-prepare.ts).
      * Absent — a branch with attachments stays unsent; nothing is stripped. */
     media?: OpenRouterManualActionsDeps["media"];
@@ -116,7 +116,9 @@ export class OpenRouterCacheWarmService {
   constructor(private readonly deps: WarmDeps) {
     this.clock = deps.clock ?? realClock;
     if (deps.manual && deps.authority) this.manualActions = new OpenRouterManualActions({ ...deps.manual, clock: this.clock,
-      resolveCurrent: deps.resolveCurrent, authority: deps.authority,
+      // The manual lane prefers its own naming scope read (ORR-108) when the construction gives one;
+      // the shared fallback keeps every direct construction on the bare-null view.
+      resolveCurrent: deps.manual.resolveCurrent ?? deps.resolveCurrent, authority: deps.authority,
       catalogue: deps.manualCatalogue ?? (async (model, transport, signal) => deps.refresh(model, transport, signal)),
       catalogueValidMs: deps.manualCatalogueValidMs, resolveFetch: deps.resolveFetch,
       blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId)

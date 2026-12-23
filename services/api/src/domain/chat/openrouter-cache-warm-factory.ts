@@ -20,6 +20,22 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     assetLoader?: (assetId: string) => Promise<Buffer | null>;
     /** Validity of the local route catalogue for a manual warm; required — no hidden default that could differ from the application. */
     manualCatalogueValidMs: number } ) {
+  // The scope read's two views of the same facts (ORR-108): the manual lane's names the absence it
+  // sees so the page can say why no action is offered; the automatic lanes' keeps the bare null
+  // their call sites already guard, so their admission logic is untouched. One derivation, two
+  // shapes — the naming view answers the absence only for what it verified: a missing chat row or
+  // a moved active branch is a race no user-facing sentence can claim, so it stays a bare null.
+  const resolveCurrentNamed: OpenRouterManualActionsDeps["resolveCurrent"] = async ({ chatId, branchId }) => {
+    const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
+    if (!chat || chat.activeBranchId !== branchId) return null;
+    if (chat.mode !== "rp") return { unavailable: "non-rp-chat" };
+    if (!profile) return { unavailable: "no-profile" };
+    return { profile };
+  };
+  const resolveCurrentNarrowed: WarmDeps["resolveCurrent"] = async (scope) => {
+    const resolved = await resolveCurrentNamed(scope);
+    return resolved && "profile" in resolved ? resolved : null;
+  };
   return new OpenRouterCacheWarmService({
     meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
     // The automatic lanes' staleness half (owner ruling 2026-12-18): the same branchHistoryStamp
@@ -47,6 +63,11 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
         hasVision: modelImageCapability(await stores.providers.getCachedModels(profile.id), profile.defaultModel ?? "") === IMAGE_INPUT_CAPABILITY.native,
         assetLoader: options.assetLoader ?? (async () => null),
       }),
+      // The manual lane's scope read names its own two absences (ORR-108): a non-RP chat, then no
+      // active provider profile — the first conditions of the packet's order. A missing chat row or
+      // a moved active branch is a race no user-facing sentence can claim, so it answers null (no
+      // offer, no name).
+      resolveCurrent: resolveCurrentNamed,
       notify: (chatId) => {
         void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
           if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
@@ -57,12 +78,9 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     // The cheap scope read every lane and every Quota readiness read runs: the chat/profile check
     // alone. The shared key budget never rides it — the manual lane has no money gate, and the
     // automatic lanes resolve the budget only where they admit an attempt, through the
-    // resolveKeyBudget dependency below.
-    async resolveCurrent({ chatId, branchId }) {
-      const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
-      if (!chat || chat.mode !== "rp" || chat.activeBranchId !== branchId || !profile) return null;
-      return { profile };
-    },
+    // resolveKeyBudget dependency below. The automatic lanes keep the bare null (the named absence
+    // is theirs to ignore), the manual lane reads the naming view above.
+    resolveCurrent: (scope) => resolveCurrentNarrowed(scope),
     // The shared key budget (owner ruling 2026-12-18): one credential, one budget. The limit rides
     // the freshest reading among the profiles sharing the key material (the supervisor's
     // acceptance reading, 2026-12-18 batch report), and the key's own settled warm spend since

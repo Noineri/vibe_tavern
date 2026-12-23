@@ -177,7 +177,9 @@ async function readChatOpenRouterQuota(
   if (branchId && branchId === chat.activeBranchId) {
     const action = await deps.warm?.getManualReplay?.(chatId, branchId);
     if (action) {
-      manualWarm = action.state === "pending" ? { status: "pending", intent: action.intent }
+      // The scope read's named absence (ORR-108) projects as `unavailable`; the page says why.
+      if ("unavailable" in action) manualWarm = { status: "unavailable", reason: action.unavailable };
+      else manualWarm = action.state === "pending" ? { status: "pending", intent: action.intent }
         : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" }
           : { status: "ready", intent: action.intent, ...(action.lastResult ? { lastResult: action.lastResult } : {}) };
     } else if (deps.warm?.manualReplayBusy?.(chatId)) {

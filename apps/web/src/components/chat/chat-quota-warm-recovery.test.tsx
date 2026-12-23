@@ -393,12 +393,14 @@ describe("C1 warm now — acknowledgement and UI recovery", () => {
       useSnapshotStore.setState({ activeChat: wireChat({ id: brandId<ChatId>("chat-2") }), activeBranch: wireBranch({ id: brandId<ChatBranchId>("b2"), chatId: brandId<ChatId>("chat-2") }) });
     });
     await act(async () => h.resolveNextGet(undefined, "chat-2", "b2"));
-    // The scope change remounts the button (key): no pending leaks across,
-    // and chat-2's empty warm state shows the plain not-available reason.
+    // The scope change remounts the button (key): no pending leaks across, and chat-2's record,
+    // naming no warm state, renders no reason line at all (ORR-108; rewritten from pinning the
+    // one false line for the empty warm state — the same boundary, the new answer).
     const other = h.view.getByRole("button", { name: "quota_chat_warm_now" });
     expect(other.hasAttribute("disabled")).toBe(true);
     expect(h.view.queryByText("quota_chat_warm_now_pending")).toBeNull();
-    expect(h.view.getByText("quota_chat_warm_now_new_reply")).toBeTruthy();
+    expect(h.view.queryByText("quota_chat_warm_now_new_reply")).toBeNull();
+    expect(h.view.queryByRole("status")).toBeNull();
     // The late 202-driven finally invalidate targets chat-1 only: no refresh
     // fires for the wrong chat, and chat-2 never posts.
     expect(h.chatGets.length).toBe(0);

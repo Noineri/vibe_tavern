@@ -298,7 +298,8 @@ test("manual dispatch prepares offline and revalidates only the authority", asyn
     route: ctx.route, now, revalidate: async () => ({ now }) };
   const approved = await prepareManualDispatch(base);
   expect(approved).toBeDefined();
-  if (!approved) throw new Error("Expected admitted manual dispatch");
+  // ORR-108 widened the answer with a named refusal; this fixture's plain request is always admitted.
+  if (!approved || !("candidate" in approved)) throw new Error("Expected admitted manual dispatch");
   expect(approved.candidate.messagesBytes).not.toContain("excluded");
   expect(approved.decision).toMatchObject({ admissible: true, wire: { service_tier: "flex" } });
   expect(approved.decision).not.toHaveProperty("outputTokensUpperBound");

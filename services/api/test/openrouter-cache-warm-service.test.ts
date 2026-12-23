@@ -117,6 +117,9 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id),
         selectedVariant: (id) => stores.messages.getSelectedVariant(id),
         historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
+        // The fixture's scope never lacks the profile, so the naming view (ORR-108) answers the
+        // same profile the narrowed automatic-lane view does.
+        resolveCurrent: async () => ({ profile }),
         notify: () => meter.notifyManualWarmState(CHAT, BRANCH, profile.id) },
       refresh: async () => {
         refreshes.push(clock.now());

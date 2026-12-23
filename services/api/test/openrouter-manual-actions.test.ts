@@ -13,6 +13,14 @@ const now = Date.parse("2026-12-09T12:04:30Z");
 const model = "google/gemini-4-carbon";
 const tag = "google-ai-studio/flex";
 
+/** The offered action, never the named absence (ORR-108): this fixture's stubbed scope always
+ * resolves, so every read below that wants the offer narrows here. */
+async function offerOf(actions: OpenRouterManualActions, chatId: string, branchId: string) {
+  const action = await actions.getManualReplay(chatId, branchId);
+  if (!action || !("intent" in action)) throw new Error("Expected the offered action");
+  return action;
+}
+
 async function setup() {
   const stores = await createStoreContainer(":memory:", await mkdtemp(join(tmpdir(), "vt-manual-actions-")));
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
@@ -51,7 +59,7 @@ async function setup() {
 test("concurrent first reads share the same action", async () => {
   const h = await setup();
   const actions = new OpenRouterManualActions(h.deps);
-  const reads = await Promise.all(Array.from({ length: 8 }, () => actions.getManualReplay(h.chatId, h.branchId)));
+  const reads = await Promise.all(Array.from({ length: 8 }, () => offerOf(actions, h.chatId, h.branchId)));
   expect(reads.every((item) => item?.intent.actionId === reads[0]?.intent.actionId && !!item)).toBe(true);
   actions.dispose();
 });
@@ -75,8 +83,8 @@ test("concurrent chats both dispatch once although the shared key limit lies far
     return parked.promise;
   };
   const actions = new OpenRouterManualActions(h.deps);
-  const first = await actions.getManualReplay(h.chatId, h.branchId);
-  const other = await actions.getManualReplay(second.activeChatId, secondChat.activeBranchId);
+  const first = await offerOf(actions, h.chatId, h.branchId);
+  const other = await offerOf(actions, second.activeChatId, secondChat.activeBranchId);
   if (!first || !other) throw new Error("Expected both actions");
   const [a, b] = await Promise.all([actions.startManualReplay(h.chatId, first.intent), actions.startManualReplay(second.activeChatId, other.intent)]);
   if (!a || !b) throw new Error("Expected both claims");
@@ -91,14 +99,14 @@ test("concurrent chats both dispatch once although the shared key limit lies far
 test("offers a stable cold action, dispatches fresh preparation, reports charges and rotates its id", async () => {
   const h = await setup();
   const actions = new OpenRouterManualActions(h.deps);
-  const first = await actions.getManualReplay(h.chatId, h.branchId);
+  const first = await offerOf(actions, h.chatId, h.branchId);
   if (!first) throw new Error("Expected action");
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent).toEqual(first.intent);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.intent).toEqual(first.intent);
   const started = await actions.startManualReplay(h.chatId, first.intent);
   if (!started) throw new Error("Expected start");
   expect(await actions.startManualReplay(h.chatId, first.intent)).toBeUndefined();
   expect(await started.done).toEqual({ outcome: "hit", costUsd: "0.001", cachedTokens: 42 });
-  const next = await actions.getManualReplay(h.chatId, h.branchId);
+  const next = await offerOf(actions, h.chatId, h.branchId);
   expect(next?.intent.actionId).not.toBe(first.intent.actionId);
   expect(next?.lastResult?.cachedTokens).toBe(42);
   expect(await actions.startManualReplay(h.chatId, first.intent)).toBeUndefined();
@@ -108,11 +116,11 @@ test("offers a stable cold action, dispatches fresh preparation, reports charges
 test("rejects stale authority and concurrent foreground work", async () => {
   const h = await setup();
   const actions = new OpenRouterManualActions(h.deps);
-  const first = await actions.getManualReplay(h.chatId, h.branchId);
+  const first = await offerOf(actions, h.chatId, h.branchId);
   if (!first) throw new Error("Expected action");
   h.authority("changed");
   expect(await actions.startManualReplay(h.chatId, first.intent)).toBeUndefined();
-  const next = await actions.getManualReplay(h.chatId, h.branchId);
+  const next = await offerOf(actions, h.chatId, h.branchId);
   expect(next?.intent.actionId).not.toBe(first.intent.actionId);
   h.blocked(true);
   expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
@@ -126,11 +134,12 @@ test("revalidates authority after the catalogue lookup before preparing or sendi
   let calls = 0;
   h.deps.dispatch = async () => { calls++; return undefined; };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
-  expect((await started.done).outcome).toBe("not-sent");
+  // Bare not-sent, exact: a changed authority is an older cause no notSentReason names (ORR-108).
+  expect(await started.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
   expect(calls).toBe(0);
   actions.dispose();
 });
@@ -138,7 +147,7 @@ test("revalidates authority after the catalogue lookup before preparing or sendi
 test("a provider error carries the provider's answer, a request not sent carries no statistics", async () => {
   const h = await setup();
   const actions = new OpenRouterManualActions(h.deps);
-  const offered = await actions.getManualReplay(h.chatId, h.branchId);
+  const offered = await offerOf(actions, h.chatId, h.branchId);
   if (!offered) throw new Error("Expected action");
   h.deps.dispatch = async () => ({ outcome: "provider-error", providerError: { status: 503, message: "Provider capacity exceeded" } });
   const refused = await actions.startManualReplay(h.chatId, offered.intent);
@@ -146,8 +155,8 @@ test("a provider error carries the provider's answer, a request not sent carries
   const refusal = { outcome: "provider-error", costUsd: null, cachedTokens: null,
     providerError: { status: 503, message: "Provider capacity exceeded" } } as const;
   expect(await refused.done).toEqual(refusal);
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual(refusal);
-  const next = await actions.getManualReplay(h.chatId, h.branchId);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.lastResult).toEqual(refusal);
+  const next = await offerOf(actions, h.chatId, h.branchId);
   if (!next) throw new Error("Expected the rotated action");
   h.deps.dispatch = async () => undefined;
   const unsent = await actions.startManualReplay(h.chatId, next.intent);
@@ -169,7 +178,7 @@ test("the deadline releases ownership while the transport stays parked and a lat
   h.deps.clock.schedule = (_at, run) => { abort = run; return () => {}; };
   h.deps.dispatch = async () => { entered.resolve(); return parked.promise; };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -179,7 +188,7 @@ test("the deadline releases ownership while the transport stays parked and a lat
   // Ownership released at the deadline although the transport is still parked: the action is free.
   expect(actions.busy(h.chatId)).toBe(false);
   expect(actions.ownPending(h.chatId)).toBe(false);
-  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  const readBack = await offerOf(actions, h.chatId, h.branchId);
   expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
   expect(readBack?.lastResult).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
   const settled = notifications;
@@ -189,7 +198,7 @@ test("the deadline releases ownership while the transport stays parked and a lat
   await Promise.resolve();
   // The late settlement writes nothing on any action; the ledger keeps the charge alone.
   expect(notifications).toBe(settled);
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
+  expect((await offerOf(actions, h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
   actions.dispose();
 });
 
@@ -201,7 +210,7 @@ test("the user's cancel before dispatch returns not sent at once and nothing is 
   h.deps.dispatch = async () => { dispatches++; return undefined; };
   h.deps.catalogue = async () => { entered.resolve(); return parked.promise; };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -212,7 +221,7 @@ test("the user's cancel before dispatch returns not sent at once and nothing is 
   expect(actions.busy(h.chatId)).toBe(false);
   expect(actions.ownPending(h.chatId)).toBe(false);
   expect(await started.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
-  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  const readBack = await offerOf(actions, h.chatId, h.branchId);
   expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
   expect(readBack?.lastResult).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
   parked.resolve(null); // the parked preparation runs on and still dispatches nothing
@@ -230,7 +239,7 @@ test("the user's cancel after dispatch returns cancelled at once and a late char
   h.deps.changed = () => { notifications++; };
   h.deps.dispatch = async () => { entered.resolve(); return parked.promise; };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -241,7 +250,7 @@ test("the user's cancel after dispatch returns cancelled at once and a late char
   expect(actions.busy(h.chatId)).toBe(false);
   expect(actions.ownPending(h.chatId)).toBe(false);
   expect(await started.done).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
-  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  const readBack = await offerOf(actions, h.chatId, h.branchId);
   expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
   expect(readBack?.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
   const settled = notifications;
@@ -251,7 +260,7 @@ test("the user's cancel after dispatch returns cancelled at once and a late char
   await Promise.resolve();
   // The late charge stays in the ledger alone: no write, no notification on the action.
   expect(notifications).toBe(settled);
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
+  expect((await offerOf(actions, h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
   actions.dispose();
 });
 
@@ -263,7 +272,7 @@ test("a cancel whose intent matches nothing leaves the running action untouched"
   const actions = new OpenRouterManualActions(h.deps);
   const stray = { actionId: "no-such-action", requestId: "x", branchId: h.branchId, profileId: h.profile.id, model, route: tag };
   expect(actions.cancelManualReplay(h.chatId, stray)).toBeUndefined(); // no pending action at all
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -288,16 +297,17 @@ test("preparation timeout releases the claim and notifies without waiting for a 
   h.deps.clock.schedule = (_at, run) => { abort = run; return () => {}; };
   h.deps.catalogue = async () => { entered.resolve(); return parked.promise; };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
   await entered.promise;
   abort?.();
-  expect((await started.done).outcome).toBe("not-sent");
+  // Bare not-sent, exact: the deadline is an older cause no notSentReason names (ORR-108).
+  expect(await started.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
   expect(actions.ownPending(h.chatId)).toBe(false);
   expect(notifications).toBeGreaterThanOrEqual(2);
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
   actions.dispose();
 });
 
@@ -309,7 +319,7 @@ test("an OFF change during preparation leaves the accepted action valid", async 
     return catalogue(...args);
   };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -325,13 +335,13 @@ test("editing the selected persona changes prompt authority and invalidates the 
   const h = await setup();
   h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const persona = (await h.stores.personas.listAll()).find((item) => item.defaultForNewChats);
   if (!persona) throw new Error("Expected default persona");
   await h.stores.personas.update(persona.id, { description: "Changed persona" });
   expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
   actions.dispose();
 });
 
@@ -345,14 +355,14 @@ test("bounded action storage evicts idle entries, never a pending entry", async 
   const parked = Promise.withResolvers<Awaited<ReturnType<typeof h.deps.catalogue>>>();
   h.deps.catalogue = () => parked.promise;
   const actions = new OpenRouterManualActions(h.deps);
-  const pending = await actions.getManualReplay("chat-0", "chat-0");
+  const pending = await offerOf(actions, "chat-0", "chat-0");
   if (!pending) throw new Error("Expected action");
   const started = await actions.startManualReplay("chat-0", pending.intent);
   if (!started) throw new Error("Expected start");
-  const idle = await actions.getManualReplay("chat-1", "chat-1");
+  const idle = await offerOf(actions, "chat-1", "chat-1");
   for (let i = 2; i <= 24; i++) expect(await actions.getManualReplay(`chat-${i}`, `chat-${i}`)).toBeDefined();
-  expect((await actions.getManualReplay("chat-0", "chat-0"))?.intent.actionId).toBe(pending.intent.actionId);
-  expect((await actions.getManualReplay("chat-1", "chat-1"))?.intent.actionId).not.toBe(idle?.intent.actionId);
+  expect((await offerOf(actions, "chat-0", "chat-0"))?.intent.actionId).toBe(pending.intent.actionId);
+  expect((await offerOf(actions, "chat-1", "chat-1"))?.intent.actionId).not.toBe(idle?.intent.actionId);
   actions.cancel("chat-0");
   expect((await started.done).outcome).toBe("not-sent");
   actions.dispose();
@@ -367,7 +377,7 @@ test("an earlier-message edit re-mints through the history stamp; an unrelated p
   h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getBranchHistoryStamps(branchId));
   h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const history = await h.stores.messages.getMessages(h.branchId);
   const greeting = history.find((message) => message.id !== offer.intent.requestId && message.role !== "user");
@@ -375,13 +385,13 @@ test("an earlier-message edit re-mints through the history stamp; an unrelated p
   if (!earlier || earlier.id === offer.intent.requestId) throw new Error("Expected an earlier message to edit");
   await h.stores.messages.editMessage(earlier.id, "Edited earlier message");
   expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
-  const reminted = await actions.getManualReplay(h.chatId, h.branchId);
+  const reminted = await offerOf(actions, h.chatId, h.branchId);
   if (!reminted) throw new Error("Expected the re-minted action");
   expect(reminted.intent.actionId).not.toBe(offer.intent.actionId);
   // An unrelated preset create + edit touches no input the chat's assembly reads.
   const unrelated = await h.stores.presets.create({ name: "Unrelated preset" });
   await h.stores.presets.update(unrelated.id, { systemPrompt: "Unrelated preset prompt" });
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).toBe(reminted.intent.actionId);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.intent.actionId).toBe(reminted.intent.actionId);
   actions.dispose();
 });
 
@@ -398,7 +408,7 @@ test("an earlier-message edit while the preparation is parked ends the request n
   const catalogue = h.deps.catalogue;
   h.deps.catalogue = async (...args) => { entered.resolve(); await gate.promise; return catalogue(...args); };
   const actions = new OpenRouterManualActions(h.deps);
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  const offer = await offerOf(actions, h.chatId, h.branchId);
   if (!offer) throw new Error("Expected action");
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
@@ -422,21 +432,42 @@ test("an empty branch stands in the scope with a null requestId and a landing me
   if (!tail) throw new Error("Expected the fixture tail");
   h.deps.lastMessage = async () => null;
   const actions = new OpenRouterManualActions(h.deps);
-  const empty = await actions.getManualReplay(h.chatId, h.branchId);
+  const empty = await offerOf(actions, h.chatId, h.branchId);
   if (!empty) throw new Error("Expected an action for the empty branch");
   expect(empty.intent.requestId).toBeNull();
   // The empty branch's offer is stable while the branch stays empty.
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent).toEqual(empty.intent);
+  expect((await offerOf(actions, h.chatId, h.branchId))?.intent).toEqual(empty.intent);
   h.deps.lastMessage = (id) => h.stores.messages.getLastMessage(id);
-  const reminted = await actions.getManualReplay(h.chatId, h.branchId);
+  const reminted = await offerOf(actions, h.chatId, h.branchId);
   if (!reminted) throw new Error("Expected the re-minted action");
   expect(reminted.intent.actionId).not.toBe(empty.intent.actionId);
   expect(reminted.intent.requestId).toBe(tail.id);
   // And back: the branch emptied again moves the binding once more.
   h.deps.lastMessage = async () => null;
-  const emptied = await actions.getManualReplay(h.chatId, h.branchId);
+  const emptied = await offerOf(actions, h.chatId, h.branchId);
   if (!emptied) throw new Error("Expected the emptied-branch action");
   expect(emptied.intent.actionId).not.toBe(reminted.intent.actionId);
   expect(emptied.intent.requestId).toBeNull();
+  actions.dispose();
+});
+
+// ORR-108 — the absence the scope read can name rides out of getManualReplay with the other
+// answers: the resolver's own two conditions, and the authority read's `no-character`. The quota
+// route itself cannot produce the no-character state through a fixture — deleting a character
+// cascades its chat row away (chats.character_id ON DELETE CASCADE), so the route 404s first —
+// and these two pins are the mapping fixtures on the real scope code.
+test("a chat without prompt authority offers the named absence instead of silence", async () => {
+  const h = await setup();
+  h.deps.authority = async () => null;
+  const actions = new OpenRouterManualActions(h.deps);
+  expect(await actions.getManualReplay(h.chatId, h.branchId)).toEqual({ unavailable: "no-character" });
+  actions.dispose();
+});
+
+test("the scope read's own absence rides out of getManualReplay", async () => {
+  const h = await setup();
+  h.deps.resolveCurrent = async () => ({ unavailable: "non-rp-chat" });
+  const actions = new OpenRouterManualActions(h.deps);
+  expect(await actions.getManualReplay(h.chatId, h.branchId)).toEqual({ unavailable: "non-rp-chat" });
   actions.dispose();
 });

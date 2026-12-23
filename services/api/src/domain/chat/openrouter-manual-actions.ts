@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { brandId, GENERATION_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
-import type { ChatOpenRouterManualWarmOutcome, ChatOpenRouterManualWarmProviderError } from "@vibe-tavern/api-contracts";
+import type { ChatOpenRouterManualWarmNotSentReason, ChatOpenRouterManualWarmOutcome, ChatOpenRouterManualWarmProviderError, ChatOpenRouterManualWarmUnavailableReason } from "@vibe-tavern/api-contracts";
 import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
 import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
@@ -15,21 +15,42 @@ import type { ApprovedManualReplay, ObservedReplayOutcome, WarmDispatchResult } 
 /** The manual warm's settlement as the Quota route reports it: OpenRouter's statistics alone — the
  * reported cached count and the reported cost, never a local estimate and never an invented zero.
  * `provider-error` carries the provider's own failure answer; a request that was not sent carries
- * no statistics at all. */
+ * no statistics at all — unless the preparation itself refused it, and then it names why
+ * (`notSentReason`, ORR-108): the warm runs no describe or transcribe step (owner ruling
+ * 2026-12-18), so those stays-unsent causes are named instead of silently folded into the plain
+ * not-sent line. */
 export type ManualActionResult =
   | { outcome: Exclude<ChatOpenRouterManualWarmOutcome, "provider-error" | "not-sent">; costUsd: string | null; cachedTokens: number | null }
   | { outcome: "provider-error"; costUsd: string | null; cachedTokens: number | null; providerError: ChatOpenRouterManualWarmProviderError }
-  | { outcome: "not-sent"; costUsd: null; cachedTokens: null };
+  | { outcome: "not-sent"; costUsd: null; cachedTokens: null; notSentReason?: ChatOpenRouterManualWarmNotSentReason };
 type Current = { profile: StoredProviderProfileWithAuthorization };
+/** The absence the scope read itself can name without assembling anything (ORR-108): the two
+ * conditions the resolver sees — a non-RP chat and no active provider profile. The scope adds
+ * `no-character` and `unsupported-profile` on top; the union of all four is the contract's. */
+export type ManualScopeAbsence = { unavailable: Extract<ChatOpenRouterManualWarmUnavailableReason, "non-rp-chat" | "no-profile"> };
 type PreparedInput = Parameters<typeof prepareManualDispatch>[0];
 type Message = NonNullable<Awaited<ReturnType<StoreContainer["messages"]["getLastMessage"]>>>;
+/** One scope answer: the action's bound inputs, the first absence the scope read can name
+ * (ORR-108), or `undefined` — no offer and no name, when the chat or the active branch moved
+ * under the read and nothing user-facing can be claimed. */
+type Scope = {
+  current: Current;
+  message: Message | null;
+  binding: string;
+  model: string;
+  route: string;
+  revision: string;
+  authority: string;
+  history: string;
+};
+type ScopeAnswer = Scope | { unavailable: ChatOpenRouterManualWarmUnavailableReason } | undefined;
 export interface OpenRouterManualActionsDeps {
   chatRuntime: PreparedInput["chatRuntime"];
   clock: { now(): number; schedule(at: number, run: () => void): () => void };
   /** Validity of the local route catalogue for a manual warm; the pin accepts a catalogue observed
    * no earlier than now minus this window. */
   catalogueValidMs: number;
-  resolveCurrent(scope: { chatId: string; branchId: string }): Promise<Current | null>;
+  resolveCurrent(scope: { chatId: string; branchId: string }): Promise<Current | ManualScopeAbsence | null>;
   authority(chatId: string): Promise<string | null>;
   lastMessage(branchId: string): Promise<Message | null>;
   selectedVariant(messageId: string): Promise<{ id: string } | null>;
@@ -106,13 +127,19 @@ export class OpenRouterManualActions {
     this.entries.clear();
   }
 
-  private async scope(chatId: string, branchId: string) {
-    const [current, authority, message, history] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
+  private async scope(chatId: string, branchId: string): Promise<ScopeAnswer> {
+    const [resolved, authority, message, history] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
       this.deps.lastMessage(branchId), this.deps.historyStamp(branchId)]);
-    const profile = current?.profile;
-    const model = profile?.defaultModel;
-    const route = model && profile?.openRouterModelPreferences?.[model]?.routeTag;
-    const revision = profile && "keyRevision" in profile ? profile.keyRevision : undefined;
+    // The absence the resolver itself names (ORR-108), in the packet's order first: a non-RP chat,
+    // then no active provider profile. A bare null — the chat row or the active branch moved under
+    // the read — is no offer and no name.
+    if (resolved && "unavailable" in resolved) return { unavailable: resolved.unavailable };
+    if (!resolved) return undefined;
+    const current = resolved;
+    const profile = current.profile;
+    const model = profile.defaultModel;
+    const route = model && profile.openRouterModelPreferences?.[model]?.routeTag;
+    const revision = "keyRevision" in profile ? profile.keyRevision : undefined;
     // No assistant-reply condition (owner ruling 2026-12-23): the warm is offered wherever an
     // ordinary generation can be sent from the chat, so an empty branch stands in the scope with
     // `message` undefined, and a present message only has to belong to this branch. No attachment
@@ -120,9 +147,15 @@ export class OpenRouterManualActions {
     // attachments included, so an attachment anywhere on the branch withholds nothing. The binding
     // still hashes the message: in its JSON `undefined` serializes as `null` and a message as an
     // object, so an empty branch and a message can never collide.
-    if (!current || !profile || !authority || (message && (message.chatId !== chatId || message.branchId !== branchId))
-      || !model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
-      || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return undefined;
+    // A chat whose character is gone has no prompt authority to bind — the absence the authority
+    // read names (ORR-108). A last message that does not belong to this branch is a store
+    // inconsistency no user-facing sentence can claim, so it stays unnamed.
+    if (!authority) return { unavailable: "no-character" };
+    if (message && (message.chatId !== chatId || message.branchId !== branchId)) return undefined;
+    // The profile the request is built on: the official OpenRouter preset and address, Chat
+    // Completions, an API key with its revision, the model and — until ORR-109 — the pinned route.
+    if (!model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
+      || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return { unavailable: "unsupported-profile" };
     const variant = message ? await this.deps.selectedVariant(message.id) : undefined;
     const { apiKey: _apiKey, updatedAt: _updatedAt, openRouterModelPreferences: preferences, ...settings } = profile;
     const preference = preferences?.[model];
@@ -134,12 +167,20 @@ export class OpenRouterManualActions {
     return { current, message, binding, model, route, revision, authority, history };
   }
 
-  async getManualReplay(chatId: string, branchId: string) {
+  async getManualReplay(chatId: string, branchId: string): Promise<{
+    intent: ManualReplayIntent; state?: "pending"; lastResult?: ManualActionResult;
+  } | { unavailable: ChatOpenRouterManualWarmUnavailableReason } | undefined> {
     if (this.disposed || this.deps.blocked(chatId)) return undefined;
     const previous = this.entries.get(chatId);
     const scope = await this.scope(chatId, branchId);
     if (this.disposed || this.deps.blocked(chatId)) return undefined;
-    if (this.entries.get(chatId) !== previous && (!scope || this.entries.get(chatId)?.binding !== scope.binding)) return undefined;
+    if (this.entries.get(chatId) !== previous && (!scope || "unavailable" in scope || this.entries.get(chatId)?.binding !== scope.binding)) return undefined;
+    // An absence is handed out with the other answers (ORR-108): a stale entry for this branch is
+    // dropped the same way, and the quota projection renders the named cause.
+    if (scope && "unavailable" in scope) {
+      if (previous?.intent.branchId === branchId && !this.pending.has(chatId)) this.entries.delete(chatId);
+      return { unavailable: scope.unavailable };
+    }
     if (!scope) {
       if (previous?.intent.branchId === branchId && !this.pending.has(chatId)) this.entries.delete(chatId);
       return undefined;
@@ -163,7 +204,7 @@ export class OpenRouterManualActions {
     const entry = this.entries.get(chatId);
     if (!entry || !sameIntent(entry.intent, intent) || this.disposed || this.busy(chatId)) return undefined;
     const current = await this.scope(chatId, intent.branchId);
-    if (!current || current.binding !== entry.binding || this.entries.get(chatId) !== entry || !sameIntent(entry.intent, intent)
+    if (!current || !("binding" in current) || current.binding !== entry.binding || this.entries.get(chatId) !== entry || !sameIntent(entry.intent, intent)
       || this.disposed || this.busy(chatId)) return undefined;
     const controller = new AbortController();
     this.pending.set(chatId, controller);
@@ -195,7 +236,8 @@ export class OpenRouterManualActions {
     const valid = async () => {
       if (controller.signal.aborted || this.disposed || this.deps.blocked(chatId) || this.entries.get(chatId) !== entry) return undefined;
       const current = await this.scope(chatId, intent.branchId);
-      return !controller.signal.aborted && !this.disposed && !this.deps.blocked(chatId) && this.entries.get(chatId) === entry && current?.binding === entry.binding ? current : undefined;
+      return !controller.signal.aborted && !this.disposed && !this.deps.blocked(chatId) && this.entries.get(chatId) === entry
+        && current && "binding" in current && current.binding === entry.binding ? current : undefined;
     };
     const run = async (): Promise<ManualActionResult> => {
       const before = await valid();
@@ -222,6 +264,10 @@ export class OpenRouterManualActions {
         } });
       const now = this.deps.clock.now();
       if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
+      // A named preparation refusal (ORR-108) settles the not-sent result with its reason; every
+      // older cause — a changed authority, a missing catalogue, the deadline, an abort — keeps the
+      // bare one.
+      if ("notSentReason" in prepared) return { ...notSent, notSentReason: prepared.notSentReason };
       dispatched = true;
       const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now,
         current.authority, current.history, prepared.classify);
