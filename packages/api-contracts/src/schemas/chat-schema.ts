@@ -365,6 +365,43 @@ export const coauthorLoreBundleOutputSchema = z.object({
 export type CoauthorLoreBundleOutput = z.infer<typeof coauthorLoreBundleOutputSchema>;
 
 /**
+ * The card's fields as the co-author's tools saw them at the START of the turn
+ * (field-baseline Apply, owner decision 2026-12-23 — the same rule the lore
+ * draft's `fieldBaselines` follows): each worded field as a digest of its
+ * canonical value, computed server-side once per turn and attached to every
+ * proposal-carrying tool result. The client keeps the digests with the
+ * proposal and sends them back on Apply. Apply writes ONLY the fields the
+ * proposal changed (a merge's or another editor's changes to the other fields
+ * survive by themselves) and refuses the whole Apply with 422
+ * `card_draft_conflict` when ONE AND THE SAME field changed on both sides.
+ * Absent = the request is written exactly as before this decision (a proposal
+ * from a build that predates it).
+ */
+export const coauthorCardBaselineSchema = z.object({
+  /** Card field → the digest of its value, keyed by the projection's own field names. */
+  profile: z.record(z.string(), z.string()),
+  /** One digest per greeting slot, in order: slot 0 is the first message, 1+ the alternate greetings. */
+  greetings: z.array(z.string()),
+  /** The digest of the card's normalized tracker template at the start of the turn; null = the card had none. */
+  trackerTemplate: z.string().nullable(),
+});
+export type CoauthorCardBaseline = z.infer<typeof coauthorCardBaselineSchema>;
+
+/**
+ * One card field changed on BOTH sides — a row of the 422
+ * `card_draft_conflict` refusal's `conflicts`. `field` is the card field's
+ * name as the projection words it (`description` is the PERSONALITY section,
+ * `mesExample` the EXAMPLES section; the profile-authored extension keys carry
+ * their extension names, `creator` / `character_version`); a greeting conflict
+ * names `firstMessage`, or `alternateGreetings` with the tools' own 1-based
+ * index of the alternate greeting.
+ */
+export interface CoauthorCardDraftConflict {
+  field: string;
+  index?: number;
+}
+
+/**
  * Co-Author Apply request (CA-7). The frontend aggregates `CoauthorToolOutput[]`
  * from a co-author turn into this canonical proposed state; the backend never
  * sees AI SDK tool shapes, only the canonical character fields it knows how to
@@ -393,6 +430,15 @@ export const coauthorApplySchema = z.object({
    * the character's template is left untouched.
    */
   trackerTemplate: trackerTemplateSchema.optional(),
+  /**
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
+   * fields as the co-author's tools saw them at the START of the turn — see
+   * {@link coauthorCardBaselineSchema}. With it, Apply writes only the fields
+   * the proposal changed and refuses (`card_draft_conflict`) when one and the
+   * same field changed on both sides. Absent = written exactly as before this
+   * decision (a proposal from a build that predates it).
+   */
+  cardBaseline: coauthorCardBaselineSchema.optional(),
 });
 
 export type CoauthorApplyRequest = z.infer<typeof coauthorApplySchema>;
@@ -419,6 +465,17 @@ export const coauthorToolOutputSchema = z.object({
   isAdd: z.boolean().optional(),
   proposed: z.string(),
   summary: z.string(),
+  /**
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
+   * fields as the co-author's tools saw them at the START of the turn — see
+   * {@link coauthorCardBaselineSchema}. The SAME object rides every
+   * proposal-carrying result of one turn; the client keeps it with the proposal
+   * and sends it back in the Apply request's `cardBaseline`, where Apply writes
+   * only the fields the proposal changed and refuses a field changed on both
+   * sides. Optional: tools built without a baseline (a caller that predates the
+   * decision) answer exactly what they answered before.
+   */
+  cardBaseline: coauthorCardBaselineSchema.optional(),
 });
 export type CoauthorToolOutput = z.infer<typeof coauthorToolOutputSchema>;
 
@@ -437,6 +494,17 @@ export type CoauthorToolOutput = z.infer<typeof coauthorToolOutputSchema>;
 export const coauthorTrackerTemplateOutputSchema = z.object({
   trackerTemplate: trackerTemplateSchema,
   summary: z.string(),
+  /**
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
+   * fields as the co-author's tools saw them at the START of the turn — see
+   * {@link coauthorCardBaselineSchema}. The SAME object rides every
+   * proposal-carrying result of one turn; the client keeps it with the proposal
+   * and sends it back in the Apply request's `cardBaseline`, where Apply writes
+   * only the fields the proposal changed and refuses a field changed on both
+   * sides. Optional: tools built without a baseline (a caller that predates the
+   * decision) answer exactly what they answered before.
+   */
+  cardBaseline: coauthorCardBaselineSchema.optional(),
 });
 export type CoauthorTrackerTemplateOutput = z.infer<typeof coauthorTrackerTemplateOutputSchema>;
 

@@ -140,44 +140,12 @@ export type {
 } from "./agent-review-snapshot.js";
 export { createCharacterSchema, updateCharacterSchema, buildCharacterDraftSchema, createVersionSchema, renameVersionSchema } from "./character-schema.js";
 export type { BuildCharacterDraft } from "./character-schema.js";
-export {
-  createChatSchema,
-  cloneChatSchema,
-  sendMessageSchema,
-  attachmentSchema,
-  editMessageSchema,
-  setVariantTtsAnnotationSchema,
-  createMessageVariantSchema,
-  renameChatSchema,
-  setGreetingIndexSchema,
-  updateDynamicPromptSchema,
-  setCoauthorContextLinksSchema,
-  renameBranchSchema,
-  coauthorApplySchema,
-  coauthorCorrectionSchema,
-  coauthorTargetSchema,
-  coauthorToolOutputSchema,
-  coauthorTrackerTemplateOutputSchema,
-  coauthorLoreBundleOutputSchema,
-  coauthorLoreBundleSchema,
-  LOREBOOK_REVIEW_SETTING_FIELDS,
-  LORE_ENTRY_REVIEW_SETTING_FIELDS,
-  coauthorSkillReadOutputSchema,
-  contextSearchResultItemSchema,
-  coauthorSearchOutputSchema,
-  coauthorContextReadOutputSchema,
-  skillCatalogEntrySchema,
-  skillCatalogErrorSchema,
-  skillCatalogSchema,
-  skillImportResultSchema,
-  skillContentSchema,
-  skillSaveSchema,
-  reorderSkillsSchema,
-  coauthorEditItemSchema,
-  coauthorSectionEditInputSchema,
-  coauthorSectionWriteInputSchema,
-} from "./chat-schema.js";
-export type { CoauthorApplyRequest, CoauthorCorrection, CoauthorToolOutput, CoauthorTrackerTemplateOutput, CoauthorTarget, CoauthorEditorState, CoauthorEditItem, CoauthorSectionEditInput, CoauthorSectionWriteInput, SkillCatalogEntryDto, SkillCatalogError, SkillCatalog, SkillImportResult, SkillContentDto, SkillSaveDto, CoauthorSkillReadOutput, CoauthorDraftLorebook, CoauthorDraftLoreEntry, CoauthorLoreBundle, CoauthorLoreBundleOutput, ContextSearchResultItem, CoauthorSearchOutput, CoauthorContextReadOutput, LorebookReviewSettingField, LoreEntryReviewSettingField, LoreReviewSettingChange } from "./chat-schema.js";
+// The chat/co-author schema re-exports live in their own catalog module
+// (extracted from this barrel when the field-baseline unit pushed it over the
+// 800-line ratchet — the gate's only remedy is extraction). The public surface
+// is unchanged: this star line re-exports the same names the explicit lists
+// carried, and the package root already re-exports this barrel with `export *`.
+export * from "./chat-schema-exports.js";
 export { regenerateOverrideSchema } from "./chat-regenerate-schema.js";
 export type { RegenerateOverride } from "./chat-regenerate-schema.js";
 export {

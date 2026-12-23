@@ -238,6 +238,9 @@ export function createFileStore(dataRoot?: string): FileStore {
 	};
 }
 
+// forks: 1 — services/api/src/domain/coauthor/card-baseline.ts (digest: the
+// same sorted-keys canonical JSON, without the file-hash trailing newline; its
+// form is frozen for persisted-baseline stability).
 export function canonicalJsonString(value: unknown): string {
 	return JSON.stringify(value, sortObjectKeys) + "\n";
 }

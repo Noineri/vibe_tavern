@@ -26,6 +26,7 @@ import type { AssemblePromptResponse } from "@vibe-tavern/domain";
 import type { ChatModeAssembleInput, ChatModeAssembleResult, CoauthorContextItem, CoauthorBoundResources } from "./chat-mode-strategy.js";
 import { buildCoauthorTools } from "./coauthor-tools.js";
 import { buildCoauthorWorkingDocument } from "./coauthor-working-document.js";
+import { buildCoauthorCardBaseline } from "../coauthor/card-baseline.js";
 import { renderReviewOutcomeSection } from "../agent/agent-review-outcome-lines.js";
 import { isLoreWorkActive } from "../coauthor/lore/lore-work-trigger.js";
 import { countHistoryPieces, estimateTokens, measureHistoryInputTokens, planHistoryCompaction, setModelHint, PROMPT_LAYER_ID } from "@vibe-tavern/prompt-pipeline";
@@ -407,6 +408,10 @@ async function prepareCoauthorPrompt(input: ChatModeAssembleInput) {
   }
   return {
     chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog,
+    // The working document's own character part (the editor's greetings when
+    // the request carries editor state, the saved card's otherwise) — the card
+    // baseline's greeting digests word THIS list, the one the tools compose on.
+    workingCharacter: workingDocument.character,
     coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
     boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems,
     systemContent: sections.join("\n"),
@@ -436,10 +441,22 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
   const { chatId, model, loreDelegate, trackerDelegate, loreEntityLookup, contextSearchSession } = input;
   const prepared = await prepareCoauthorPrompt(input);
   const {
-    chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog,
+    chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog, workingCharacter,
     coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
     boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems, systemContent,
   } = prepared;
+  // Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
+  // fields as the working document worded them at the START of the turn — built
+  // ONCE per turn from that document and this turn's `currentTrackerTemplate`,
+  // then attached by every proposal-carrying tool result, so the client can
+  // send them back and the Apply can decide per field (and refuse a field
+  // changed on both sides).
+  const cardBaseline = buildCoauthorCardBaseline({
+    profileMd,
+    firstMessage: workingCharacter.firstMessage,
+    alternateGreetings: workingCharacter.alternateGreetings,
+    trackerTemplate: currentTrackerTemplate,
+  });
   const loreWorkActive = isLoreWorkActive(history);
   // Resolve reads against the same set of skill roots as the catalog.
   const skillRoots = [...new Set(skillCatalog.map((e) => dirname(e.skillDir)))];
@@ -687,7 +704,7 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
       latencyMs: 0,
       compactionSummary,
     },
-    tools: buildCoauthorTools({ toolSet: module.toolSet, profileMd, skillRoots, loreDelegate, trackerDelegate, getCurrentTrackerTemplate: () => currentTrackerTemplate, loreEntityLookup, loreWorkActive, contextSearchSession }),
+    tools: buildCoauthorTools({ toolSet: module.toolSet, profileMd, cardBaseline, skillRoots, loreDelegate, trackerDelegate, getCurrentTrackerTemplate: () => currentTrackerTemplate, loreEntityLookup, loreWorkActive, contextSearchSession }),
     maxSteps: module.maxSteps,
     coauthorModuleId: module.id,
     coauthorSkillId: null,

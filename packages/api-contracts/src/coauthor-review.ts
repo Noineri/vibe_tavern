@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { coauthorTargetSchema, coauthorLoreBundleSchema, coauthorLoreBundleOutputSchema, coauthorToolOutputSchema, coauthorTrackerTemplateOutputSchema } from "./schemas/chat-schema.js";
+import { coauthorCardBaselineSchema, coauthorTargetSchema, coauthorLoreBundleSchema, coauthorLoreBundleOutputSchema, coauthorToolOutputSchema, coauthorTrackerTemplateOutputSchema } from "./schemas/chat-schema.js";
 
 /** CA-15's v1 shape, including the tracker proposal already supported by Apply.
  * Read-only tool cards and unfinished/failed activities are not review drafts. */
@@ -15,6 +15,14 @@ export const coauthorReviewActivitySchema = z.object({
   isAdd: z.boolean().optional(),
   loreBundle: coauthorLoreBundleSchema.optional(),
   trackerTemplate: coauthorTrackerTemplateOutputSchema.shape.trackerTemplate.optional(),
+  /**
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
+   * fields as the co-author's tools saw them at the START of the turn. The
+   * envelope MUST declare it — a zod object drops what it does not name, so an
+   * undeclared baseline would be lost on the envelope's way back after a page
+   * reload and Apply would silently fall back to the write-everything path.
+   */
+  cardBaseline: coauthorCardBaselineSchema.optional(),
 }).refine((activity) => Boolean(
   ((activity.target === "profile" || activity.target === "greeting") && activity.proposed?.length)
   || activity.loreBundle || activity.trackerTemplate,

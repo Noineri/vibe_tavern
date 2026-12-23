@@ -20,14 +20,16 @@ import { describe, it, expect, afterAll } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { serializeProfileMd } from "@vibe-tavern/db";
+import { parseProfileMd, serializeProfileMd } from "@vibe-tavern/db";
 import { brandId, readTrackerTemplate } from "@vibe-tavern/domain";
 import { trackerTemplateSchema } from "@vibe-tavern/api-contracts";
+import type { CoauthorCardBaseline } from "@vibe-tavern/api-contracts";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createLoreEntityLookup } from "../src/domain/coauthor/lore/lore-entity-lookup.js";
+import { buildCoauthorCardBaseline } from "../src/domain/coauthor/card-baseline.js";
 import { DomainError } from "../src/shared/errors.js";
-import type { ChatId } from "@vibe-tavern/domain";
+import type { ChatId, CharacterId } from "@vibe-tavern/domain";
 
 async function createTestRuntime(): Promise<{
 	runtime: SessionRuntime;
@@ -543,5 +545,195 @@ describe("Co-Author Apply RPC — field-baseline lore refusal (owner decision 20
 		expect(e!.content).toBe("v2");
 		expect(e!.title).toBe("Retitled");
 		expect(e!.enabled).toBe(true); // the whole write reverts the behind-the-back change, as today
+	});
+});
+
+describe("Co-Author Apply RPC — field-baseline card refusal (owner decision 2026-12-23)", () => {
+	let env: Awaited<ReturnType<typeof createTestRuntime>>;
+	afterAll(async () => { if (env) await env.cleanup(); });
+
+	const characterId = () => brandId<CharacterId>(env.characterId);
+
+	/** The turn-start baseline of the no-editor working document — exactly the
+	 *  composition the prompt builder runs (getProfileMdText → the working
+	 *  document; the card's greetings; its normalized template). MUST be
+	 *  captured before any behind-the-back change. */
+	async function turnBaseline(): Promise<CoauthorCardBaseline> {
+		const card = await env.stores.characters.getById(characterId());
+		if (!card) throw new Error("fixture card vanished");
+		return buildCoauthorCardBaseline({
+			profileMd: await env.stores.characters.getProfileMdText(env.characterId),
+			firstMessage: card.firstMessage,
+			alternateGreetings: card.alternateGreetings,
+			trackerTemplate: readTrackerTemplate(card.extensions ?? {}),
+		});
+	}
+
+	/** The working document with PERSONALITY rewritten — what a profile tool
+	 *  composed of the document the co-author saw. MUST be captured before any
+	 *  behind-the-back change (it composes on the turn-start document). */
+	async function proposedProfileMd(description: string): Promise<string> {
+		const working = parseProfileMd(await env.stores.characters.getProfileMdText(env.characterId));
+		return serializeProfileMd({ profile: { ...working.profile, description } });
+	}
+
+	/** Seed one persisted lore row so the refusal's nothing-changes claim
+	 *  covers the lore too. */
+	async function seedLore(): Promise<void> {
+		await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			loreBundle: {
+				lorebooks: [
+					{ id: "lb_cardfb", name: "Book", description: "", scopeType: "entity", enabled: true },
+				],
+				entries: [
+					{ id: "le_cardfb", lorebookId: "lb_cardfb", title: "Castle", content: "v1", keys: ["anvil"], secondaryKeys: [], constant: false, position: "before_char", depth: 4, enabled: true },
+				],
+			},
+		});
+	}
+
+	it("a field changed on both sides answers 422 card_draft_conflict with the conflicts listed — the card, the template and the lore rows are untouched", async () => {
+		env = await createTestRuntime();
+		await seedLore();
+		const baseline = await turnBaseline();
+		const proposed = await proposedProfileMd("Proposed personality.");
+		// A merge rewrote PERSONALITY behind the proposal's back.
+		await env.runtime.character.update(characterId(), { description: "Merged personality." });
+		const before = await env.stores.characters.getById(characterId());
+		const loreBefore = await env.stores.lorebooks.getEntry("le_cardfb");
+
+		let err: unknown;
+		try {
+			await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+				profileMd: proposed,
+				cardBaseline: baseline,
+			});
+		} catch (e) {
+			err = e;
+		}
+
+		expect(err).toBeInstanceOf(DomainError);
+		const domainErr = err as DomainError;
+		expect(domainErr.kind).toBe("Unprocessable");
+		expect(domainErr.details).toMatchObject({ code: "card_draft_conflict" });
+		expect(domainErr.details?.conflicts).toEqual([{ field: "description" }]);
+
+		// NOTHING changed: the card's columns (name, the profile fields, the
+		// greetings, the extensions incl. the template) and the lore row.
+		const after = await env.stores.characters.getById(characterId());
+		expect(after).toEqual(before);
+		expect(await env.stores.lorebooks.getEntry("le_cardfb")).toEqual(loreBefore);
+	});
+
+	it("a clean apply with a baseline writes the decided fields and leaves a change made behind the proposal's back in place", async () => {
+		env = await createTestRuntime();
+		const baseline = await turnBaseline();
+		const proposed = await proposedProfileMd("Proposed personality.");
+		// The merge changed SCENARIO behind the proposal's back; the proposal
+		// rewrites PERSONALITY and proposes a tracker template (the card had
+		// none at turn start).
+		await env.runtime.character.update(characterId(), { scenario: "Merged scene." });
+
+		const res = await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			profileMd: proposed,
+			trackerTemplate: trackerTemplateSchema.parse({
+				version: 1,
+				scene: { enabled: true, config: { schema: { mood: { $type: "string" } }, contextWindow: 7 } },
+				objective: null,
+			}),
+			cardBaseline: baseline,
+		});
+
+		// The decided fields are written...
+		expect(res.character!.description).toBe("Proposed personality.");
+		expect(readTrackerTemplate(res.character!.extensions)).toEqual(trackerTemplateSchema.parse({
+			version: 1,
+			scene: { enabled: true, config: { schema: { mood: { $type: "string" } }, contextWindow: 7 } },
+			objective: null,
+		}));
+		// ...and the behind-the-back change survives by itself (the proposal
+		// left SCENARIO as the co-author saw it).
+		expect(res.character!.scenario).toBe("Merged scene.");
+		expect(res.corrections).toEqual([]);
+	});
+
+	it("a request whose card and lore both conflict answers the CARD's refusal (one precise refusal at a time)", async () => {
+		env = await createTestRuntime();
+		await seedLore();
+		const baseline = await turnBaseline();
+		const proposed = await proposedProfileMd("Proposed personality.");
+		// PERSONALITY moved on the card AND the lore entry's content moved on —
+		// both sides conflict. The card's refusal comes first; the lore's comes
+		// on the next Apply.
+		await env.runtime.character.update(characterId(), { description: "Merged personality." });
+		await env.stores.lorebooks.updateEntry("le_cardfb", { content: "changed behind the back" });
+
+		let err: unknown;
+		try {
+			await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+				profileMd: proposed,
+				loreBundle: {
+					lorebooks: [],
+					entries: [{
+						id: "le_cardfb", lorebookId: "lb_cardfb", title: "Castle", content: "drafted prose", keys: ["anvil"], secondaryKeys: [],
+						constant: false, position: "before_char", depth: 4, enabled: true, parentMode: "persisted" as const,
+						fieldBaselines: { content: "v1" },
+					}],
+				},
+				cardBaseline: baseline,
+			});
+		} catch (e) {
+			err = e;
+		}
+
+		const domainErr = err as DomainError;
+		expect(domainErr.kind).toBe("Unprocessable");
+		expect(domainErr.details).toMatchObject({ code: "card_draft_conflict" });
+		expect(domainErr.details?.conflicts).toEqual([{ field: "description" }]);
+		// The lore row was not written either — the card refusal prevents everything.
+		expect((await env.stores.lorebooks.getEntry("le_cardfb"))!.content).toBe("changed behind the back");
+	});
+
+	it("a greeting slot changed on both sides refuses the whole apply with its field and index", async () => {
+		env = await createTestRuntime();
+		const baseline = await turnBaseline();
+		// The merge rewrote the first message behind the proposal's back; the
+		// proposal rewrites it too.
+		await env.runtime.character.update(characterId(), { firstMessage: "Merged opener." });
+
+		let err: unknown;
+		try {
+			await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+				firstMessage: "Proposed opener.",
+				cardBaseline: baseline,
+			});
+		} catch (e) {
+			err = e;
+		}
+
+		const domainErr = err as DomainError;
+		expect(domainErr.details).toMatchObject({ code: "card_draft_conflict" });
+		expect(domainErr.details?.conflicts).toEqual([{ field: "firstMessage" }]);
+	});
+
+	it("a clean greeting apply writes the decided slot and keeps a live change on the slots the proposal left alone", async () => {
+		env = await createTestRuntime();
+		const baseline = await turnBaseline();
+		// The merge rewrote BOTH alternates; the proposal rewrites the first
+		// message and carries no alternate greetings of its own (none existed
+		// at turn start).
+		await env.runtime.character.update(characterId(), { alternateGreetings: ["Changed alt.", "Another changed alt."] });
+
+		const res = await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			firstMessage: "Proposed opener.",
+			alternateGreetings: [],
+			cardBaseline: baseline,
+		});
+
+		expect(res.character!.firstMessage).toBe("Proposed opener.");
+		// The slots the proposal left as the co-author saw it keep the live
+		// (changed) values — and no baseline slot resurrects as an addition.
+		expect(res.character!.alternateGreetings).toEqual(["Changed alt.", "Another changed alt."]);
+		expect(res.corrections).toEqual([]);
 	});
 });

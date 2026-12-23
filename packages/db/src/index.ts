@@ -66,6 +66,11 @@ export {
   unpackMonolith,
   serializeCharacterFolder,
   parseCharacterFolder,
+  // The ONE Character → VtfProfile mapping, exported for the co-author card
+  // baseline: the Apply-time live projection must derive through the same
+  // composition `CharacterStore.getProfileMdText` uses, never a hand-read of
+  // the row's fields (which would word null/"" differently than the codec).
+  profileFromCharacter,
   type VtfCharacterContent,
   type FolderFileEntry,
 } from './vtf/index.js';

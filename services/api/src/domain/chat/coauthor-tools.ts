@@ -14,6 +14,11 @@
  *   single greeting string for greeting tools).
  * - `summary` is a one-line "commit message" the model supplies, rendered
  *   above the Apply button so the user knows what the change does at a glance.
+ * - `cardBaseline` rides every proposal-carrying result when the caller
+ *   supplies one (field-baseline Apply, owner decision 2026-12-23): the SAME
+ *   turn-start digests on every result of the turn, so the client can send
+ *   them back and Apply can decide per field. Tools built without it answer
+ *   exactly what they answered before.
  *
  * The model may call several tools per turn; the AI SDK multi-step loop
  * (stopWhen: stepCountIs(maxSteps)) feeds results back so the model stays
@@ -29,6 +34,7 @@ import { parseProfileMd, serializeProfileMd, splitFrontmatter, type VtfProfile }
 import {
   coauthorSectionEditInputSchema,
   coauthorSectionWriteInputSchema,
+  type CoauthorCardBaseline,
   type CoauthorTarget,
   type CoauthorToolOutput,
   type CoauthorTrackerTemplateOutput,
@@ -227,8 +233,14 @@ function setSectionField(profile: VtfProfile, field: SectionField, value: string
  * validates and echoes the proposal; the strategy passes this set to the
  * executor (tools propose; the Apply RPC is the sole write path).
  */
-export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; profileMd?: string; skillRoots?: readonly string[]; loreIdGen?: LoreDraftIdGen; loreDelegate?: LoreDelegate; trackerDelegate?: TrackerDelegate; getCurrentTrackerTemplate?: () => TrackerTemplate | null; loreEntityLookup?: LoreEntityLookup; loreWorkActive?: boolean; contextSearchSession?: import("../context/context-search-service.js").ContextSearchSession } = {}): ToolSet {
+export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; profileMd?: string; cardBaseline?: CoauthorCardBaseline; skillRoots?: readonly string[]; loreIdGen?: LoreDraftIdGen; loreDelegate?: LoreDelegate; trackerDelegate?: TrackerDelegate; getCurrentTrackerTemplate?: () => TrackerTemplate | null; loreEntityLookup?: LoreEntityLookup; loreWorkActive?: boolean; contextSearchSession?: import("../context/context-search-service.js").ContextSearchSession } = {}): ToolSet {
   const { toolSet, skillRoots, loreDelegate, trackerDelegate, getCurrentTrackerTemplate, loreEntityLookup, contextSearchSession } = opts;
+  const cardBaseline = opts.cardBaseline;
+  // Field-baseline Apply (owner decision 2026-12-23): the SAME turn-start
+  // digests ride every proposal-carrying result; absent when the caller
+  // predates the decision (the tests that pass only profileMd included).
+  const withCardBaseline = <T extends CoauthorToolOutput | CoauthorTrackerTemplateOutput>(output: T): T =>
+    cardBaseline === undefined ? output : { ...output, cardBaseline };
 
   // SDK entrypoints serialize tools; successful mutations advance the working
   // document and rejected edits leave the last good state intact.
@@ -275,7 +287,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
     workingProfileMd = canonical; // advance ONLY on success — atomic on failure
     profileMutationCount += 1;
     logger.info("%s OK canonical len=%d", toolName, canonical.length);
-    return { target: "profile", proposed: canonical, summary };
+    return withCardBaseline({ target: "profile", proposed: canonical, summary });
   }
 
   /** Shared whole-section write path for write_personality / write_scenario / write_examples. */
@@ -301,7 +313,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
     workingProfileMd = canonical;
     profileMutationCount += 1;
     logger.info("%s OK canonical len=%d", toolName, canonical.length);
-    return { target: "profile", proposed: canonical, summary };
+    return withCardBaseline({ target: "profile", proposed: canonical, summary });
   }
 
   const allTools = {
@@ -351,7 +363,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
         workingProfileMd = canonical;
         profileMutationCount += 1;
         logger.info("write_profile OK canonical len=%d", canonical.length);
-        return { target: "profile", proposed: canonical, summary };
+        return withCardBaseline({ target: "profile", proposed: canonical, summary });
       },
     }),
 
@@ -379,7 +391,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
           throw new Error("edit_greeting: content must not be empty");
         }
         logger.info("edit_greeting IN index=%d len=%d summary=%s", index, content.length, summary);
-        return { target: "greeting", greetingIndex: index, proposed: content, summary };
+        return withCardBaseline({ target: "greeting", greetingIndex: index, proposed: content, summary });
       },
     }),
 
@@ -401,7 +413,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
           throw new Error("add_alt_greeting: content must not be empty");
         }
         logger.info("add_alt_greeting IN len=%d summary=%s", content.length, summary);
-        return { target: "greeting", isAdd: true, proposed: content, summary };
+        return withCardBaseline({ target: "greeting", isAdd: true, proposed: content, summary });
       },
     }),
 
@@ -476,7 +488,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
           throw new Error("edit_alt_greeting: content must not be empty");
         }
         logger.info("edit_alt_greeting IN index=%d len=%d summary=%s", index, content.length, summary);
-        return { target: "greeting", greetingIndex: index, proposed: content, summary };
+        return withCardBaseline({ target: "greeting", greetingIndex: index, proposed: content, summary });
       },
     }),
 
@@ -518,7 +530,7 @@ export function buildCoauthorTools(opts: { toolSet?: Record<string, boolean>; pr
             currentTemplate: getCurrentTrackerTemplate?.() ?? null,
           });
           logger.info("set_tracker_template OK scene=%s objective=%s", result.trackerTemplate.scene === null ? "absent" : result.trackerTemplate.scene.enabled ? "on" : "off", result.trackerTemplate.objective === null ? "absent" : result.trackerTemplate.objective.enabled ? "on" : "off");
-          return { trackerTemplate: result.trackerTemplate, summary };
+          return withCardBaseline({ trackerTemplate: result.trackerTemplate, summary });
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           logger.warn("set_tracker_template FAILED reason=%s", reason);

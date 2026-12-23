@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildCoauthorReviewEnvelope, coauthorReviewActivityFromResult, coauthorReviewEnvelopeSchema, type CoauthorReviewActivity } from "../src/coauthor-review.js";
+import { buildCoauthorReviewEnvelope, coauthorReviewActivityFromResult, coauthorReviewActivitySchema, coauthorReviewEnvelopeSchema, type CoauthorReviewActivity } from "../src/coauthor-review.js";
 
 const profile = { toolCallId: "profile", toolName: "write_profile", status: "done", target: "profile", proposed: "# PERSONALITY\nNew", summary: "Edited", args: { profileMd: "# PERSONALITY\nNew" } } satisfies CoauthorReviewActivity;
 
@@ -40,4 +40,36 @@ test("finalization dedupes in first-insertion order, with the latest valid resul
   expect(buildCoauthorReviewEnvelope([profile, greeting, { ...profile, proposed: "Revised" }])?.activities.map(({ toolCallId, proposed }) => [toolCallId, proposed]))
     .toEqual([["profile", "Revised"], ["greeting", "Hi"]]);
   expect(buildCoauthorReviewEnvelope([null, { status: "streaming" }])).toBeNull();
+});
+
+test("the card baseline rides profile and tracker projections and survives an envelope round-trip", () => {
+  const baseline = { profile: { description: "a".repeat(64) }, greetings: ["b".repeat(64)], trackerTemplate: null };
+  const template = { version: 1, scene: { enabled: true, config: { schema: { mood: { $type: "string" } } } }, objective: null };
+  const profileActivity = coauthorReviewActivityFromResult({
+    toolCallId: "p", toolName: "write_profile",
+    result: { target: "profile", proposed: "New", summary: "Edited", cardBaseline: baseline },
+  });
+  expect(profileActivity?.cardBaseline).toEqual(baseline);
+  const trackerActivity = coauthorReviewActivityFromResult({
+    toolCallId: "t", toolName: "set_tracker_template",
+    result: { summary: "Tracker", trackerTemplate: template, cardBaseline: baseline },
+  });
+  expect(trackerActivity?.cardBaseline).toEqual(baseline);
+
+  // The persisted envelope keeps it through a parse (a zod object drops what
+  // it does not name — the schema must declare it or a page reload would
+  // silently fall back to the write-everything path).
+  const envelope = buildCoauthorReviewEnvelope([profileActivity, trackerActivity]);
+  expect(envelope?.activities.every((a) => a.cardBaseline !== undefined)).toBe(true);
+  const reparsed = coauthorReviewEnvelopeSchema.parse(JSON.parse(JSON.stringify(envelope)));
+  expect(reparsed.activities[0].cardBaseline).toEqual(baseline);
+  expect(reparsed.activities[1].cardBaseline).toEqual(baseline);
+});
+
+test("an activity without a card baseline parses as before", () => {
+  const bare = { toolCallId: "x", toolName: "write_profile", status: "done", target: "profile", proposed: "P", summary: "s" };
+  const parsed = coauthorReviewActivitySchema.parse(bare);
+  expect(parsed.cardBaseline).toBeUndefined();
+  expect(coauthorReviewActivitySchema.parse({ ...bare, cardBaseline: { profile: {}, greetings: [], trackerTemplate: null } }).cardBaseline)
+    .toEqual({ profile: {}, greetings: [], trackerTemplate: null });
 });
