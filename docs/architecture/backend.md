@@ -1078,7 +1078,7 @@ The order:
 4. The restore point is written and verified through the one writer, and retention runs — before anything reaches the working database.
 5. The engine writes into the working database itself (`writeIntoLiveDatabase`, below): one transaction covers the classification reads and the writes, and a refusal rolls the file back to exactly what it was (`merge_apply_failed`).
 6. The media and file operations are derived against the staged tree and applied at once by the start-up hook's own appliers, reached without a marker (`services/api/src/server/live-merge-ops.ts`).
-   Live content an operation overwrites moves aside into a `backups/replaced-<timestamp>/` folder, never deleted.
+   Live content an operation overwrites moves aside into a `backups/replaced-by-merge-<timestamp>/` folder — a name of its own kind, so the Data section's list tells those files from a replace's prior install and the start-up swap's scan never meets them under the swap's name — never deleted.
    A failed operation is recorded by name on the outcome (`failedFiles`): the rows are already merged, and the database is never unwound for a file.
 7. The library-changed signal fires ([What the server keeps in memory](#what-the-server-keeps-in-memory-about-the-library)): every holder of merged content drops what it holds while writes are still refused, so no request reads a stale holder after the release.
 8. The accounting and the outcome are written through `writeResultBestEffort`, awaited before the route answers.
@@ -1186,15 +1186,28 @@ The holders are declared in `LIBRARY_CHANGED_HOLDERS` and each subscribes once, 
 
 State a merge cannot make stale is not on the list and is not dropped: an in-flight generation or agent turn, a chat generation queue lane, a manual or automatic summary run, the objective and scene tracker jobs, a story-plan follow-back — the busy answer refuses a merge while any of them has work in flight.
 `services/api/test/library-changed-guard.test.ts` fails when a listed holder's module does not subscribe, and when a module outside the list subscribes.
-The coauthor's lore draft (`services/api/src/domain/coauthor/lore/lore-draft-state.ts`) holds, per draft, the values it captured when it imported its entities, and it is not subscribed; what an unapplied draft does across a merge is the owner's to decide.
+The coauthor's lore draft (`services/api/src/domain/coauthor/lore/lore-draft-state.ts`) holds, per draft, the values it captured when it imported its entities, and it is not subscribed.
+It needs no drop: Apply writes a draft field by field (see [The co-author's lore draft applies by fields](#the-co-authors-lore-draft-applies-by-fields)), so a field the draft did not change keeps whatever the merge wrote, and a field changed on both sides refuses the Apply before anything is written.
 
 ### Prior installs
 
-Every completed restore leaves what it moved aside in `backups/replaced-<timestamp>/`: a replace the whole install, a merge its database and the items the merge brought.
-`prior-installs.ts` lists these folders for the Data section with their date, their size in bytes and whether they may be removed, and removes one on request (RV-15): every entry whose whole name is the app's own `replaced-<timestamp>` pattern is removable, unless a pending restore is live — then every copy is spared — or the entry is a link or a plain file; the name is checked before any path is built.
+A completed replace leaves the whole previous install in `backups/replaced-<timestamp>/`; a live merge leaves only the live files its operations overwrote, in `backups/replaced-by-merge-<timestamp>/` — a name of its own kind (the owner's decision of 2026-12-23).
+`prior-installs.ts` lists these folders for the Data section with their kind — `"install"` or `"merge"`, read off the name's own pattern — their date, their size in bytes and whether they may be removed, and removes one on request (RV-15): every entry whose whole name is one of the app's two patterns, `replaced-<timestamp>` and `replaced-by-merge-<timestamp>`, is removable, unless a pending restore is live — then every copy is spared — or the entry is a link or a plain file; the name is checked before any path is built.
+Both patterns are parsed through one conversion, which refuses a stamp no writer could have encoded — one the calendar cannot hold; such a folder is neither listed nor removed here.
 The facts are read again right before the removal, so a restore staged between the list and the request makes it refuse.
 Refusals are named — an invalid name, a folder that is not there, an unsafe path, a copy a pending restore still needs — and a live or unreadable pending marker protects every copy.
 Nothing is removed automatically: the user frees the space by hand.
+
+### The co-author's lore draft applies by fields
+
+A co-author's lore draft can edit lore that is already saved: the draft imports the saved lorebook or entry, the co-author changes some fields, and Apply writes the node back (`services/api/src/runtime/session/session-runtime-coauthor-apply.ts`, `packages/db/src/stores/coauthor-lore-apply.ts`).
+Apply writes a draft field by field (the owner's decision of 2026-12-23, AD-037): the draft's snapshot carries, per imported node, `fieldBaselines` — the fields the co-author changed, each with the value it had at import.
+For each of those fields Apply reads the saved row in the node's own representation — an entry through the field spec's decode (`decodeEntryFields`, `packages/db/src/stores/lore-entry-fields.ts`), a lorebook through its row with the booleans decoded, the set of them derived from the encoder — and decides: the saved value still equals the baseline — the draft's value is written; the saved value already equals the draft's — nothing is written, not even `updatedAt`; neither — one and the same field changed on both sides, and the whole Apply is refused.
+A field the draft did not change is never written, so a merge's or an editor's change to it survives by itself.
+The refusal is read twice: before the character update, so that nothing is applied (`422` `lore_draft_conflict`, `cardUpdated: false`), and again inside the transaction before its first write, for a value that slipped in between (`cardUpdated: true` — the card was updated, the lore was not).
+A node without `fieldBaselines` — one the co-author created, or an edit proposed by a build before the decision — is written whole, every defined field, as before; so is a node whose row was deleted behind the draft's back.
+The character card's fields in the same Apply — the profile, the greetings, the tracker template — are not part of the decision and are written as before.
+The interface words the refusal in its own language and names each conflict — the entry's title or the lorebook's name, and the field (`apps/web/src/lib/coauthor-lore-conflict.ts`; the sentences `coauthor.review.apply_conflict` and `coauthor.review.apply_conflict_card`).
 
 ### Storage usage and trace cleanup
 

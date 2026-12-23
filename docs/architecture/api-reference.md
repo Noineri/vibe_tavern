@@ -315,6 +315,7 @@ Create a new branch from a specific message.
 | `GET /api/chats/:chatId/coauthor/review` | — | Canonical CA-15 v1 envelope or `null`; Co-Author mode required |
 | `PUT /api/chats/:chatId/coauthor/review` | `coauthorReviewEnvelopeSchema` | Validated full replacement envelope |
 | `DELETE /api/chats/:chatId/coauthor/review` | — | `{ ok: true }`; clears only this chat's review, never applies it |
+| `POST /api/chats/:chatId/coauthor/apply` | `coauthorApplySchema`: `profileMd`, `firstMessage`, `alternateGreetings`, `loreBundle`, `trackerTemplate`, each optional | The card's merged snapshot with `corrections` and, when lore was written, `lore { lorebookIds, entryIds }`; the card is updated first, then the lore. `422` `lore_draft_conflict` when one and the same lore field changed both in the draft and in the saved lore: nothing is applied, `details.conflicts` names each entry or lorebook and its field, `details.cardUpdated` says whether the card had already been updated (AD-037) |
 
 `ChatGenerationJob` (`packages/api-contracts/src/chat-generation-job.ts`) has id/chatId/messageId/model, nullable promptPresetId, pending/running/done/failed/cancelled status, epoch-ms enqueuedAt and optional variantIndex/error.
 Unset results are omitted, and variantIndex zero is preserved; optional recordId is a UI correlation, not persisted ownership.
@@ -1972,7 +1973,7 @@ The recorded outcome of the last restore — what the start-up hook wrote to `ba
   "restorePoint": "pre-restore-2026-12-11T23-48-02-000Z.vtbackup",
   "reason": null,
   "detail": null,
-  "movedAsideDir": "replaced-2026-12-11T23-48-20-000Z",
+  "movedAsideDir": "replaced-by-merge-2026-12-11T23-48-20-000Z",
   "appliedCount": 2,
   "finishedAt": "2026-12-11T23:48:21.180Z"
 }
@@ -1982,7 +1983,7 @@ The recorded outcome of the last restore — what the start-up hook wrote to `ba
 - `mode` — `"replace"` or `"merge"`; `null` when the outcome was recorded before the marker's mode could be read.
 - `restorePoint` — the restore point's file name in `backups/`; `null` for an emergency staging whose current state could not be archived — a restore staged on a healthy server from the archives list has one too (RV-4).
 - `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, a marker refusal such as `corrupt_marker` / `unsupported_marker_version`, or `damaged_marker_start_anyway` — the user's confirmed start over a damaged marker, OF-6).
-- `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved — on a live merge, set only when a file operation moved live content aside.
+- `movedAsideDir` — the name of the folder the previous content moved into: `backups/replaced-<timestamp>/` on a replace, `backups/replaced-by-merge-<timestamp>/` on a live merge, set there only when a file operation moved live content aside; `null` when nothing was moved.
 - `appliedCount` — how many items were swapped into place; files moved aside are not counted — on a live merge, 1 for the database transaction plus the operations that landed.
 - `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons a staged result may differ from the preview; a live merge records no drift reason (it has no copy to overtake); the Data section renders its count lines from it.
 - `failedFiles` — on an applied live merge, present only when a file operation did not land: an array of `{ name, reason }`; the rows are merged, and the restore point stays where a replace can use it.
@@ -2076,10 +2077,10 @@ The name reaches the staging layer's own gate, which refuses anything that is no
 
 ### `GET /api/backup/prior-installs`
 
-Lists the earlier installs completed restores left in `backups/replaced-<timestamp>/` (RV-15): every such folder with its name, when it was made, its size and whether it may be removed.
+Lists the folders completed restores moved aside (RV-15): a replace's `backups/replaced-<timestamp>/` and a live merge's `backups/replaced-by-merge-<timestamp>/`, each row with its name, its kind, when it was made, its size and whether it may be removed.
 An ordinary authenticated read — a phone sees the list too.
 
-**Response:** `{ priorInstalls: [{ name, replacedAt, bytes, removable, blockedReason }] }` — `name` is the folder's whole name; `replacedAt` the stamp it encodes, as ISO UTC; `bytes` its recursive size (links never followed).
+**Response:** `{ priorInstalls: [{ name, kind, replacedAt, bytes, removable, blockedReason }] }` — `name` is the folder's whole name; `kind` is `"install"` (the copy a replace set aside) or `"merge"` (the files a live merge overwrote), read off the name's own pattern; `replacedAt` the stamp the name encodes, as ISO UTC; `bytes` its recursive size (links never followed).
 `removable` is `false` only while a pending restore is live (`blockedReason: "protected_by_pending_restore"` — every copy is spared then) or when the entry is a link or a plain file (`"unsafe_prior_install_path"`); otherwise `blockedReason` is `null`.
 
 ### `DELETE /api/backup/prior-installs/:name`
@@ -2090,7 +2091,7 @@ Any authorized device may call it.
 
 **Response:** `{ deleted: true }`.
 
-**Non-2xx:** `400` `invalid_prior_install_name` (anything but the whole `replaced-<timestamp>` pattern, before any path is built); `404` `prior_install_not_found`; `409` `protected_by_pending_restore`; `422` `unsafe_prior_install_path`.
+**Non-2xx:** `400` `invalid_prior_install_name` (anything but the whole `replaced-<timestamp>` or `replaced-by-merge-<timestamp>` pattern, before any path is built); `404` `prior_install_not_found`; `409` `protected_by_pending_restore`; `422` `unsafe_prior_install_path`.
 
 ### `GET /api/storage/usage`
 

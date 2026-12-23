@@ -992,7 +992,7 @@ Corollaries kept where the new walk does not touch them:
 - The engine writes its one transaction into the live database itself (`writeIntoLiveDatabase`, BR-13a); a refused merge rolls the file back to exactly what it was, and the journal mode stays WAL.
 - The hold's fourth state, `applying`, refuses every data-changing request with `503` `restore_merge_in_progress` for the length of the apply; reads and the backup routes still answer.
 - The busy answer (`services/api/src/server/server-busy.ts`) reads six registries of in-flight writes: a generation or a run that started during the validation refuses the merge with `409` `merge_while_busy` before anything is written.
-- The start-up hook's file appliers apply the media and file operations at once, without a marker; live content an operation overwrites moves aside into `backups/replaced-<timestamp>/`, never deleted.
+- The start-up hook's file appliers apply the media and file operations at once, without a marker; live content an operation overwrites moves aside into `backups/replaced-by-merge-<timestamp>/`, never deleted — a name of its own kind, so the Data section's list tells those files from a replace's prior install (the owner's decision of 2026-12-23).
 - The server drops what it keeps in memory about the library when the merge lands (`services/api/src/domain/library-changed.ts`); a guard test fails when a listed holder does not subscribe.
 - The page is blocked while the merge runs and comes back by itself with the outcome; the route answers `{ restartRequired: false }`.
 
@@ -1001,8 +1001,37 @@ Corollaries kept where the new walk does not touch them:
 - The replace's freshness pass — the second pass it runs when a write overtook its copy — has no counterpart here: with no copy, no write can overtake the merge, and the transaction's write lock serializes whatever arrives.
 - The staging gate the merge borrows completes its run as `applied`, so a landed merge never passes through `staged` and arms no lift timer.
 
-**Trade-off:** A file operation that fails after the commit leaves the database merged with a file not in place; the outcome names the file, and the overwritten content is in the prior-install folder and the restore point. A replace still restarts — a whole-installation swap has no live form. The engine keeps its copy destination — a `VACUUM INTO` copy of the current database — though no restore path has used it since the live merge; it is the supervisor's step that kept it, offered to the owner for her veto.
+**Trade-off:** A file operation that fails after the commit leaves the database merged with a file not in place; the outcome names the file, and the overwritten content is in the merge's aside folder and the restore point. A replace still restarts — a whole-installation swap has no live form. The engine keeps its copy destination — a `VACUUM INTO` copy of the current database — though no restore path has used it since the live merge; it is the supervisor's step that kept it, offered to the owner for her veto.
 
 **Evidence:** `services/api/test/backup-merge-apply-live.test.ts` and `backup-merge-apply.test.ts` (the live destination), `restore-hold.test.ts` and `restore-hold-middleware.test.ts` (the `503`), `server-busy.test.ts` (the `409`), `live-merge-restore.test.ts`, `live-merge-ops.test.ts` and `merge-file-swap.test.ts` (the staged merge's guarantees kept in the live form), `restore-stage-completion.test.ts`, `library-changed.test.ts` and `library-changed-guard.test.ts`, and the Data section's `data-settings-section-live-merge.test.tsx` and `restore-return-mark.test.tsx` (the blocked state, the reload with the outcome).
 
 **Revisit trigger:** a restore mode that must replace the live database file itself; an in-flight writer the busy answer cannot see; a holder of merged content found after a merge.
+
+## AD-037: A Lore Draft Applies Field by Field
+
+**Context:** A co-author's lore draft can edit lore that is already saved: the draft imports the saved lorebook or entry, the co-author changes some fields, and Apply writes the node back.
+Until the owner's decision of 2026-12-23 Apply overwrote every defined field of the node with the draft's values, the fields the co-author never touched included — so whatever changed that row after the import, a backup merge (AD-036) or an edit in the lorebook editor, was silently reverted.
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Refuse on any change | Compare each edited node with the state the draft was built on; any difference refuses the whole Apply | A change in a field the draft never touched refuses the Apply for nothing, and the user redoes work that would have landed cleanly |
+| Keep the whole write and warn after | Overwrite as before, then list what was reverted | The user learns of the loss after it happened, from a message, with no way back |
+| **Write only the fields the draft changed; refuse only a field changed on both sides** | The draft's snapshot carries, per imported node, the old values of the changed fields; Apply compares the draft's value, the baseline and the saved row for each field | A field changed on both sides still needs the user's decision — so the refusal names the entry and the field |
+
+**Decision:** Apply writes a draft field by field (`packages/db/src/stores/coauthor-lore-apply.ts`), from `fieldBaselines` on every imported draft node — the fields the co-author changed, each with the value it had at import (`services/api/src/domain/coauthor/lore/lore-draft-state.ts`).
+- A draft field is written when the saved value still equals the baseline; nothing is written when the saved value already equals the draft's; neither — one and the same field changed on both sides — refuses the whole Apply.
+- A field the draft did not change is never written: the saved row keeps its current value, and a merge's changes survive by themselves.
+- The refusal is read twice: before the character update, so that nothing is applied (`422` `lore_draft_conflict`, `cardUpdated: false`), and again inside the transaction before its first write, for a value that slipped in between (`cardUpdated: true` — the card was updated, the lore was not).
+- A node without `fieldBaselines` — one the co-author created, or an edit proposed by a build before this decision — is written whole, as before; so is a node whose row was deleted behind the draft's back.
+- The character card's fields in the same Apply are not part of the decision: the profile, the greetings and the tracker template are written as before.
+
+**Rationale:**
+- The end user's convenience: a merge's result must not be undone by an Apply made in good faith, and an Apply must not be refused over a field it never touched.
+- The refusal names the entry and the field and tells what to do next — ask the co-author to redo the edits on the current values, or deselect them and apply the rest — in the interface's language.
+
+**Trade-off:** the bundle on the wire grows by the baseline of each edited node, and a draft proposed before this decision has none of the protection.
+Apply's equality is by value — arrays in order, object keys unordered — so a reordered list is a change.
+
+**Evidence:** `packages/db/test/coauthor-lore-apply.test.ts` (the decision per field), `services/api/test/lore-draft-state.test.ts` (the baseline's derivation), `services/api/test/coauthor-apply.test.ts` (the refusal before the character update), `apps/web/src/api/coauthor-lore-conflict.test.ts`, `apps/web/src/lib/coauthor-lore-conflict.test.ts` and `apps/web/src/components/coauthor/CoauthorCharacterForm.lore-conflict.test.tsx` (the typed refusal and its sentence).
+
+**Revisit trigger:** the same protection for the character card's fields; a need to keep both values of a conflicting field instead of refusing.
