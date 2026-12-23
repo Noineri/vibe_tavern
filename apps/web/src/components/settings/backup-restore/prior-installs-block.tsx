@@ -3,13 +3,20 @@
  * 2026-12-12: show the disk space occupied by prior installs in
  * `backups/replaced-<timestamp>/` in Settings → Data and offer manual removal
  * of completed copies; protect any copy still required for recovery): the
- * inventory of `GET /api/backup/prior-installs` rendered as rows — the
- * folder's moment (the stamp the swap encoded in its name, through the ONE
- * archive date formatter, FIX-V1) and its recursive size, with a Delete per
- * REMOVABLE row. A row the server's classifier blocks (a live pending-restore
- * marker protects everything; a non-folder entry is foreign state) renders
- * its reason sentence INSTEAD of an action — nothing to confirm, and the
- * server would refuse anyway.
+ * inventory of `GET /api/backup/prior-installs` rendered as rows — of TWO
+ * kinds, read off the server's `kind` field ("install" — the copy a
+ * replace's startup swap set aside; "merge" — the live files a merge's
+ * operations overwrote; the owner's decision of 2026-12-23: the row says
+ * which it is, in the list's own words). Each row leads with its kind
+ * label, then the folder's moment (the stamp the swap encoded in its name,
+ * through the ONE archive date formatter, FIX-V1) and its recursive size,
+ * with a Delete per REMOVABLE row. The confirm's body sentence follows the
+ * kind: the install's copy keeps its own sentence and key, the merge's
+ * overwritten files speak of themselves — the title ("Delete {name}?") and
+ * the Delete label are shared. A row the server's classifier blocks (a live
+ * pending-restore marker protects everything; a non-folder entry is foreign
+ * state) renders its reason sentence INSTEAD of an action — nothing to
+ * confirm, and the server would refuse anyway.
  *
  * Removal is the user's explicit, confirmed choice: the destructive canon
  * (`DestructiveConfirmModal`, the archives block's flow) names the folder and
@@ -32,7 +39,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
-import type { PriorInstallEntry } from "@vibe-tavern/api";
+import type { PriorInstallEntry, PriorInstallKind } from "@vibe-tavern/api";
 import { deletePriorInstall, listPriorInstalls, type RefusalFacts } from "../../../api/backup-api.js";
 import { backupRefusalKey } from "../../../api/backup-refusal-key.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
@@ -45,6 +52,23 @@ type Phase =
   | { readonly kind: "empty" }
   | { readonly kind: "failed" }
   | { readonly kind: "list" };
+
+/**
+ * The row's two kinds, worded where the list's other sentences live (the
+ * owner's decision of 2026-12-23 — see the header): a row leads with its
+ * kind label, and its confirm's body speaks of the kind's copy. Indexing by
+ * the server's {@link PriorInstallKind} keeps a third kind a compile error
+ * here instead of an unlabeled row.
+ */
+const KIND_LABEL_KEYS = {
+  install: "settings_data_prior_installs_kind_install",
+  merge: "settings_data_prior_installs_kind_merge",
+} as const satisfies Record<PriorInstallKind, string>;
+
+const KIND_CONFIRM_BODY_KEYS = {
+  install: "settings_data_prior_installs_delete_confirm_body",
+  merge: "settings_data_prior_installs_delete_confirm_body_merge",
+} as const satisfies Record<PriorInstallKind, string>;
 
 export function PriorInstallsBlock({ onChanged }: { onChanged: () => void }) {
   const { t } = useT();
@@ -121,8 +145,11 @@ export function PriorInstallsBlock({ onChanged }: { onChanged: () => void }) {
               <div key={entry.name} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1">
                 <div className="min-w-0 flex-1 basis-48">
                   <div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
-                    {/* FIX-V1: the name's own moment (the stamp the swap encoded),
-                        never a copy's mtime — one wire field, consumed here. */}
+                    {/* The kind first, then the moment: FIX-V1 — the name's own
+                        moment (the stamp the swap encoded), never a copy's mtime
+                        — one wire field, consumed here. */}
+                    {t(KIND_LABEL_KEYS[entry.kind])}
+                    {" · "}
                     {formatArchiveDate(entry.replacedAt)}
                     {" · "}
                     {formatBytes(entry.bytes)}
@@ -154,7 +181,7 @@ export function PriorInstallsBlock({ onChanged }: { onChanged: () => void }) {
       {pending !== null && (
         <DestructiveConfirmModal
           title={t("settings_data_prior_installs_delete_confirm_title", { name: pending.name })}
-          body={t("settings_data_prior_installs_delete_confirm_body", { size: formatBytes(pending.bytes) })}
+          body={t(KIND_CONFIRM_BODY_KEYS[pending.kind], { size: formatBytes(pending.bytes) })}
           confirmLabel={t("delete")}
           onConfirm={() => void onConfirm()}
           onCancel={() => setPending(null)}
