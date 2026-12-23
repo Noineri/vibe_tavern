@@ -13,7 +13,8 @@
  *   are unchanged;
  * - the step display per mode (the component directly): a merge record
  *   draws the merge lead and the merge sentence under the list with the
- *   shared stop; a replace record draws today's lead and closing sentence;
+ *   merge's own stop sentence; a replace record draws today's lead,
+ *   closing sentence and stop sentence;
  * - the API seam's `restoreBackupUpload`: `restartRequired: false` →
  *   `applied`, `true` → `staged`, anything else → refused as untrustworthy;
  * - the section on an `applied` answer: the return mark and exactly one
@@ -293,12 +294,14 @@ describe("the confirm dialog per mode (BR-13)", () => {
 // ── The step display per mode ────────────────────────────────────────────────
 
 describe("the step display per mode (BR-13)", () => {
-  test("a merge record draws the merge lead, the merge sentence and the shared stop — never the closing sentence", () => {
+  test("a merge record draws the merge lead, the merge sentence and the merge's stop — never the replace's sentences", () => {
     const view = render(<RestoreProgressDetail progress={PROGRESS_MERGE_ACTIVE} />);
     expect(view.getByText("settings_data_restore_progress_lead_merge")).toBeTruthy();
     expect(view.getByText("settings_data_restore_progress_next_merge")).toBeTruthy();
-    // The stop sentence is the shared one — one copy, both modes.
-    expect(view.getByText("settings_data_restore_progress_stop")).toBeTruthy();
+    // The merge's own stop sentence: closing the page does not stop a
+    // merge — the replace's stop sentence must not leak in.
+    expect(view.getByText("settings_data_restore_progress_stop_merge")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_progress_stop")).toBeNull();
     expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
     expect(view.queryByText("settings_data_restore_progress_next")).toBeNull();
   });
@@ -310,6 +313,7 @@ describe("the step display per mode (BR-13)", () => {
     expect(view.getByText("settings_data_restore_progress_stop")).toBeTruthy();
     expect(view.queryByText("settings_data_restore_progress_lead_merge")).toBeNull();
     expect(view.queryByText("settings_data_restore_progress_next_merge")).toBeNull();
+    expect(view.queryByText("settings_data_restore_progress_stop_merge")).toBeNull();
   });
 });
 

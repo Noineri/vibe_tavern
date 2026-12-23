@@ -33,8 +33,10 @@
  *     a live merge has no staged copy at all.
  *   - a REPLACE stages and exits: today's lead and the closing sentence,
  *     unchanged.
- *   - the stop sentence is the SHARED one — a stop before the end applies
- *     nothing under either mode.
+ *   - the stop sentence follows the mode too (the owner's decision of
+ *     2026-12-23): a replace can be stopped before the swap — nothing is
+ *     applied; a merge cannot be stopped by closing the page — it
+ *     finishes in the application, and the outcome waits on the page.
  *
  * The list IS the server's: the record carries the ordered steps with each
  * one's state (done / running / waiting), and this display renders it as it
@@ -213,13 +215,18 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 			</div>
 			{!preview && (
 				<>
-					{/* The completion sentence follows the mode: the merge's page
-					    returns by itself with the outcome; the replace's closes
-					    Vibe Tavern for the swap. The stop sentence is shared. */}
-					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
-						{t(merge ? "settings_data_restore_progress_next_merge" : "settings_data_restore_progress_next")}
-					</div>
-					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">{t("settings_data_restore_progress_stop")}</div>
+				{/* All three sentences follow the mode: the lead, the completion
+				    sentence and the stop sentence. The stop differs because a
+				    replace can be stopped before the swap — nothing is applied —
+				    while a merge cannot be stopped by closing the page: it
+				    finishes in the application, and the outcome waits on the
+				    page (the owner's decision of 2026-12-23). */}
+				<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+					{t(merge ? "settings_data_restore_progress_next_merge" : "settings_data_restore_progress_next")}
+				</div>
+				<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+					{t(merge ? "settings_data_restore_progress_stop_merge" : "settings_data_restore_progress_stop")}
+				</div>
 				</>
 			)}
 		</div>

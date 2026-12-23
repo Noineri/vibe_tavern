@@ -3924,6 +3924,7 @@ export default interface Resources {
     "settings_data_restore_progress_next": "When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.",
     "settings_data_restore_progress_next_merge": "While the merge writes, Vibe Tavern does not accept changes. When everything is ready, the page returns by itself and shows the outcome.",
     "settings_data_restore_progress_stop": "If you stop now, nothing is applied — the data stays as it is.",
+    "settings_data_restore_progress_stop_merge": "Closing the page does not stop the merge — it will finish in the application, and the outcome will be waiting for you here.",
     "settings_data_restore_progress_validation_elapsed_aria": "The backup is being checked",
     "settings_data_restore_staged_body": "Vibe Tavern is closing — start it again to apply the restore.",
     "settings_data_restore_staged_title": "The restore is prepared",

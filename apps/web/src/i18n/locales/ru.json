@@ -241,6 +241,7 @@
   "settings_data_restore_progress_next": "Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.",
   "settings_data_restore_progress_next_merge": "Пока идёт слияние, Vibe Tavern не принимает изменения. Когда всё будет готово, страница вернётся сама и покажет итог.",
   "settings_data_restore_progress_stop": "Если остановить сейчас, ничего не применится — данные останутся как есть.",
+  "settings_data_restore_progress_stop_merge": "Закрытие страницы не останавливает слияние — оно закончится в приложении, и итог будет ждать вас здесь.",
   "settings_data_restore_step_extracting": "Распаковываю бэкап",
   "settings_data_restore_step_checking": "Проверяю бэкап",
   "settings_data_restore_step_database": "Проверяю базу данных",
