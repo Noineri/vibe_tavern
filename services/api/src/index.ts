@@ -22,7 +22,7 @@ export type { RecoveryRestoreResponse } from "./api/contract/recovery-api.js";
 export type { BackupValidateWireResponse, BackupRestoreStatus } from "./api/contract/backup-api.js";
 export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/backup-api.js";
 // RV-11: the merge accounting rides BackupRestoreStatus (`mergeAccounting`)
-// and the merge staging's answer — the ONE declaration, re-exported for the
+// and the live merge's answer — the ONE declaration, re-exported for the
 // client (type-only, like every wire shape above).
 export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/backup-api.js";
 // RV-15: the prior-install surface's wire shapes — the inventory row and its

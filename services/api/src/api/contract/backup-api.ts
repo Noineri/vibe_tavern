@@ -90,14 +90,16 @@ export type BackupValidated = ValidatedBackup;
 export type BackupValidateInput = BackupValidateRequest;
 
 /**
- * The restore staging (BR-6 wave 4 + BR-8): WHICH validated upload to stage,
- * the mode the user chose, and — for `merge` — the ONE conflict choice for
- * all conflicts. The domain re-gates behind the schema, so a hostile value
- * reaches its named `unsupported_restore_mode` (or a merge without a choice
- * its named `missing_conflict_policy`) rejection instead of a generic 400.
- * Staging writes nothing live: the restore point, the marker and the staged
- * set all land under the excluded backups/ tree, and the swap itself is the
- * NEXT start's hook.
+ * The restore request (BR-6 wave 4 + BR-8): WHICH validated upload to
+ * restore, the mode the user chose, and — for `merge` — the ONE conflict
+ * choice for all conflicts. The domain re-gates behind the schema, so a
+ * hostile value reaches its named `unsupported_restore_mode` (or a merge
+ * without a choice its named `missing_conflict_policy`) rejection instead of
+ * a generic 400. A REPLACE stages and writes nothing live: the restore
+ * point, the marker and the staged set all land under the excluded backups/
+ * tree, and the swap itself is the NEXT start's hook. A MERGE (BR-13)
+ * applies to the working installation while the server runs — no marker, no
+ * restart.
  */
 export type BackupRestoreInput = BackupRestoreRequest;
 
@@ -114,18 +116,19 @@ export type BackupRestoreInput = BackupRestoreRequest;
 export type BackupRestoreAnswer = StagedReplaceRestore | AppliedMergeRestore;
 
 /**
- * The last swap's recorded outcome (BR-6): what the start-up hook wrote to
- * `backups/restore-result.json` — ok, or failed with its stable reason code
+ * The last restore's recorded outcome (BR-6): what the live merge (BR-13c)
+ * or the start-up hook's swap wrote to `backups/restore-result.json` — ok,
+ * or failed with its stable reason code
  * (`swap_failed`, `recovery_incomplete`, or a gate refusal such as
  * `corrupt_marker` / `unsupported_marker_version`) plus the human `detail` —
  * ALIASED from the hook module's own export (one source per shape). Null when
- * no outcome is recorded: no swap has ever run, or the file is unreadable
- * (the next swap rewrites it) — the safe reading for a status display.
+ * no outcome is recorded: no restore has ever run, or the file is unreadable
+ * (the next restore rewrites it) — the safe reading for a status display.
  *
  * RV-11 — the merge's accounting rides an APPLIED merge outcome as
  * `mergeAccounting` (`MergeAccounting`, one shape from
  * `domain/backup/merge-accounting.ts`): `conflictPolicy` (the ONE choice the
- * staged merge ran under), `applied` (`inserted` / `overwritten` /
+ * merge ran under), `applied` (`inserted` / `overwritten` /
  * `keptBoth`, unit: entities), the per-table skip records —
  * `skippedEntities` (entities skipped whole: a family FK points into a
  * family that does not arrive), `skippedRows` (rows whose rewritten
@@ -135,7 +138,7 @@ export type BackupRestoreAnswer = StagedReplaceRestore | AppliedMergeRestore;
  * `promotedDependents` / `restoredTraceRows` / `lostDependentRows` (RV-8's
  * dependent accounting, per root table / per table), `missingFileItems`
  * (per root+id list), `fileItems` (the file plan's counts, unit: items) —
- * and `previewDrift`, the stable reason codes for WHY the staged result may
+ * and `previewDrift`, the stable reason codes for WHY the result may
  * differ from the confirmed preview (`library_changed_during_staging`,
  * `library_changed_after_copy`), present only when it may (BR-13c: the live
  * merge records no drift — no copy can be overtaken; the field survives for
@@ -232,7 +235,7 @@ export type BackupArchiveNameRequest = RecoveryRestoreRequest;
  *  The archive restore's ANSWER is not re-declared here: it IS the recovery
  *  contract's `RecoveryRestoreResponse` (one declaration, imported above).
  *  The merge accounting rides `BackupRestoreStatus` (`mergeAccounting`) and
- *  the merge staging's answer — re-exported with its drift-reason vocabulary
+ *  the live merge's answer — re-exported with its drift-reason vocabulary
  *  so the client renders the record from the ONE declaration. */
 export type { RestorableArchive, RestorableArchiveKind };
 export type { MergeAccounting, MergePreviewDriftReason } from "../../domain/backup/merge-accounting.js";
@@ -342,40 +345,43 @@ export interface BackupRuntimeApi {
    */
   validateBackupUpload: (input: BackupValidateInput) => Promise<BackupValidated>;
   /**
-   * Stage one validated upload for the restore swap: validate the staged
-   * archive IN FULL again (a refused archive never costs the user a restore
-   * point), write and verify the COMPLETE restore point of the current state
-   * (secrets and traces included — it exists to lose nothing), apply its
-   * retention (the newest `RESTORE_POINT_KEEP_COUNT`), and write the
-   * pending-restore marker LAST. Nothing live is written; the live DB is
-   * opened read-only at most. `mode: "replace"` runs BR-6's replace staging;
-   * `mode: "merge"` (BR-8) runs the merge staging: validate with the kept
-   * upgraded snapshot copy, merge into a `VACUUM INTO` copy of the current
-   * database under the ONE conflict choice, turn the media plan into staged
-   * folder/file operations (a re-id'd character's media lands under a folder
-   * carrying its NEW identity), then restore point, retention, marker — as
-   * replace does. Refusals carry the stable reasons documented on
-   * `validateBackupUpload` plus `unsupported_restore_mode`,
-   * `missing_conflict_policy`, `merge_apply_failed` and `staging_in_progress`
-   * (BR-10's i18n keys).
+   * Restore one validated upload (BR-6's staging, BR-13's live apply):
+   * validate the staged archive IN FULL again (a refused archive never
+   * costs the user a restore point). `mode: "replace"` stages as BR-6
+   * staged it: write and verify the COMPLETE restore point of the current
+   * state (secrets and traces included — it exists to lose nothing), apply
+   * its retention (the newest `RESTORE_POINT_KEEP_COUNT`), write the
+   * pending-restore marker LAST — nothing live is written, the live DB is
+   * opened read-only at most, and the swap is the NEXT start's hook.
+   * `mode: "merge"` (BR-8) applies to the working installation since BR-13
+   * (`applyLiveMergeRestore`, no marker, no restart): validate with the
+   * kept upgraded snapshot copy, take the restore point and its retention,
+   * merge into the working database under the ONE conflict choice, then
+   * apply the media/file operations at once (a re-id'd character's media
+   * lands under a folder carrying its NEW identity). Refusals carry the
+   * stable reasons documented on `validateBackupUpload` plus
+   * `unsupported_restore_mode`, `missing_conflict_policy`,
+   * `merge_apply_failed` and `staging_in_progress` (BR-10's i18n keys).
    */
   /**
-   * Stage one validated upload for the restore swap: validate the staged
-   * archive IN FULL again (a refused archive never costs the user a restore
-   * point), write and verify the COMPLETE restore point of the current state
-   * (secrets and traces included — it exists to lose nothing), apply its
-   * retention (the newest `RESTORE_POINT_KEEP_COUNT`), and write the
-   * pending-restore marker LAST. Nothing live is written; the live DB is
-   * opened read-only at most. `mode: "replace"` runs BR-6's replace staging;
-   * `mode: "merge"` (BR-8) runs the merge staging: validate with the kept
-   * upgraded snapshot copy, merge into a `VACUUM INTO` copy of the current
-   * database under the ONE conflict choice, turn the media plan into staged
-   * folder/file operations (a re-id'd character's media lands under a folder
-   * carrying its NEW identity), then restore point, retention, marker — as
-   * replace does. Refusals carry the stable reasons documented on
-   * `validateBackupUpload` plus `unsupported_restore_mode`,
-   * `missing_conflict_policy`, `merge_apply_failed` and `staging_in_progress`
-   * (BR-10's i18n keys). RV-6: a staging refused because a COMPLETED staging
+   * Restore one validated upload (BR-6's staging, BR-13's live apply):
+   * validate the staged archive IN FULL again (a refused archive never
+   * costs the user a restore point). `mode: "replace"` stages as BR-6
+   * staged it: write and verify the COMPLETE restore point of the current
+   * state (secrets and traces included — it exists to lose nothing), apply
+   * its retention (the newest `RESTORE_POINT_KEEP_COUNT`), write the
+   * pending-restore marker LAST — nothing live is written, the live DB is
+   * opened read-only at most, and the swap is the NEXT start's hook.
+   * `mode: "merge"` (BR-8) applies to the working installation since BR-13
+   * (`applyLiveMergeRestore`, no marker, no restart): validate with the
+   * kept upgraded snapshot copy, take the restore point and its retention,
+   * merge into the working database under the ONE conflict choice, then
+   * apply the media/file operations at once (a re-id'd character's media
+   * lands under a folder carrying its NEW identity). Refusals carry the
+   * stable reasons documented on `validateBackupUpload` plus
+   * `unsupported_restore_mode`, `missing_conflict_policy`,
+   * `merge_apply_failed` and `staging_in_progress` (BR-10's i18n keys).
+   * RV-6: a staging refused because a COMPLETED staging
    * still holds the process for its exit grace carries
    * `restore_already_staged` — a reason of its own, never the in-flight
    * one; and a write that overtook the staging's snapshot is answered by

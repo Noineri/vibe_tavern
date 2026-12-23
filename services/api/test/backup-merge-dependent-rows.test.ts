@@ -413,7 +413,8 @@ describe("merge engine — dependent rows follow their parent (RV-8)", () => {
 // ─── CF-1: the capture stages whole trace rows in a TEMP table ───────────────
 // The replaced-traces capture used to hold every removed `prompt_traces` row
 // (payloads included) in one process-side array for the merge's whole run;
-// it now stages them in a TEMP table on the merged-copy connection and the
+// it now stages them in a TEMP table on the merge's destination connection
+// (the working database in the live apply, a copy in this test) and the
 // write-back reads them back in row-id batches. The engine-level tests above
 // pin the write-back's BEHAVIOUR; this test pins the staging's SHAPE over a
 // raw connection — a temp table named by the plan, one row per removed trace,

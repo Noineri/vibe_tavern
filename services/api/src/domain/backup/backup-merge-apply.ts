@@ -2,13 +2,15 @@
  * The merge engine (DATA_BACKUP_RESTORE_PLAN BR-8, wave 5 items 3–4).
  *
  * Applies ONE conflict choice to every conflict while merging a validated,
- * schema-upgraded backup snapshot into a destination that is, by default, a
- * COPY of the current database made through `vacuumIntoWithRetry` (the
- * shared consistent-copy core, the same one the backup create side uses) —
- * the copy is what the next start swaps in. The explicit live destination
- * (`writeIntoLiveDatabase`, BR-13a) instead writes into the WORKING database
- * through the engine's own connection — no caller passes it yet; it exists
- * for the merge-without-a-restart path (the plan's follow-up section).
+ * schema-upgraded backup snapshot into a destination the caller names: the
+ * WORKING database itself through the explicit live destination
+ * (`writeIntoLiveDatabase`, BR-13a) — the only restore caller today, the
+ * live merge (BR-13, the plan's merge-without-a-restart follow-up) — or,
+ * by default, a COPY of the current database made through
+ * `vacuumIntoWithRetry` (the shared consistent-copy core, the same one the
+ * backup create side uses): the engine's shape before BR-13 — the copy is
+ * what the staged flow's marker offered the next start's swap, and no
+ * restore path uses it now, only the tests.
  *
  * The rules, per the plan's merge text:
  * - conflicts are per ROOT ENTITY, never half an entity: an entity is its
@@ -41,8 +43,9 @@
  *   user kept keeps every reference pointing at it);
  * - entities only in the backup are inserted under every policy; identical
  *   entities write nothing; the current install's singleton and install-
- *   local tables are never touched (the merged copy starts as a copy of the
- *   current database, so they survive by construction); the traces family
+ *   local tables are never touched (every destination starts as the current
+ *   database's state — the copy is one, the working database the other — so
+ *   they survive by construction); the traces family
  *   follows its checkbox — a backup taken without traces carries no trace
  *   rows, so nothing arrives (a backup with traces merges per the policy).
  *
@@ -236,9 +239,10 @@ export interface ApplyMergePoliciesInput {
 	readonly fileItemCurrentIds: MergeFileCurrentIds;
 }
 
-/** The copy destination (the default, every caller today): the engine makes
- *  a fresh `VACUUM INTO` copy at `destinationPath`, merges into it, and
- *  removes it again on a failure. */
+/** The copy destination (the default; no restore caller since BR-13 — the
+ *  live merge names the live destination instead — only the tests use it):
+ *  the engine makes a fresh `VACUUM INTO` copy at `destinationPath`, merges
+ *  into it, and removes it again on a failure. */
 export interface ApplyMergePoliciesCopyInput extends ApplyMergePoliciesInput {
 	/** The merged copy to create (must not exist — VACUUM INTO refuses). */
 	readonly destinationPath: string;

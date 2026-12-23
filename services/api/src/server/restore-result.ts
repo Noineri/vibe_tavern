@@ -6,8 +6,10 @@
  * outcome is one cohesive concern with its own consumer, the status route).
  * The public names keep their path: pending-restore.ts re-exports them, so
  * the recovery app, the contract type and the tests are untouched. The file
- * is written atomically by the hook (`.tmp-` name, then rename) and read
- * back as data — a damaged or foreign file reads as "no recorded outcome".
+ * is written atomically (`.tmp-` name, then rename) — by the hook on its
+ * swap path and by the live merge (BR-13c) before its route answers — and
+ * read back as data — a damaged or foreign file reads as "no recorded
+ * outcome".
  */
 
 import { join } from "node:path";
@@ -22,7 +24,8 @@ export const RESTORE_RESULT_NAME = "restore-result.json";
 export const RESULT_VERSION = 1;
 
 /**
- * What the hook recorded. `reason` is a stable code (BR-10's i18n key);
+ * What the last restore recorded — the hook's swap, or the live merge
+ * (BR-13c). `reason` is a stable code (BR-10's i18n key);
  * `detail` carries the human context. `appliedCount` counts the items
  * swapped into place (moved-aside extras are not restorations).
  */
@@ -48,12 +51,13 @@ export interface PendingRestoreResult {
 	 *  restore whose final copy was taken clean. */
 	readonly libraryChangedAfterCopy?: true;
 	/** The merge's ONE accounting (RV-11) — the applied/skip/dependent
-	 *  counts and reasons the staged merge produced, the conflict choice
+	 *  counts and reasons the merge produced, the conflict choice
 	 *  they answer to, and the recorded drift reasons when the result may
-	 *  differ from the confirmed preview. Copied verbatim from the marker
-	 *  onto an APPLIED outcome only: a rolled-back or failed restore put
-	 *  nothing in place, so its counts would describe a state that does not
-	 *  exist. Absent on results written before the field existed. */
+	 *  differ from the confirmed preview. Derived at the live apply
+	 *  (BR-13c), or copied verbatim from a merge marker an older build
+	 *  wrote, onto an APPLIED outcome only: a rolled-back or failed restore
+	 *  put nothing in place, so its counts would describe a state that does
+	 *  not exist. Absent on results written before the field existed. */
 	readonly mergeAccounting?: MergeAccounting;
 	/** BR-13c: the file operations of a live merge that did NOT land — one
 	 *  entry per operation, by its data-dir-relative target path and the
@@ -75,12 +79,13 @@ export function pendingRestoreResultPath(dataDir: string): string {
 }
 
 /**
- * Read the last swap's recorded outcome, or null when there is none. The
- * file is written atomically by the hook and read back by the status route
+ * Read the last restore's recorded outcome, or null when there is none. The
+ * file is written atomically by the live merge or the hook and read back by
+ * the status route
  * through the adapter — this is the shape owner's parse, so no consumer
  * re-derives it. Null covers every "nothing to show" case: the file absent
- * (no swap ever ran), unparseable, or not a v1 result (external damage —
- * the next swap rewrites it; the safe reading is "no recorded outcome").
+ * (no restore ever ran), unparseable, or not a v1 result (external damage —
+ * the next restore rewrites it; the safe reading is "no recorded outcome").
  */
 export async function readPendingRestoreResult(dataDir: string): Promise<PendingRestoreResult | null> {
 	const raw = await Bun.file(pendingRestoreResultPath(dataDir)).text().catch(() => null);
@@ -174,7 +179,8 @@ export async function recordOutcomeForRerun(
  * measured linger the marker write absorbs). Best-effort by contract: a
  * failed result write must never throw into the boot sequence and must
  * never roll a completed swap back — the hook's return value still carries
- * the outcome.
+ * the outcome. The live merge (BR-13c) awaits this write before its route
+ * answers.
  */
 export async function writeResultBestEffort(log: AutoBackupLog, dataDir: string, result: PendingRestoreResult): Promise<void> {
 	try {

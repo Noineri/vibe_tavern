@@ -86,7 +86,8 @@
  *
  * One staging at a time, whichever stager runs, and the last word through
  * the exit (RV-6): the ONE hold (restore-hold.ts — idle, preparing,
- * staged) replaced the bare module flag. `preparing` answers a second
+ * applying, staged — `applying` is BR-13's live-merge state) replaced the
+ * bare module flag. `preparing` answers a second
  * concurrent call (a double-click on the replace action, or a second
  * recovery staging) with the named Conflict `staging_in_progress`, never
  * two stagings writing markers past each other (the `runAutomaticBackup`
@@ -180,9 +181,11 @@ import { TEMP_PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pe
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 /**
- * How the staged set is applied at the next start. `replace` is BR-6's;
- * `merge` is BR-8's and widened this union additively (the seam both the
- * marker and the startup hook read).
+ * How the staged set is applied at the next start — the marker's `mode`
+ * seam (the marker and the startup hook read it). `replace` is BR-6's, and
+ * the only mode staged since BR-13; `merge` is BR-8's and widened this
+ * union additively — a merge applies live now, so the merge markers that
+ * carry it are older builds' only.
  */
 export type ReplaceRestoreMode = "replace" | "merge";
 
@@ -194,10 +197,13 @@ export type ReplaceRestoreMode = "replace" | "merge";
 export type MarkerMergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
 
 /**
- * One media operation of a merge marker, derived by the merge staging from
- * the engine's media plan and applied by the startup hook:
+ * One media operation of a merge — derived from the engine's media plan
+ * against the STAGED tree: the staged flow derived a marker's ops, and the
+ * live merge derives the same shape since BR-13c and applies it at once
+ * through live-merge-ops.ts (the hook applies a marker's; the live
+ * appliers run without one).
  * - `entity-folder` — a whole entity media FOLDER (a character's folder keyed
- *   by its identity file, a persona's folder keyed by id): the hook moves the
+ *   by its identity file, a persona's folder keyed by id): the apply moves the
  *   live folder at `toName` aside and the staged folder `fromName` into its
  *   place;
  * - `asset-file` — one flat legacy asset file (`assets/{id}.{ext}`): the
@@ -693,10 +699,11 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 // and its retake mechanics retakeRestorePointOnce) moved VERBATIM to
 // restore-point-writer.ts (the freshness pass pushed this file over its
 // 800-line arch-gate cap; the writer and its retake are one cohesive part) —
-// re-exported so the merge staging, the healthy staging and every importer
+// re-exported so the replace stagers, the healthy staging and every importer
 // keep their path. ensureRestorePointCopyFresh is imported (stageChecked
-// below is one of its two callers; the merge staging retakes through
-// retakeRestorePointOnce against its own readings).
+// below is one of its two callers — recovery-staging.ts's healthy staging is
+// the other; the live merge writes its restore point once and has no
+// freshness pass: no copy a write could overtake, nothing to retake).
 export { writeRestorePoint, type RestorePointDeps } from "./restore-point-writer.js";
 import { ensureRestorePointCopyFresh, writeRestorePoint } from "./restore-point-writer.js";
 

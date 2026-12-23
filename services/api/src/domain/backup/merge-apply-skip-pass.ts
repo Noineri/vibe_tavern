@@ -61,7 +61,7 @@ export interface SkipPassEntity {
 }
 
 export interface ResolveArrivalDecisionsInput {
-	/** The merged-copy connection, inside the write transaction (B1's
+	/** The destination connection, inside the write transaction (B1's
 	 *  deletions executed, the backup side ATTACHed). */
 	readonly db: Database;
 	/** The flat arriving-entity list, in the roots' own order — decisions are

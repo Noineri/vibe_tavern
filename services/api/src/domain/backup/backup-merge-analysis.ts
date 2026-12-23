@@ -190,11 +190,11 @@ export interface AnalyseStagedBackupForMergeInput {
 	readonly currentDataDir: string;
 	readonly secretsIncluded: boolean;
 	/** True → the upgraded snapshot copy is NOT removed after the comparison:
-	 *  the merge staging (BR-8) consumes it as the merge's backup side, so
-	 *  the schema-upgraded content is produced ONCE (a second createDb pass
-	 *  over the already-reconciled staged tree would find its text files
-	 *  moved away and fill nothing). Default false — every preview analysis
-	 *  cleans up after itself exactly as before. */
+	 *  the merge (BR-8 — the live apply since BR-13c) consumes it as the
+	 *  merge's backup side, so the schema-upgraded content is produced ONCE
+	 *  (a second createDb pass over the already-reconciled staged tree would
+	 *  find its text files moved away and fill nothing). Default false —
+	 *  every preview analysis cleans up after itself exactly as before. */
 	readonly keepCopy?: boolean;
 	/** FIX-V1 test seams for the copy's own removal (the sidecars and the
 	 *  copy): the rm and the backoff's clock. Defaults are node's `rm` and

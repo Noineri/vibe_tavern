@@ -48,10 +48,10 @@
  * The traces-omitted keep: when the backup carries no traces, nothing
  * restores the replaced chats' CURRENT traces that the cascade removed. The
  * capture (also from the cascade simulation) records those `prompt_traces`
- * rows before B1 — staged as whole rows in a TEMP table on the merged-copy
+ * rows before B1 — staged as whole rows in a TEMP table on the destination
  * connection, never a process-side array (CF-1), and read back in row-id
  * batches by the write-back; after the inserts the ones whose owner rows
- * exist in the merged copy are written back with their CURRENT content. An
+ * exist in the merged database are written back with their CURRENT content. An
  * owner that is gone with the replaced family leaves the row unwritten —
  * counted, never silent. A nullable FK association whose target is gone is
  * written back NULLed — the schema's own ON DELETE SET NULL outcome for that
@@ -85,7 +85,7 @@ const TRACE_FAMILY_ROOT = "prompt_traces";
 /** The TEMP table the capture stages the whole `prompt_traces` rows in
  *  (CF-1: a replaced chat family can hold tens of thousands of trace rows,
  *  and staging them in a JS array held every row in the process's memory for
- *  the merge's whole run). The table lives on the merged-copy connection's
+ *  the merge's whole run). The table lives on the destination connection's
  *  temp database — outside the file, dropped when the connection closes —
  *  so the write-back reads the captured rows back in row-id batches instead
  *  of holding them. Created only when a «take from backup» capture runs. */
@@ -632,7 +632,7 @@ function emptyPlan(): DependentRowPlan {
 
 /**
  * The traces-omitted keep: write back the captured current-install trace rows
- * of the replaced chats, whose owner rows exist in the merged copy. The rows
+ * of the replaced chats, whose owner rows exist in the merged database. The rows
  * are read back from the capture's TEMP table in row-id batches (CF-1: the
  * capture is never materialized in the process — the batch is the only set of
  * rows held at once). One FK column at a time: a target that exists keeps the

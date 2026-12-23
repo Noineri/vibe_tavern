@@ -181,11 +181,12 @@ export interface ValidateStagedBackupInput {
 	 */
 	readonly currentDbPath?: string;
 	/**
-	 * BR-8 (the merge staging's re-validation): true → the BR-7 analysis's
-	 * upgraded snapshot copy is NOT removed and its path rides the result as
-	 * {@link ValidatedBackup.mergeCopyPath} — the merge engine consumes it as
-	 * the backup side, so the schema-upgraded content is produced ONCE.
-	 * Requires `currentDbPath` (the analysis is what produces the copy).
+	 * BR-8 (the merge's re-validation — the live merge's since BR-13c): true →
+	 * the BR-7 analysis's upgraded snapshot copy is NOT removed and its path
+	 * rides the result as {@link ValidatedBackup.mergeCopyPath} — the merge
+	 * engine consumes it as the backup side, so the schema-upgraded content is
+	 * produced ONCE. Requires `currentDbPath` (the analysis is what produces
+	 * the copy).
 	 */
 	readonly keepMergeCopy?: boolean;
 	/**
@@ -273,9 +274,9 @@ export interface ValidatedBackup {
 	readonly droppedEntries: readonly DroppedArchiveEntry[];
 	/** The parsed manifest; null for a legacy zip. */
 	readonly manifest: BackupManifest | null;
-	/** The schema-upgraded snapshot copy the merge staging consumes (BR-8) —
-	 *  present only when the caller asked (`keepMergeCopy`); the caller owns
-	 *  its removal. */
+	/** The schema-upgraded snapshot copy the merge consumes (BR-8 — the live
+	 *  merge's since BR-13c) — present only when the caller asked
+	 *  (`keepMergeCopy`); the caller owns its removal. */
 	readonly mergeCopyPath?: string;
 }
 

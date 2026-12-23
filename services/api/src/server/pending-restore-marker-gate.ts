@@ -411,10 +411,11 @@ export function gateMarker(
 		return { refusal: { reason: "corrupt_marker", detail: "staged items outside portrait scope", removeMarker: false } };
 	}
 	if (isMerge && stagedList === undefined) {
-		// The merge staging ALWAYS persists the staged set (the merged DB is
-		// its only staged item — walking the extraction would sweep the media
-		// of entities the merge never touched). Its absence is a marker this
-		// build cannot drive: corrupt, never removed.
+		// A merge MARKER always carries its staged set (the merged DB is its
+		// only staged item — walking the extraction would sweep the media of
+		// entities the merge never touched). The staged flow wrote it; since
+		// BR-13 these markers are older builds' only. Its absence is a marker
+		// this build cannot drive: corrupt, never removed.
 		return { refusal: { reason: "corrupt_marker", detail: "merge marker without a staged list", removeMarker: false } };
 	}
 

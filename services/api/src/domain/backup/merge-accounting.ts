@@ -8,7 +8,7 @@
  * client reads (`api/contract/backup-api.ts`'s `BackupRestoreStatus`). One
  * shape, one derivation, one parse — every
  * consumer reads them from here, so the numbers the preview promised, what
- * the staging did, and what the status says after the restart are the same
+ * the merge applied, and what the status says are the same
  * numbers, and each number is true to the rows.
  *
  * This module is the recorded extraction remedy (RV-11): the engine, the
@@ -17,8 +17,8 @@
  * stay thin.
  *
  * Field vocabulary (what RV-12 renders — field names, units, reason values):
- * - `conflictPolicy` — the ONE conflict choice the staged merge ran under,
- *   echoed so the post-restart record names the choice the numbers answer to;
+ * - `conflictPolicy` — the ONE conflict choice the merge ran under,
+ *   echoed so the record names the choice the numbers answer to;
  * - `applied` — entities each policy branch applied (inserted / overwritten /
  *   kept both), unit: entities;
  * - `skippedEntities` — arriving entities skipped WHOLE because a family
@@ -45,10 +45,12 @@
  *   that name a file neither side carries (RV-9), one entry per root+id;
  * - `fileItems` — the file-only content plan's counts (RV-9's planner under
  *   the ONE choice); unit: items;
- * - `previewDrift` — WHY the staged result may differ from the preview it
- *   was staged under, present only when it may: the live library changed
+ * - `previewDrift` — WHY the applied result may differ from the preview it
+ *   was confirmed under, present only when it may: the live library changed
  *   while the staging ran (the merge re-ran from a fresh copy — RV-6), or a
- *   write landed even after the carried copy. A changed result is never
+ *   write landed even after the carried copy. Since BR-13 the live merge
+ *   records NO drift — no copy can be overtaken — so the field survives
+ *   only on the staged flow's records. A changed result is never
  *   silently applied under a stale preview — the record names the reason.
  */
 
@@ -58,9 +60,11 @@ import type { MergeConflictPolicy } from "./merge-file-plan.js";
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 /**
- * Why a staged merge's result may differ from the preview it was staged
- * under — stable codes (BR-10's i18n-key class; RV-12 renders the sentence
- * for each). Declared `as const` so the values are the ONE source of the
+ * Why a merge's applied result may differ from the preview it was
+ * confirmed under — stable codes (BR-10's i18n-key class; RV-12 renders the
+ * sentence for each). Since BR-13 the live merge records no drift — no copy
+ * can be overtaken — so the codes survive only on the staged flow's records.
+ * Declared `as const` so the values are the ONE source of the
  * reason vocabulary on the record and the wire.
  */
 export const MERGE_PREVIEW_DRIFT_REASONS = {
@@ -80,15 +84,17 @@ export type MergePreviewDriftReason =
 	(typeof MERGE_PREVIEW_DRIFT_REASONS)[keyof typeof MERGE_PREVIEW_DRIFT_REASONS];
 
 /**
- * The merge's accounting: the counts and reasons of ONE staged merge, as
- * the marker carries them to the restart, the recorded outcome carries to
- * the status route, and the wire carries to the client. Every count is a
- * non-negative integer; the per-table records' keys name the table (or the
- * `<table>.<column>` JSON site). Absent records mean zero — the shape
- * carries only the non-empty ones, exactly like the engine's result.
+ * The merge's accounting: the counts and reasons of ONE merge — derived by
+ * the live apply from the engine's result (BR-13c), or carried verbatim by
+ * a merge marker an older build wrote — as the recorded outcome carries
+ * them to the status route, and the wire carries them to the client. Every
+ * count is a non-negative integer; the per-table records' keys name the
+ * table (or the `<table>.<column>` JSON site). Absent records mean zero —
+ * the shape carries only the non-empty ones, exactly like the engine's
+ * result.
  */
 export interface MergeAccounting {
-	/** The ONE conflict choice the staged merge ran under (echoed). */
+	/** The ONE conflict choice the merge ran under (echoed). */
 	readonly conflictPolicy: MergeConflictPolicy;
 	/** Entities each policy branch applied (unit: entities). */
 	readonly applied: {
@@ -288,9 +294,9 @@ function formatSkipCounts(counts: Readonly<Record<string, number>>): string {
 }
 
 /**
- * The counts segment of the stager's merge-restore log line — everything
+ * The counts segment of the merge-restore log line — everything
  * after the `; ` in it, named per group so each skip count says its why.
- * The stager interpolates this verbatim; the tests pin it against the
+ * The live apply interpolates this verbatim; the tests pin it against the
  * engine's result, so the log's numbers are provably the result's numbers.
  */
 export function mergeAccountingCountsLine(accounting: MergeAccounting): string {

@@ -110,10 +110,10 @@
  * marker kept with the journal's per-item truth, the next start reconciling
  * it and resuming forward to the restored install.
  *
- * The merge variant (BR-8): a marker with `mode: "merge"` swaps the MERGED
- * database the merge staging built, then applies the marker's media ops and
+ * The merge variant (BR-8): a marker with `mode: "merge"` — an OLDER
+ * build's write only (BR-13 applies a merge live) — swaps the MERGED database
+ * the staged flow merged, then applies the marker's media ops and
  * — since RV-10 — its file-only content ops (the chosen themes and skills;
- * their own module, pending-merge-files.ts, over the shared primitive in
  * pending-merge-media.ts) — and NEVER runs the extras walk: a
  * merge touches only its own items, never the files it did not bring. The
  * rollback is a replace's, media and file entries included.

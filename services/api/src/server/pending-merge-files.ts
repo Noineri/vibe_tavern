@@ -4,8 +4,9 @@
  * pending-merge-media.ts for the op kinds RV-10 added: a user theme file
  * (`themes/<id>.css`) and a whole file-backed skill folder
  * (`<skillRoot>/<id>/`, nested structure included) chosen by the engine's
- * file plan (RV-9's `MergeFilePlanEntry`, derived against the staged tree
- * by the staging and validated by the marker gate).
+ * file plan (RV-9's `MergeFilePlanEntry`, derived against the staged tree —
+ * the staged flow derived a marker's, the live merge derives its own since
+ * BR-13c — and validated by the marker gate).
  *
  * The apply loop is NOT forked: this module derives each op's two relative
  * paths through the ONE derivation (`mergeFileOpPaths`, the marker shape's

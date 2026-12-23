@@ -5,7 +5,7 @@
  * arch-gate cap (the recorded-outcome extraction to restore-result.ts set
  * the precedent). The orchestrator (`applyPendingRestore`) stays the one
  * boot-contract owner: this module holds only the merge's own items — the
- * folder/file moves the merge staging derived — and nothing else of the
+ * folder/file moves the merge derived — and nothing else of the
  * swap. Since RV-10 it also owns the move primitive ITSELF
  * (`applyMergeOps`), generalized over relative-path moves so the file-only
  * content ops (pending-merge-files.ts) run the SAME loop — one primitive,
