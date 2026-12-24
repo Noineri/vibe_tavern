@@ -26,7 +26,7 @@
  * load-bearing contract with the CA-7 backend).
  */
 import { parseProfileMd, serializeProfileMd } from "@vibe-tavern/db/codecs";
-import type { BuildCharacterDraft, CoauthorApplyRequest, CoauthorLoreBundle, CoauthorTrackerTemplateOutput } from "@vibe-tavern/api-contracts";
+import type { BuildCharacterDraft, CoauthorApplyRequest, CoauthorCardBaseline, CoauthorLoreBundle, CoauthorTrackerTemplateOutput } from "@vibe-tavern/api-contracts";
 import type { CoauthorToolActivity } from "../stores/coauthor-turn-store.js";
 import { pinBodyFields, pinGreetingsFields } from "../components/build/editors/vibe-md-sync.js";
 
@@ -42,6 +42,11 @@ interface ProposedActivity {
 	loreBundle?: CoauthorLoreBundle;
 	/** Present iff `target === "tracker_template"`. */
 	trackerTemplate?: CoauthorTrackerTemplateOutput["trackerTemplate"];
+	/** Field-baseline Apply (owner decision 2026-12-23): the card digests the
+	 *  turn started from, attached server-side to every proposal-carrying
+	 *  result. A lore activity carries none (the lore bundle has its own
+	 *  baselines inside its nodes). */
+	cardBaseline?: CoauthorCardBaseline;
 }
 
 /** The result of aggregating a turn's activities. */
@@ -62,6 +67,12 @@ export interface CoauthorProposal {
 	trackerTemplate?: CoauthorTrackerTemplateOutput["trackerTemplate"];
 	/** CT-7b: the summary paired with the selected tracker-template proposal. */
 	trackerTemplateSummary?: string;
+	/** Field-baseline Apply (owner decision 2026-12-23): the card digests the
+	 *  turn started from — the FIRST proposal-carrying finalized activity's
+	 *  baseline in call order (within one turn every such activity carries the
+	 *  same object). Absent on a review saved before the decision: the Apply
+	 *  request carries none, exactly as before. */
+	cardBaseline?: CoauthorCardBaseline;
 }
 
 /**
@@ -92,6 +103,7 @@ function finalizedActivities(activities: CoauthorToolActivity[]): ProposedActivi
 				proposed: "",
 				summary: a.summary,
 				trackerTemplate: a.trackerTemplate,
+				...(a.cardBaseline ? { cardBaseline: a.cardBaseline } : {}),
 			});
 			continue;
 		}
@@ -103,6 +115,7 @@ function finalizedActivities(activities: CoauthorToolActivity[]): ProposedActivi
 			summary: a.summary,
 			greetingIndex: a.greetingIndex,
 			isAdd: a.isAdd,
+			...(a.cardBaseline ? { cardBaseline: a.cardBaseline } : {}),
 		});
 	}
 	// Preserve call order (Map iteration is insertion order, which matches the
@@ -141,6 +154,17 @@ export function aggregateCoauthorProposal(
 	// Start the proposed draft from the current one; override only what's proposed.
 	let proposedDraft: BuildCharacterDraft = { ...currentDraft };
 	const applyRequest: CoauthorApplyRequest = {};
+
+	// ── Field-baseline Apply (owner decision 2026-12-23) ───────────────────────
+	// The FIRST proposal-carrying finalized activity in call order carries the
+	// card's digests (the same object rides every proposal-carrying result of
+	// one turn). Present → the request hands it back and Apply decides field by
+	// field; absent (a review saved before the decision) → the request carries
+	// none, exactly as before.
+	const turnCardBaseline = finalized.find((a) => a.cardBaseline !== undefined)?.cardBaseline;
+	if (turnCardBaseline) {
+		applyRequest.cardBaseline = turnCardBaseline;
+	}
 
 	// ── Profile (last profile-targeting tool wins) ─────────────────────────────
 	let lastProfile: ProposedActivity | undefined;
@@ -230,6 +254,7 @@ export function aggregateCoauthorProposal(
 		applyRequest,
 		summaries,
 		loreBundle: newestLore?.loreBundle,
+		...(turnCardBaseline ? { cardBaseline: turnCardBaseline } : {}),
 		...(lastTrackerTemplate?.trackerTemplate
 			? {
 				trackerTemplate: lastTrackerTemplate.trackerTemplate,
@@ -303,6 +328,13 @@ export function buildPartialApplyRequest(
 		const mergedGreetings = pinGreetingsFields(mergedBody);
 		req.firstMessage = mergedGreetings.firstMessage;
 		req.alternateGreetings = mergedGreetings.alternateGreetings;
+	}
+
+	// ── Field-baseline Apply (owner decision 2026-12-23): the rebuilt request
+	//    keeps the card digests, exactly like the wholesale one — Apply decides
+	//    per field over whatever selection this request carries. ───────────────
+	if (base.applyRequest.cardBaseline !== undefined) {
+		req.cardBaseline = base.applyRequest.cardBaseline;
 	}
 
 	return req;

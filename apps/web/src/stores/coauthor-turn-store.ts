@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { coauthorToolOutputSchema, coauthorSkillReadOutputSchema, coauthorLoreBundleOutputSchema, coauthorTrackerTemplateOutputSchema, coauthorSearchOutputSchema, coauthorContextReadOutputSchema, type CoauthorTarget, type CoauthorLoreBundle, type CoauthorTrackerTemplateOutput, type ContextSearchResultItem } from "@vibe-tavern/api-contracts";
+import { coauthorToolOutputSchema, coauthorSkillReadOutputSchema, coauthorLoreBundleOutputSchema, coauthorTrackerTemplateOutputSchema, coauthorSearchOutputSchema, coauthorContextReadOutputSchema, type CoauthorCardBaseline, type CoauthorTarget, type CoauthorLoreBundle, type CoauthorTrackerTemplateOutput, type ContextSearchResultItem } from "@vibe-tavern/api-contracts";
 import type { AppMessage } from "../api/types.js";
 
 /**
@@ -60,6 +60,17 @@ export interface CoauthorToolActivity {
   loreBundle?: CoauthorLoreBundle;
   /** CT-7b: present iff this is a `set_tracker_template` proposal. */
   trackerTemplate?: CoauthorTrackerTemplateOutput["trackerTemplate"];
+  /** Field-baseline Apply (owner decision 2026-12-23, the same rule the lore
+   *  draft follows): the digests of the card the co-author's turn started
+   *  from, attached server-side to every proposal-carrying tool result. The
+   *  proposal keeps it and hands it back in the Apply request's
+   *  `cardBaseline`, where Apply writes only the fields the proposal changed
+   *  and refuses a field changed on both sides. Present on the
+   *  profile/greeting and tracker-template arms; a lore activity carries none
+   *  (the lore bundle has its own baselines inside its nodes). Absent on a
+   *  proposal saved before the decision — the Apply request carries none too,
+   *  exactly as before. */
+  cardBaseline?: CoauthorCardBaseline;
   /** CE-D2: present iff this is a `search_context` activity (the model ran an
    *  indexed library search). A read — carries NO `target`/`proposed`, never
    *  enters proposal aggregation or draft persistence; renders as the search
@@ -181,7 +192,11 @@ export function extractPersistedCoauthorActivities(
         args: info.args,
         status: trackerTemplate.success ? "done" : "error",
         ...(trackerTemplate.success
-          ? { summary: trackerTemplate.data.summary, trackerTemplate: trackerTemplate.data.trackerTemplate }
+          ? {
+              summary: trackerTemplate.data.summary,
+              trackerTemplate: trackerTemplate.data.trackerTemplate,
+              ...(trackerTemplate.data.cardBaseline ? { cardBaseline: trackerTemplate.data.cardBaseline } : {}),
+            }
           : { summary: message.content }),
       });
       continue;
@@ -230,6 +245,9 @@ export function extractPersistedCoauthorActivities(
             proposed: output.data.proposed,
             greetingIndex: output.data.greetingIndex,
             isAdd: output.data.isAdd,
+            // The card baseline rides the proposal back to the Apply request
+            // (absent on a pre-decision result — the request carries none too).
+            ...(output.data.cardBaseline ? { cardBaseline: output.data.cardBaseline } : {}),
           }
         : { summary: message.content }),
     });

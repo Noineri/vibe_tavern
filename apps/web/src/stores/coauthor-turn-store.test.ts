@@ -122,6 +122,151 @@ describe("useCoauthorTurnStore", () => {
     }]);
   });
 
+  const CARD_BASELINE = {
+    profile: { name: "digest-name", description: "digest-description" },
+    greetings: ["digest-first"],
+    trackerTemplate: null,
+  };
+
+  it("a persisted profile result carrying the card baseline rebuilds an activity that carries it", () => {
+    // Field-baseline Apply (owner decision 2026-12-23): the server attaches the
+    // card digests to every proposal-carrying tool result; the replayed
+    // activity must keep them so the proposal hands them back on Apply.
+    const messages = [
+      { id: "user_new", role: "user", content: "sharpen the voice" },
+      {
+        id: "assistant_call",
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "call_edit", name: "edit_personality", args: {} }],
+      },
+      {
+        id: "tool_edit",
+        role: "tool",
+        toolCallId: "call_edit",
+        content: JSON.stringify({
+          target: "profile",
+          proposed: "---\nname: A\n---\n# PERSONALITY\nSharper.",
+          summary: "Sharpened.",
+          cardBaseline: CARD_BASELINE,
+        }),
+      },
+    ] as AppMessage[];
+
+    expect(extractPersistedCoauthorActivities(messages)).toEqual([{
+      toolCallId: "call_edit",
+      toolName: "edit_personality",
+      args: {},
+      status: "done",
+      target: "profile",
+      proposed: "---\nname: A\n---\n# PERSONALITY\nSharper.",
+      summary: "Sharpened.",
+      greetingIndex: undefined,
+      isAdd: undefined,
+      cardBaseline: CARD_BASELINE,
+    }]);
+  });
+
+  it("a persisted tracker result carrying the card baseline rebuilds an activity that carries it", () => {
+    const trackerTemplate = {
+      version: 1,
+      scene: { enabled: true, config: { schema: { location: { $type: "string" } } } },
+      objective: null,
+    };
+    const messages = [
+      { id: "user_new", role: "user", content: "draft trackers" },
+      {
+        id: "assistant_call",
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "call_tracker", name: "set_tracker_template", args: { scene: trackerTemplate.scene } }],
+      },
+      {
+        id: "tool_tracker",
+        role: "tool",
+        toolCallId: "call_tracker",
+        content: JSON.stringify({
+          trackerTemplate,
+          summary: "Drafted tracker template.",
+          cardBaseline: CARD_BASELINE,
+        }),
+      },
+    ] as AppMessage[];
+
+    const acts = extractPersistedCoauthorActivities(messages);
+    expect(acts).toHaveLength(1);
+    expect(acts[0].status).toBe("done");
+    expect(acts[0].cardBaseline).toEqual(CARD_BASELINE);
+  });
+
+  it("a persisted profile result without a card baseline parses exactly as before the decision", () => {
+    // A proposal saved before the field-baseline decision carries no baseline;
+    // the activity must not grow the field (the Apply request carries none too).
+    const messages = [
+      { id: "user_new", role: "user", content: "sharpen the voice" },
+      {
+        id: "assistant_call",
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "call_edit", name: "edit_personality", args: {} }],
+      },
+      {
+        id: "tool_edit",
+        role: "tool",
+        toolCallId: "call_edit",
+        content: JSON.stringify({
+          target: "profile",
+          proposed: "---\nname: A\n---\n# PERSONALITY\nSharper.",
+          summary: "Sharpened.",
+        }),
+      },
+    ] as AppMessage[];
+
+    const acts = extractPersistedCoauthorActivities(messages);
+    expect(acts).toHaveLength(1);
+    expect(acts[0].cardBaseline).toBeUndefined();
+  });
+
+  it("a persisted lore result carries no card baseline (the lore bundle has its own baselines inside its nodes)", () => {
+    const bundle: CoauthorLoreBundle = {
+      revision: 1,
+      lorebooks: [],
+      entries: [{
+        id: "entry-new",
+        lorebookId: "lorebook-existing",
+        title: "New entry",
+        content: "Proposed content.",
+        keys: ["new"],
+        secondaryKeys: [],
+        constant: false,
+        position: "before_char",
+        depth: 4,
+        enabled: true,
+        parentMode: "persisted",
+      }],
+    };
+    const messages = [
+      { id: "user_new", role: "user", content: "extend the lorebook" },
+      {
+        id: "assistant_call",
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "call_add", name: "add_lore_entry", args: {} }],
+      },
+      {
+        id: "tool_add",
+        role: "tool",
+        toolCallId: "call_add",
+        content: JSON.stringify({ target: "lore_bundle", bundle, summary: "Added entry.", cardBaseline: CARD_BASELINE }),
+      },
+    ] as AppMessage[];
+
+    const acts = extractPersistedCoauthorActivities(messages);
+    expect(acts).toHaveLength(1);
+    expect(acts[0].loreBundle).toEqual(bundle);
+    expect(acts[0].cardBaseline).toBeUndefined();
+  });
+
   it("CTX-S6: recognizes a read_skill_file result as a done read (not an error card)", () => {
     // A read result is {path, content} — it must NOT fall through the proposal
     // schema (which would flag it error). The extractor keys off the carrier

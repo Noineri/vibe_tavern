@@ -15,7 +15,7 @@
  * display-only, never read by aggregation).
  */
 import { describe, it, expect } from "bun:test";
-import type { BuildCharacterDraft, CoauthorLoreBundle } from "@vibe-tavern/api-contracts";
+import type { BuildCharacterDraft, CoauthorCardBaseline, CoauthorLoreBundle } from "@vibe-tavern/api-contracts";
 import { normalizeTrackerTemplate, type TrackerTemplate } from "@vibe-tavern/domain";
 import { parseProfileMd } from "@vibe-tavern/db/codecs";
 import { aggregateCoauthorProposal, buildPartialApplyRequest } from "./coauthor-apply-aggregate.js";
@@ -109,6 +109,93 @@ function trackerTemplate(sceneKey: string): TrackerTemplate {
 function trackerTemplateActivity(toolCallId: string, template: TrackerTemplate, summary = "Drafted a tracker template."): CoauthorToolActivity {
 	return { toolCallId, toolName: "set_tracker_template", status: "done", trackerTemplate: template, summary };
 }
+
+// ── Field-baseline Apply (owner decision 2026-12-23): the card digests ride
+//    every proposal-carrying result; the proposal keeps the FIRST one in call
+//    order and hands it back through both request builders. ──────────────────
+const baselineA: CoauthorCardBaseline = { profile: { name: "digest-a" }, greetings: [], trackerTemplate: null };
+const baselineB: CoauthorCardBaseline = { profile: { name: "digest-b" }, greetings: ["digest-g"], trackerTemplate: null };
+
+describe("aggregateCoauthorProposal — the card baseline (field-baseline Apply)", () => {
+	it("the proposal and the applyRequest carry the baseline when an activity does", () => {
+		const proposed = profileMd("Bold and direct.", "A cave.", "{{char}}: *nods*");
+		const activity: CoauthorToolActivity = { ...profileActivity("t1", proposed), cardBaseline: baselineA };
+		const result = aggregateCoauthorProposal([activity], baseDraft());
+		expect(result.cardBaseline).toEqual(baselineA);
+		expect(result.applyRequest.cardBaseline).toEqual(baselineA);
+		expect(result.applyRequest.profileMd).toBe(proposed);
+	});
+
+	it("a tracker-template proposal's baseline reaches the request too", () => {
+		const activity: CoauthorToolActivity = { ...trackerTemplateActivity("t1", trackerTemplate("mood")), cardBaseline: baselineA };
+		const result = aggregateCoauthorProposal([activity], baseDraft());
+		expect(result.cardBaseline).toEqual(baselineA);
+		expect(result.applyRequest.cardBaseline).toEqual(baselineA);
+	});
+
+	it("neither the proposal nor the request carries one when no activity does (a pre-decision review)", () => {
+		const proposed = profileMd("Bold and direct.", "A cave.", "{{char}}: *nods*");
+		const result = aggregateCoauthorProposal([profileActivity("t1", proposed)], baseDraft());
+		expect(result.cardBaseline).toBeUndefined();
+		expect(result.applyRequest.cardBaseline).toBeUndefined();
+	});
+
+	it("the FIRST proposal-carrying activity in call order is the one read", () => {
+		// Within one turn every proposal-carrying result carries the same
+		// baseline object; the aggregate reads the first in call order — pinned
+		// here with two DIFFERENT digests so a wrong pick (last, or a mid-turn
+		// one) cannot pass.
+		const afterProfile = profileMd("Bold and direct.", "A cave.", "{{char}}: *nods*");
+		const result = aggregateCoauthorProposal(
+			[
+				{ ...profileActivity("t1", afterProfile), cardBaseline: baselineA },
+				{ ...editGreetingActivity("t2", 0, "Welcome, morsel."), cardBaseline: baselineB },
+			],
+			baseDraft(),
+		);
+		expect(result.cardBaseline).toEqual(baselineA);
+		expect(result.applyRequest.cardBaseline).toEqual(baselineA);
+	});
+
+	it("a lore activity carries no baseline and never displaces the proposal's own", () => {
+		const proposed = profileMd("Fierce.", "A cave.", "{{char}}: *grins*");
+		const result = aggregateCoauthorProposal(
+			[
+				loreActivity("t1", sampleLoreBundle()),
+				{ ...profileActivity("t2", proposed), cardBaseline: baselineA },
+			],
+			baseDraft(),
+		);
+		expect(result.cardBaseline).toEqual(baselineA);
+		expect(result.applyRequest.cardBaseline).toEqual(baselineA);
+	});
+
+	it("buildPartialApplyRequest copies the baseline onto the rebuilt request", () => {
+		const draft = baseDraft();
+		const proposed = profileMd("Fierce.", "A cave at dusk.", "{{char}}: *grins*");
+		const base = aggregateCoauthorProposal(
+			[{ ...profileActivity("t1", proposed), cardBaseline: baselineA }],
+			draft,
+		);
+		const diff = buildLineDiff(draftToBody(draft), draftToBody(base.proposedDraft));
+		const hunks = groupHunks(diff);
+		// Even with hunks REJECTED the rebuilt request keeps the baseline — it
+		// describes the card the turn started from, not the user's selection.
+		const req = buildPartialApplyRequest(mergeSelectedBody(diff, new Set(hunks.slice(0, 1).map((h) => h.id))), base);
+		expect(req.cardBaseline).toEqual(baselineA);
+		const wholesale = buildPartialApplyRequest(mergeSelectedBody(diff, allHunkIds(hunks)), base);
+		expect(wholesale.cardBaseline).toEqual(baselineA);
+	});
+
+	it("a partial request over a pre-decision proposal carries no baseline", () => {
+		const draft = baseDraft();
+		const proposed = profileMd("Fierce.", "A cave.", "{{char}}: *grins*");
+		const base = aggregateCoauthorProposal([profileActivity("t1", proposed)], draft);
+		const diff = buildLineDiff(draftToBody(draft), draftToBody(base.proposedDraft));
+		const req = buildPartialApplyRequest(mergeSelectedBody(diff), base);
+		expect(req.cardBaseline).toBeUndefined();
+	});
+});
 
 describe("aggregateCoauthorProposal — read_skill_file isolation (CTX-S6)", () => {
 	it("reads never count as a proposal on their own", () => {

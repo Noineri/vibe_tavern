@@ -16,7 +16,7 @@
 import { afterEach, beforeAll, describe, expect, it, jest, mock } from "bun:test";
 import type { ChatId } from "@vibe-tavern/domain";
 import type { CoauthorApplyRequest, CoauthorCorrection } from "@vibe-tavern/api-contracts";
-import { CoauthorLoreConflictError, type CoauthorLoreConflictItem } from "./coauthor-lore-conflict.js";
+import { CoauthorCardConflictError, CoauthorLoreConflictError, type CoauthorLoreConflictItem } from "./coauthor-lore-conflict.js";
 import { RpcError } from "./unwrap.js";
 
 const { useDomEnv } = await import("../../test/dom-env.js");
@@ -92,6 +92,64 @@ describe("applyCoauthorDraft — the refused lore draft", () => {
 		expect(error).toBeInstanceOf(RpcError);
 		expect(error).not.toBeInstanceOf(CoauthorLoreConflictError);
 		expect((error as Error).message).toBe("Stale revision");
+	});
+
+	it("a 422 card_draft_conflict body → the typed card error with its conflicts, the first message and an indexed alternate greeting included", async () => {
+		// The card refusal's items are `{ field }` or `{ field, index }` (the
+		// tools' 1-based alternate index; the first message is `{ field:
+		// "firstMessage" }`) — a different shape from the lore's, so the reader
+		// answers its OWN typed error.
+		const cardConflicts = [
+			{ field: "description" },
+			{ field: "firstMessage" },
+			{ field: "alternateGreetings", index: 2 },
+		];
+		respondWith(422, {
+			error: {
+				message: "The card proposal was written against values that have changed since. Nothing was applied.",
+				details: { code: "card_draft_conflict", conflicts: cardConflicts },
+			},
+		});
+		const error = await applyFailure();
+		expect(error).toBeInstanceOf(CoauthorCardConflictError);
+		expect(error).not.toBeInstanceOf(CoauthorLoreConflictError);
+		const refused = error as CoauthorCardConflictError;
+		expect(refused.conflicts).toEqual(cardConflicts);
+		expect(refused.message).toBe("The card proposal was written against values that have changed since. Nothing was applied.");
+	});
+
+	it("a card_draft_conflict without a message still answers the typed error", async () => {
+		respondWith(422, {
+			error: { details: { code: "card_draft_conflict", conflicts: [{ field: "name" }] } },
+		});
+		const error = await applyFailure();
+		expect(error).toBeInstanceOf(CoauthorCardConflictError);
+		expect((error as CoauthorCardConflictError).conflicts).toEqual([{ field: "name" }]);
+	});
+
+	it("a card_draft_conflict with a malformed list → the shared error with the server's message", async () => {
+		// All-or-nothing: an item without `field` (or a non-number index) never
+		// reaches the typed refusal half-read.
+		respondWith(422, {
+			error: {
+				message: "Broken card refusal",
+				details: { code: "card_draft_conflict", conflicts: [{ field: "name" }, { index: 1 }] },
+			},
+		});
+		const error = await applyFailure();
+		expect(error).toBeInstanceOf(RpcError);
+		expect(error).not.toBeInstanceOf(CoauthorCardConflictError);
+		expect((error as Error).message).toBe("Broken card refusal");
+	});
+
+	it("an empty card_draft_conflict list → the shared error with the server's message", async () => {
+		respondWith(422, {
+			error: { message: "Empty refusal", details: { code: "card_draft_conflict", conflicts: [] } },
+		});
+		const error = await applyFailure();
+		expect(error).toBeInstanceOf(RpcError);
+		expect(error).not.toBeInstanceOf(CoauthorCardConflictError);
+		expect((error as Error).message).toBe("Empty refusal");
 	});
 
 	it("the code without a well-formed conflicts list → the shared error with the server's message", async () => {

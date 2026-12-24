@@ -69,8 +69,9 @@ import {
 } from "../../lib/coauthor-editor-snapshot.js";
 import { selectLoreBundle } from "../../lib/lore-selection.js";
 import { applyCoauthorDraft } from "../../api/chat-api.js";
-import { CoauthorLoreConflictError } from "../../api/coauthor-lore-conflict.js";
+import { CoauthorCardConflictError, CoauthorLoreConflictError } from "../../api/coauthor-lore-conflict.js";
 import { coauthorLoreConflictList } from "../../lib/coauthor-lore-conflict.js";
+import { coauthorCardConflictMessage } from "../../lib/coauthor-card-conflict.js";
 import { coauthorReviews } from "../../lib/coauthor-draft.js";
 import { rejectCoauthorReview } from "../../lib/coauthor-review-resolution.js";
 import type { AppCharacter, LorebookRecord, ScriptRecord, AppCharacterEntry } from "../../api/types.js";
@@ -587,12 +588,18 @@ function CoauthorCharacterFormInner({ character }: CoauthorCharacterFormInnerPro
         toast.warning(`${c.field} — ${c.reason}`);
       }
     } catch (err) {
-      // The refused lore draft is named, with what to do next, in the user's
-      // language (owner decision 2026-12-23); every other failure keeps the
-      // shared mapping's message.
+      // A refused draft is named, with what to do next, in the user's
+      // language (owner decision 2026-12-23 — the lore's refusal first, the
+      // card's beside it, the same field-by-field rule); every other failure
+      // keeps the shared mapping's message.
       if (err instanceof CoauthorLoreConflictError) {
         const list = coauthorLoreConflictList(err.conflicts, loreLabels);
         toast.error(t(err.cardUpdated ? "coauthor.review.apply_conflict_card" : "coauthor.review.apply_conflict", { list }));
+      } else if (err instanceof CoauthorCardConflictError) {
+        // The card refusal: the sentence + the conflicting card fields in the
+        // user's language (the labels live in the card-conflict module — the
+        // form stays under its size cap).
+        toast.error(coauthorCardConflictMessage(err.conflicts, t));
       } else {
         toast.error(err instanceof Error ? err.message : t("coauthor.review.apply_failed"));
       }

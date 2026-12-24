@@ -131,6 +131,26 @@ test("live and replay tracker results project the canonical proposal, keeping ar
   expect(requests.every((request) => request.startsWith("GET"))).toBe(true);
 });
 
+test("a live tool-result carrying the card baseline upserts an activity that keeps it", () => {
+  // Field-baseline Apply (owner decision 2026-12-23): the SSE tool-result's
+  // baseline must survive the live upsert into the turn store, so the
+  // aggregated Apply request can hand it back. The live projection
+  // (`coauthorReviewActivityFromResult`) parses the output through the
+  // schemas that declare the field — the upsert keeps it whole.
+  const cardBaseline = { profile: { name: "digest-name" }, greetings: ["digest-first"], trackerTemplate: null };
+  const callbacks = chatStreamToolCallbacks(id);
+  callbacks.onToolResult?.({
+    toolCallId: "profile-live",
+    toolName: "edit_personality",
+    output: { target: "profile", proposed: "---\nname: A\n---\n# PERSONALITY\nLive.", summary: "Live edit.", cardBaseline },
+    isError: false,
+  });
+  const activities = useCoauthorTurnStore.getState().getActivities(id);
+  expect(activities).toHaveLength(1);
+  expect(activities[0]).toMatchObject({ toolCallId: "profile-live", status: "done", target: "profile" });
+  expect(activities[0].cardBaseline).toEqual(cardBaseline);
+});
+
 test("explicit resolution deletes the exact server review and a reload cannot restore it", async () => {
   const origin = [proposal()]; remote = buildCoauthorReviewEnvelope(origin);
   await coauthorReviews.hydrate(id);

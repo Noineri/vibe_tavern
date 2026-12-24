@@ -7,6 +7,10 @@
  * never a second list of labels) — and returns the "; "-joined list the
  * refusal sentence renders as `{list}`.
  *
+ * forks: 1 — apps/web/src/lib/coauthor-card-conflict.ts (the card proposal's
+ * refusal; a bare field word per item, no entry title, an indexed alternate
+ * greeting).
+ *
  * One item per conflict: the entry's title (its id when the title is empty)
  * or the lorebook's name in «quotes» (the house quoting for names —
  * `lore_overflow_toast`), a colon, the field's label as the review words it —
