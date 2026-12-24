@@ -353,11 +353,14 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		// Topological walk: an incoming-only child follows the selected archive
 		// copy of its parent, whereas a diverged shared child forks from itself
 		// («keep both»). Under «keep current» (BR-12b) the diverged shared
-		// child is skipped entirely — the user kept their branch — and only
-		// the branches only the backup has are imported. BR-12c: whether a
-		// diverged branch still BRINGS rows decides the kind — a divergence
-		// whose copy is already built again (liveTarget) is a no-op, never a
-		// conflict the policy must decide twice.
+		// child gets no COPY — the user kept their branch — and only the
+		// branches only the backup has are imported. BR-12c: whether a diverged
+		// branch still BRINGS rows decides the kind, and the copy's target is
+		// DETERMINISTIC (the chat id, the branch id, the parent, the family
+		// rows, the files) — so its presence in the current database, looked up
+		// whatever walk runs, decides; never whether THIS walk built it. A
+		// divergence whose copy stands already is a no-op, never a conflict the
+		// policy must decide twice.
 		let divergencesBringRows = false;
 		const children = Map.groupBy(backup.branches, (branch) => branch.parent_branch_id);
 		const queue = [...(children.get(null) ?? [])];
@@ -366,11 +369,26 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			queue.push(...(children.get(branch.id) ?? []));
 			const divergence = divergences.get(branch.id);
 			if (!divergence && current.byBranch.has(branch.id)) continue;
-			// «keep current» makes no divergence copy (BR-12b): no fork, no rows
-			// of it, no seeds. Branches only the backup has still arrive below —
-			// wherever they fork.
-			if (keepCurrent && divergence) continue;
 			const family = backup.byBranch.get(branch.id)!;
+			const parent = divergence ? branch.id : branch.parent_branch_id === null ? null : targets.get(branch.parent_branch_id) ?? branch.parent_branch_id;
+			const assets = new Set<string>();
+			for (const table of ["messages", "message_variants"]) for (const row of family.get(table) ?? []) {
+				for (const asset of attachmentIds(row.attachments_json, table) ?? []) assets.add(asset);
+			}
+			const files = [...assets].sort().map((asset) => [asset, assetDigests?.get(asset) ?? null]);
+			const digest = createHash("sha256").update(canonicalJsonString([id, branch.id, parent, [...family].map(([table, rows]) => [table, canonicalRows(rows)]), files])).digest("hex");
+			const target = `brnch-merge-v2-${digest}`;
+			// «keep current» makes no divergence copy (BR-12b): no fork, no rows
+			// of it, no seeds — but the KIND is the comparison's answer under
+			// every policy: the copy's target looked up in the current database
+			// decides whether the divergence still brings rows (not yet
+			// imported → a branch conflict under every policy; already
+			// imported → a no-op). Branches only the backup has still arrive
+			// below — wherever they fork.
+			if (keepCurrent && divergence) {
+				if (db.query("SELECT 1 FROM chat_branches WHERE id = ?").get(target) === null) divergencesBringRows = true;
+				continue;
+			}
 			if (divergence) {
 				const matchingLegacy = current.branches.flatMap((candidate) => {
 					if (!/^brnch-merge-[0-9a-f]{64}$/.test(candidate.id) || candidate.parent_branch_id !== branch.id ||
@@ -384,14 +402,6 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 					continue;
 				}
 			}
-			const parent = divergence ? branch.id : branch.parent_branch_id === null ? null : targets.get(branch.parent_branch_id) ?? branch.parent_branch_id;
-			const assets = new Set<string>();
-			for (const table of ["messages", "message_variants"]) for (const row of family.get(table) ?? []) {
-				for (const asset of attachmentIds(row.attachments_json, table) ?? []) assets.add(asset);
-			}
-			const files = [...assets].sort().map((asset) => [asset, assetDigests?.get(asset) ?? null]);
-			const digest = createHash("sha256").update(canonicalJsonString([id, branch.id, parent, [...family].map(([table, rows]) => [table, canonicalRows(rows)]), files])).digest("hex");
-			const target = `brnch-merge-v2-${digest}`;
 			const liveTarget = db.query<Branch & { chat_id: string }, [string]>("SELECT * FROM chat_branches WHERE id = ?").get(target);
 			const sourceAnchor = divergence?.anchor ?? branch.forked_from_message_id;
 			let anchor = divergence || sourceAnchor === null ? sourceAnchor : seeds.find((seed) => seed.table === "messages" && seed.source === sourceAnchor)?.target ?? sourceAnchor;
@@ -446,21 +456,35 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: true, chatWideConflict: chatWide } });
 			continue;
 		}
-		// ── BR-12c: the chat's kind, the planner's own answer. A divergence
-		// that still BRINGS rows (its copy is not built yet) is a branch
-		// changed on both sides — a conflict the policy decides; a chat-wide
-		// difference is likewise, and WHOLE: the ordinary entity path (a fresh
-		// whole-chat copy under «keep both», the narrowed replacement under
-		// «take from backup», nothing under «keep current») — the planner
-		// emits no plan for it, exactly as before this unit. Under «take from
-		// backup» a conflict chat consults no plan at all: the replacement
-		// brings every row. A divergence whose copies are all already imported
-		// brings nothing and is a NO-OP, never a conflict asked twice. Without
-		// any conflict, the plan answers for the chat: rows to bring →
-		// addition; nothing to bring → no-op.
+		// ── BR-12c: the chat's kind, the planner's own answer — the SAME
+		// answer under every policy (the rework): a divergence that still
+		// BRINGS rows — its deterministic copy target is not in the current
+		// database, whatever walk runs — is a branch changed on both sides, a
+		// conflict the policy decides; a divergence whose copies are all
+		// already imported brings nothing and is a NO-OP, never a conflict
+		// asked twice. Only the PLAN depends on the policy: a diverging chat
+		// keeps its plan under «keep both» and «keep current» (under «keep
+		// current» the reduced plan of BR-12b — the branches only the backup
+		// has — and arrives through the conflict-with-plan rule, labelled new,
+		// counted as added) and gets none under «take from backup», whose
+		// replacement consults no plan. A chat-wide difference is decided
+		// WHOLE: under «keep both» the ordinary whole-chat copy and under
+		// «take from backup» the narrowed replacement carry everything, so no
+		// plan for them; under «keep current» the user kept the chat's own
+		// row, and what the backup ADDS to the chat still arrives through the
+		// plan — the branches' new rows, never the chat's own row (the plan's
+		// rule: chat-wide metadata remains a SEPARATE conflict under the
+		// existing chat-level policy, and the mode's own description promises
+		// new things are added). Without any conflict, the plan answers for
+		// the chat: rows to bring → addition; nothing to bring → no-op.
 		const hasRows = [...ownedRowIds.values()].some((ids) => ids.length > 0);
 		if (chatWide) {
-			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: divergencesBringRows, chatWideConflict: true } });
+			plans.set(encodedKey, keepCurrent && hasRows
+				? {
+					kind: { kind: "conflict", branchConflict: divergencesBringRows, chatWideConflict: true },
+					plan: { forks, seeds, alreadyImported: false, ownedRowIds, swipeIndices },
+				}
+				: { kind: { kind: "conflict", branchConflict: divergencesBringRows, chatWideConflict: true } });
 			continue;
 		}
 		if (divergences.size > 0 && divergencesBringRows) {

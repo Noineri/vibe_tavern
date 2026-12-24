@@ -1,23 +1,39 @@
 /**
  * BR-12c's own pins — the ONE per-chat answer the branch planner's own
  * comparison produces (its kind: identical / no-op / addition / conflict with
- * a branch and a chat-wide scope), read from the analysis, and the engine's
- * agreement with it. The case the unit exists for: a chat the preview does
- * not flag is never replaced under "take from backup" when another conflict
- * in the same archive made the user choose that policy — the S5-plus-character
- * cell is the proof (the character is replaced, the chat's longer local tail
- * stays). The repeats pin that a second merge asks for nothing and writes
- * nothing for what the first already brought, under every policy.
+ * a branch and a chat-wide scope), read from the analysis AND from the engine
+ * (the same planner call under the run's policy), and the engine's agreement
+ * with it. The case the unit exists for: a chat the preview does not flag is
+ * never replaced under "take from backup" when another conflict in the same
+ * archive made the user choose that policy — the S5-plus-character cell is
+ * the proof (the character is replaced, the chat's longer local tail stays).
+ * The repeats pin that a second merge asks for nothing and writes nothing
+ * for what the first already brought, under every policy. The rework pins:
+ * the kind is the comparison's answer under EVERY policy (the engine's
+ * keep-current reading equals the analysis's — the copy's deterministic
+ * target decides, never the walk), and a chat-wide conflict still receives
+ * what the backup adds under "keep current" (the title stays, the branch's
+ * rows arrive).
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
 import { beforeAll, describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import {
 	applied,
+	baseMessages,
+	branch,
+	chatOf,
+	cleanIntegrity,
 	createMatrixFixture,
+	msgv,
 	readCell,
+	sel,
 	summarizeAnalysis,
+	unsel,
 	type BuiltScenario,
 	type CellAnalysis,
 	type MatrixFixture,
@@ -25,6 +41,15 @@ import {
 	type ScenarioId,
 	type SidePaths,
 } from "./fixtures/branch-merge-matrix-fixture.js";
+import { backupStagingRoot, STAGED_ARCHIVE_NAME } from "../src/domain/backup/upload-staging.js";
+import { validateStagedBackup } from "../src/domain/backup/backup-validator.js";
+import {
+	analyseStagedBackupForMerge,
+	collectClassifiedRoots,
+	readSchemaFacts,
+	removeTempCopyPaths,
+} from "../src/domain/backup/backup-merge-analysis.js";
+import { planChatBranchImports } from "../src/domain/backup/merge-chat-branches.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 
 /**
@@ -287,5 +312,213 @@ describe("BR-12c — the same archive a second time reads as nothing left to do"
 		const second = summarizeAnalysis(await fixture.analyse(cell, scenario.archivePath));
 		expect(first.chats).toEqual(IDENTICAL);
 		expect(second.chats).toEqual(IDENTICAL);
+	}, CELL_TIMEOUT_MS);
+});
+
+describe("BR-12c rework — the kind is the comparison's answer under every policy", () => {
+	let fixture: MatrixFixture;
+
+	beforeAll(async () => {
+		fixture = await createMatrixFixture();
+	}, SETUP_TIMEOUT_MS);
+
+	it("S11 under keep current: the ENGINE's kind equals the analysis's — a branch conflict", async () => {
+		const scenario: BuiltScenario = await fixture.buildScenario("S11");
+		const cell: SidePaths = await fixture.prepareCell(scenario.local, "kinds-engine-s11-keep-current");
+		// Stage, validate and analyse with the upgraded copy KEPT, so the
+		// planner the ENGINE calls under the run's policy reads the same
+		// attached shape the preview reads.
+		const stagingRoot = backupStagingRoot(cell.dir);
+		const uploadDir = join(stagingRoot, randomUUID());
+		await mkdir(uploadDir, { recursive: true });
+		const stagedArchive = join(uploadDir, STAGED_ARCHIVE_NAME);
+		await Bun.write(stagedArchive, Bun.file(scenario.archivePath));
+		const validated = await validateStagedBackup({
+			archivePath: stagedArchive,
+			stagingRoot,
+			dataDir: cell.dir,
+			readRunningMigrationJournal: async () => fixture.journal,
+		});
+		const gcRm = async (path: string): Promise<void> => {
+			Bun.gc(true);
+			await rm(path, { force: true });
+		};
+		const cappedDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 250)));
+		const { analysis, copyPath } = await analyseStagedBackupForMerge({
+			extractionDir: validated.extractionDir,
+			dbFile: validated.dbFile,
+			rootPrefix: validated.rootPrefix,
+			currentDbPath: cell.dbPath,
+			currentDataDir: cell.dir,
+			secretsIncluded: validated.preview.secretsIncluded,
+			keepCopy: true,
+			rm: gcRm,
+			delay: cappedDelay,
+		});
+		// The engine's own planner call, under the run's policy:
+		const db = new Database(cell.dbPath, { readonly: true });
+		let engineKind: unknown;
+		try {
+			db.exec(`ATTACH DATABASE '${copyPath!.replaceAll("'", "''")}' AS backup_side`);
+			const byTable = new Map(readSchemaFacts(db).map((f) => [f.table, f]));
+			const { classifiedRoots } = collectClassifiedRoots(db, byTable, validated.preview.secretsIncluded);
+			const assessments = planChatBranchImports(db, byTable, classifiedRoots, {}, undefined, "keep-current");
+			const chatsItem = classifiedRoots.find((work) => work.rule.root === "chats")?.classified.find((item) => item.classification !== "new");
+			engineKind = chatsItem === undefined ? undefined : assessments.get(chatsItem.encodedKey)?.kind;
+			db.exec("DETACH DATABASE backup_side");
+		} finally {
+			db.close();
+			await removeTempCopyPaths([`${copyPath}-wal`, `${copyPath}-shm`, copyPath!], { rm: gcRm, delay: cappedDelay });
+			Bun.gc(true);
+		}
+		// The divergence's copy is not in the current database — a branch
+		// conflict, under EVERY policy, decided by the copy's own target.
+		expect(engineKind).toEqual({ kind: "conflict", branchConflict: true, chatWideConflict: false });
+		// The preview answers the same chat the same way.
+		const summary = summarizeAnalysis(analysis);
+		expect(summary.chats).toEqual(BRANCH_CONFLICT);
+		expect(summary.asksPolicy).toBe(true);
+	}, CELL_TIMEOUT_MS);
+});
+
+describe("BR-12c rework — a chat-wide conflict still receives what the backup adds under keep current", () => {
+	let fixture: MatrixFixture;
+
+	beforeAll(async () => {
+		fixture = await createMatrixFixture();
+	}, SETUP_TIMEOUT_MS);
+
+	/** The S10 shape's incoming change plus a fork only the backup has. */
+	const renamedWithFork = async (stores: StoreContainer, ids: { readonly chatId: string; readonly u2: string }): Promise<void> => {
+		await stores.chats.updateTitle(ids.chatId, "Matrix chat renamed");
+		const branch = await stores.chats.forkBranch(ids.chatId, ids.u2, "incoming fork");
+		await addMessage(stores, ids.chatId, branch.id, "user", "user", "incoming fork message");
+	};
+
+	/** The S10 shape's incoming change plus two unused rerolls. */
+	const renamedWithRerolls = async (stores: StoreContainer, ids: { readonly chatId: string; readonly a2: string }): Promise<void> => {
+		await stores.chats.updateTitle(ids.chatId, "Matrix chat renamed");
+		await stores.messages.addVariant(ids.a2, "reroll one");
+		await stores.messages.addVariant(ids.a2, "reroll two");
+		await stores.messages.selectVariant(ids.a2, 0);
+	};
+
+	it("renamed + fork under keep current: the title stays and the fork arrives (added)", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithFork);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-fork-keep-current");
+		const analysis = summarizeAnalysis(await fixture.analyse(scenario.local, scenario.archivePath));
+		// The rename is a SEPARATE chat-level conflict; the fork is not
+		// swallowed by it — the analysis says chat-wide, not added.
+		expect(analysis.chats).toEqual({ new: 0, identical: 0, conflict: 1, added: 0, branchConflicts: 0, chatWideConflicts: 1 });
+		expect(analysis.asksPolicy).toBe(true);
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "keep-current");
+		expect(apply).toEqual(applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }));
+		const state = readCell(cell.dbPath);
+		expect(state.chats).toHaveLength(1);
+		// The user kept their title; the branch arrived beside the untouched
+		// root, anchored at the shared u2 with its materialized prefix.
+		expect(state.chats[0]?.title).toBe("Matrix chat");
+		expect(state.chats[0]?.branches.map((branch) => branch.label).sort()).toEqual(["Matrix chat", "incoming fork"]);
+		const fork = state.chats[0]?.branches.find((branch) => branch.label === "incoming fork");
+		expect(fork?.idKind).toBe("merge-copy");
+		expect(fork?.forkAnchor).toBe("u2");
+		expect(fork?.messages.map((message) => message.content)).toEqual(["u1", "a1", "u2", "incoming fork message"]);
+		expect(state.chats[0]?.branches.find((branch) => branch.label === "Matrix chat")?.messages.map((message) => message.content)).toEqual(["u1", "a1", "u2", "a2"]);
+	}, CELL_TIMEOUT_MS);
+
+	it("renamed + fork under keep both: the second chat carries the fork and the original does not", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithFork);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-fork-keep-both");
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "keep-both");
+		// No plan for a chat-wide conflict under this policy: the whole-chat
+		// copy carries everything, exactly as today.
+		expect(apply).toEqual(applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }));
+		expect(readCell(cell.dbPath)).toEqual({
+			chats: [
+				chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())]),
+				chatOf("Matrix chat renamed (imported)", "uuid", "Matrix chat renamed", "root", [
+					// The whole-chat copy re-ids the ROOT row (that is the
+					// policy's point); a family row whose id collides with
+					// nothing keeps the backup's own id.
+					branch("incoming fork", "store", "incoming fork", "root", "u2", [
+						...baseMessages().slice(0, 3),
+						{ content: "incoming fork message", variants: [{ content: "incoming fork message", selected: true }] },
+					]),
+					branch("root", "uuid", "Matrix chat", null, null, baseMessages()),
+				]),
+			],
+			integrity: cleanIntegrity(),
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("renamed + fork under take-backup: the chat is replaced, as today", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithFork);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-fork-take-backup");
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "take-backup");
+		expect(apply).toEqual(applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }));
+		expect(readCell(cell.dbPath)).toEqual({
+			chats: [
+				chatOf("Matrix chat renamed", "store", "Matrix chat renamed", "root", [
+					branch("incoming fork", "store", "incoming fork", "root", "u2", [
+						...baseMessages().slice(0, 3),
+						{ content: "incoming fork message", variants: [{ content: "incoming fork message", selected: true }] },
+					]),
+					branch("root", "store", "Matrix chat", null, null, baseMessages()),
+				]),
+			],
+			integrity: cleanIntegrity(),
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("renamed + rerolls under keep current: the rerolls arrive on their message and the title stays", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithRerolls);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-rerolls-keep-current");
+		const analysis = summarizeAnalysis(await fixture.analyse(scenario.local, scenario.archivePath));
+		expect(analysis.chats).toEqual({ new: 0, identical: 0, conflict: 1, added: 0, branchConflicts: 0, chatWideConflicts: 1 });
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "keep-current");
+		expect(apply).toEqual(applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }));
+		const state = readCell(cell.dbPath);
+		expect(state.chats).toHaveLength(1);
+		expect(state.chats[0]?.title).toBe("Matrix chat");
+		expect(state.chats[0]?.branches.map((branch) => branch.messages)).toEqual([
+			[...baseMessages().slice(0, 3), msgv("a2", [sel("a2"), unsel("reroll one"), unsel("reroll two")])],
+		]);
+	}, CELL_TIMEOUT_MS);
+
+	it("renamed + rerolls under keep both: the copy carries the rerolls and the original does not", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithRerolls);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-rerolls-keep-both");
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "keep-both");
+		expect(apply).toEqual(applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }));
+		expect(readCell(cell.dbPath)).toEqual({
+			chats: [
+				chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())]),
+				chatOf("Matrix chat renamed (imported)", "uuid", "Matrix chat renamed", "root", [
+					branch("root", "uuid", "Matrix chat", null, null, [
+						...baseMessages().slice(0, 3),
+						msgv("a2", [sel("a2"), unsel("reroll one"), unsel("reroll two")]),
+					]),
+				]),
+			],
+			integrity: cleanIntegrity(),
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("renamed + rerolls under take-backup: the chat is replaced, as today", async () => {
+		const scenario = await fixture.buildCustomScenario(unchangedLocal, renamedWithRerolls);
+		const cell = await fixture.prepareCell(scenario.local, "kinds-rename-rerolls-take-backup");
+		const apply = await fixture.applyCell(cell, scenario.archivePath, "take-backup");
+		expect(apply).toEqual(applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }));
+		expect(readCell(cell.dbPath)).toEqual({
+			chats: [
+				chatOf("Matrix chat renamed", "store", "Matrix chat renamed", "root", [
+					branch("root", "store", "Matrix chat", null, null, [
+						...baseMessages().slice(0, 3),
+						msgv("a2", [sel("a2"), unsel("reroll one"), unsel("reroll two")]),
+					]),
+				]),
+			],
+			integrity: cleanIntegrity(),
+		});
 	}, CELL_TIMEOUT_MS);
 });

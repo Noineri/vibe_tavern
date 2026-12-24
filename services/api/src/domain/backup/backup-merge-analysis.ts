@@ -346,8 +346,10 @@ const BOOKKEEPING_COLUMNS: ReadonlySet<string> = new Set(["created_at", "updated
 export const BACKUP_SCHEMA = "backup_side";
 
 /** Reserved alias prefix for a diff row's entity-key columns; no schema
- *  column carries it. */
-const ENTITY_KEY_PREFIX = "__merge_key_";
+ *  column carries it. Exported for merge-analysis-diff.ts, whose statements
+ *  project and read the same aliases (the comparison statements themselves
+ *  moved there — the same recorded cap remedy as merge-analysis-temp-copy.ts). */
+export const ENTITY_KEY_PREFIX = "__merge_key_";
 
 /** Identifier quoting — every name comes from PRAGMA facts, never user input.
  *  Shared with the merge engine (BR-8), which builds statements from the same
@@ -415,78 +417,12 @@ export function cascadeChains(
 	return chains;
 }
 
-/** A diff row's entity key: the key columns' values as a JSON array (column
- *  order fixed by the statement, so both sides encode identically). */
-function keyOf(row: Record<string, unknown>, keyCount: number): string {
-	const values: unknown[] = [];
-	for (let index = 0; index < keyCount; index += 1) {
-		values.push(row[`${ENTITY_KEY_PREFIX}${index}`]);
-	}
-	return JSON.stringify(values);
-}
-
-function entityKeys(db: Database, statement: string, keyCount: number): Set<string> {
-	const rows = db.query(statement).all() as Record<string, unknown>[];
-	return new Set(rows.map((row) => keyOf(row, keyCount)));
-}
-
-function collectEntityKeys(db: Database, statement: string, into: Set<string>, keyCount: number): void {
-	const rows = db.query(statement).all() as Record<string, unknown>[];
-	for (const row of rows) into.add(keyOf(row, keyCount));
-}
-
-/**
- * A diff statement's outer selection: the key columns, aliased for the JS
- * key encoding. Each side projection sits in its own FROM-clause subselect
- * and each direction's DIFFERENCE in another one — compound operands are
- * never parenthesized directly (older SQLite builds reject that), so the
- * UNION joins the two DIFFERENCES, not the projections.
- */
-function diffStatement(outerKeys: string, projection: (schema: string) => string): string {
-	const difference = (left: string, right: string): string =>
-		`SELECT * FROM ( SELECT * FROM (${left}) EXCEPT SELECT * FROM (${right}) )`;
-	return [
-		`SELECT DISTINCT ${outerKeys} FROM (`,
-		`  ${difference(projection(BACKUP_SCHEMA), projection("main"))}`,
-		`  UNION`,
-		`  ${difference(projection("main"), projection(BACKUP_SCHEMA))}`,
-		`)`,
-	].join("\n");
-}
-
-/** The root table's own diff: compared tuples projected from each side. */
-function rootDiffStatement(table: string, compared: readonly string[], keyColumns: readonly string[]): string {
-	const projection = (schema: string): string => `SELECT ${compared.map(q).join(", ")} FROM ${q(schema)}.${q(table)}`;
-	const outerKeys = keyColumns.map((column, index) => `${q(column)} AS ${q(`${ENTITY_KEY_PREFIX}${index}`)}`).join(", ");
-	return diffStatement(outerKeys, projection);
-}
-
-/**
- * An owned table's per-side projection through one attribution chain: the
- * table's compared columns plus the root entity's key columns, joined up
- * the chain (the same joins ON DELETE CASCADE would follow). Rows with a
- * NULL owner join to nothing and are unattributable — the cascade parents
- * are NOT NULL, an orphan row has no entity to flag.
- */
-function ownedProjection(schema: string, table: string, compared: readonly string[], hops: readonly CascadeHop[], keyColumns: readonly string[]): string {
-	const columns = compared.map((column) => `${q("merge_t")}.${q(column)}`).join(", ");
-	let from = `FROM ${q(schema)}.${q(table)} AS ${q("merge_t")}`;
-	hops.forEach((hop, index) => {
-		const alias = `merge_j${index + 1}`;
-		const child = index === 0 ? q("merge_t") : q(`merge_j${index}`);
-		from += ` JOIN ${q(schema)}.${q(hop.parentTable)} AS ${q(alias)} ON ${child}.${q(hop.childColumn)} = ${q(alias)}.${q(hop.parentColumn)}`;
-	});
-	const rootAlias = `merge_j${hops.length}`;
-	const entity = keyColumns.map((column, index) => `${q(rootAlias)}.${q(column)} AS ${q(`${ENTITY_KEY_PREFIX}${index}`)}`).join(", ");
-	return `SELECT ${columns}, ${entity} ${from}`;
-}
-
-/** The owned table's diff statement over one chain. */
-function ownedDiffStatement(table: string, compared: readonly string[], hops: readonly CascadeHop[], keyColumns: readonly string[]): string {
-	const projection = (schema: string): string => ownedProjection(schema, table, compared, hops, keyColumns);
-	const outerKeys = keyColumns.map((_, index) => `${q(`${ENTITY_KEY_PREFIX}${index}`)}`).join(", ");
-	return diffStatement(outerKeys, projection);
-}
+// The comparison's diff statements (the two sides' EXCEPT/UNION projections
+// and the encoded entity keys read from them) moved VERBATIM to
+// merge-analysis-diff.ts when BR-12c's chats counting pushed this file over
+// its arch-gate cap — the same extraction remedy as
+// merge-analysis-temp-copy.ts before it.
+import { collectEntityKeys, entityKeys, ownedDiffStatement, rootDiffStatement } from "./merge-analysis-diff.js";
 
 /**
  * The entity key columns of one root: the single-column primary key, else the
@@ -613,6 +549,42 @@ function analyseRoot(
 	};
 }
 
+/**
+ * The flagged-based classification the branch classifier consumes (BR-12c):
+ * the content roots minus `assets`, each backup entity classified from the
+ * SAME `collectRootEntitySets` the counts read — new (only in the backup),
+ * identical, or conflict (a differing family row, or a portrait-file
+ * conflict when the facts say so). One derivation for the analysis's counts
+ * and for the planner call; the engine's own phase-A loop keeps its
+ * media/version extras beside this shape. Exported for the tests, which read
+ * the engine's planner input directly.
+ */
+export function collectClassifiedRoots(
+	db: Database,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	secretsIncluded: boolean,
+	portraitFacts?: MergePortraitFacts,
+): { classifiedRoots: ClassifiedRootWork[]; setsByRoot: ReadonlyMap<string, RootEntitySets> } {
+	const classifiedRoots: ClassifiedRootWork[] = [];
+	const setsByRoot = new Map<string, RootEntitySets>();
+	for (const rule of ROOT_ENTITIES) {
+		if (rule.class !== "content") continue;
+		if (rule.root === "assets") continue;
+		const rootFacts = byTable.get(rule.root);
+		if (rootFacts === undefined) continue;
+		const sets = collectRootEntitySets(db, rule, byTable, secretsIncluded);
+		setsByRoot.set(rule.root, sets);
+		const mediaConflicts = portraitFacts?.conflicts.get(rule.root);
+		const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
+		const classified = [...sets.backupIds].map((encodedKey) => ({
+			classification: !sets.currentIds.has(encodedKey) ? ("new" as const) : isConflict(encodedKey) ? ("conflict" as const) : ("identical" as const),
+			encodedKey,
+		}));
+		classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
+	}
+	return { classifiedRoots, setsByRoot };
+}
+
 /** The whole analysis over one open connection with the copy attached. */
 function compareAgainstCurrent(db: Database, secretsIncluded: boolean, portraitFacts: MergePortraitFacts): MergeAnalysis {
 	const facts = readSchemaFacts(db);
@@ -627,23 +599,7 @@ function compareAgainstCurrent(db: Database, secretsIncluded: boolean, portraitF
 	// comparison and reads as a CONFLICT here while the apply may call it an
 	// addition — the safe direction (the preview asks, the apply adds without
 	// a conflict, nothing is lost).
-	const classifiedRoots: ClassifiedRootWork[] = [];
-	const setsByRoot = new Map<string, RootEntitySets>();
-	for (const rule of ROOT_ENTITIES) {
-		if (rule.class !== "content") continue;
-		if (rule.root === "assets") continue;
-		const rootFacts = byTable.get(rule.root);
-		if (rootFacts === undefined) continue;
-		const sets = collectRootEntitySets(db, rule, byTable, secretsIncluded);
-		setsByRoot.set(rule.root, sets);
-		const mediaConflicts = portraitFacts.conflicts.get(rule.root);
-		const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
-		const classified = [...sets.backupIds].map((encodedKey) => ({
-			classification: !sets.currentIds.has(encodedKey) ? ("new" as const) : isConflict(encodedKey) ? ("conflict" as const) : ("identical" as const),
-			encodedKey,
-		}));
-		classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
-	}
+	const { classifiedRoots, setsByRoot } = collectClassifiedRoots(db, byTable, secretsIncluded, portraitFacts);
 	const chatAssessments = planChatBranchImports(db, byTable, classifiedRoots, {});
 	const analysis: Record<string, MergeEntityCounts> = {};
 	for (const rule of ROOT_ENTITIES) {

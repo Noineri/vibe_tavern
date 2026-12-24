@@ -369,7 +369,9 @@ describe("a legacy zip whose log holds a committed transaction (the review's fix
 
 		expect(result.preview.entityCounts.chats).toBe(2);
 		expect(result.preview.mergeAnalysis).toBeDefined();
-		expect(result.preview.mergeAnalysis?.chats).toEqual({ new: 2, identical: 0, conflict: 0 });
+		// BR-12c: the chats entry always carries the kind fields (zeros here —
+		// both chats are new); the analysis sees the same folded data.
+		expect(result.preview.mergeAnalysis?.chats).toEqual({ new: 2, identical: 0, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 		expect(result.preview.mergeAnalysis?.characters).toEqual({ new: 1, identical: 0, conflict: 0 });
 	});
 });
