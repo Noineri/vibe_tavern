@@ -92,10 +92,12 @@
  * whose family FOREIGN KEY points at a row that will not exist in the merged
  * database skips WHOLE (root row and family together — a review round bound
  * to a skipped thread skips with it): the row describes something the merged
- * install does not have (under keep-current a conflicting chat does not
- * arrive, so a copilot thread bound to a branch only the backup's version
- * has would otherwise refuse the WHOLE merge at COMMIT), and losing it
- * without a trace is not acceptable. Arrivals that depend only on EACH OTHER
+ * install does not have (under keep-current a conflicting chat whose branch
+ * plan brings nothing does not arrive, so a copilot thread bound to a branch
+ * only the backup's version has would otherwise refuse the WHOLE merge at
+ * COMMIT; a branch the planner DID plan arrives, and the hangers on it
+ * resolve through the owners index), and losing it without a trace is not
+ * acceptable. Arrivals that depend only on EACH OTHER
  * — a dependency cycle (two new chats whose experience configs name each
  * other as the RP-context source) — are not stuck undecided: they import
  * together (RV-7), and a genuine missing dependency still skips THROUGH a
@@ -164,7 +166,6 @@ import {
 	type MergeSchemaFacts,
 } from "./backup-merge-analysis.js";
 import {
-	arrivalsFor,
 	buildSiteIndex,
 	collectArrivingFileReferences,
 	decodeKey,
@@ -179,6 +180,7 @@ import {
 	type MergeKeyValue,
 	type RootWork,
 } from "./merge-apply-statements.js";
+import { buildRootArrivals } from "./merge-apply-arrivals.js";
 import { insertEntityFamily } from "./merge-apply-insert.js";
 import type { MergeApplyResult, MergeMediaAssetEntry, MergeMediaEntityEntry } from "./merge-apply-result.js";
 import {
@@ -193,7 +195,7 @@ import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, 
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 import { applyCharacterVersions, planCharacterVersions } from "./merge-character-versions.js";
 import type { MergePortraitFacts } from "./merge-portrait-facts.js";
-import { planChatBranchImports } from "./merge-chat-branches.js";
+import { planChatBranchImports, type ChatBranchImport } from "./merge-chat-branches.js";
 import { planSwipeTraces } from "./merge-chat-swipes.js";
 import { readChatAssetIds } from "./merge-chat-asset-refs.js";
 import { applyTakeBackupDeletes } from "./merge-chat-branch-keep.js";
@@ -391,7 +393,12 @@ export async function applyMergePolicies(
 			// THE APPLY ONLY, transitively; for «take from backup» the same
 			// simulation captures the rows the replacement will cascade-remove
 			// (the traces-omitted write-back's capture and the lost count).
-			const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests) : new Map<string, never>();
+			// The branch planner runs under «keep both» AND «keep current»
+			// (BR-12b): ONE planner, and under «keep current» it plans no
+			// divergence copy — only the branches only the backup has and the
+			// retained swipes. «Take from backup» needs no plan: the
+			// replacement brings every row.
+			const branchImports = input.conflictPolicy === "take-backup" ? new Map<string, ChatBranchImport>() : planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests, input.conflictPolicy);
 			const swipeTraces = planSwipeTraces(db, new Map(input.tracesIncluded ? [...branchImports.values()].flatMap((plan) => plan.seeds
 				.filter((seed) => seed.table === "message_variants" && seed.target.startsWith("merge-swipe-")).map((seed) => [seed.source, seed.target] as const)) : []));
 			const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
@@ -402,26 +409,7 @@ export async function applyMergePolicies(
 				}),
 			});
 			const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
-			const roots: RootWork[] = classifiedRoots.map((work) => {
-				const wanted = new Set<string>(arrivalsFor(input.conflictPolicy));
-				const arrivals: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[] = [];
-				for (const item of work.classified) {
-					if (work.rule.root === "chats" && branchImports.get(item.encodedKey)?.alreadyImported) continue;
-					const trace = work.rule.root === "prompt_traces" ? swipeTraces.get(String(decodeKey(item.encodedKey)[0])) : undefined;
-					if (trace) {
-						if (!trace.present) arrivals.push({ classification: item.classification === "conflict" ? "conflict" : "new", encodedKey: item.encodedKey });
-						continue;
-					}
-					if (item.classification !== "identical" && wanted.has(item.classification)) {
-						arrivals.push({ classification: item.classification, encodedKey: item.encodedKey });
-					}
-				}
-				for (const encodedKey of dependentPlan.promotedByRoot.get(work.rule.root) ?? []) {
-					if (work.rule.root === "prompt_traces" && swipeTraces.has(String(decodeKey(encodedKey)[0]))) continue;
-					arrivals.push({ classification: "promoted", encodedKey });
-				}
-				return { rule: work.rule, keyColumns: work.keyColumns, arrivals };
-			});
+			const roots: RootWork[] = buildRootArrivals({ classifiedRoots, branchImports, swipeTraces, promotedByRoot: dependentPlan.promotedByRoot, policy: input.conflictPolicy });
 
 			// ── Phase B (writes): deferred FKs — arriving rows may reference
 			// entities inserted later in the pass, and any missed rewrite
@@ -649,7 +637,7 @@ export async function applyMergePolicies(
 					skippedRows[table] = (skippedRows[table] ?? 0) + count;
 				}
 				for (const fork of branchImport?.forks ?? []) db.query("UPDATE chat_branches SET parent_branch_id = ?, forked_from_message_id = ? WHERE id = ?")
-					.run(fork.source, fork.anchor, fork.target);
+					.run(fork.parent, fork.anchor, fork.target);
 				// A «take from backup» conflict's ROOT row was UPDATEd in place
 				// (B1) — it never passes the insert above, so its JSON fix-up
 				// runs through its unchanged key (see rewriteJsonForRootRow).

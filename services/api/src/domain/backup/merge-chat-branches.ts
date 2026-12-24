@@ -7,12 +7,18 @@ import type { ClassifiedRootWork } from "./merge-apply-dependents.js";
 import type { AssetFileFact } from "./backup-merge-apply.js";
 import { attachmentIds } from "./merge-chat-asset-refs.js";
 import type { RootEntityRule } from "./backup-inventory.js";
+import type { MergeConflictPolicy } from "./merge-file-plan.js";
 import { compareSwipes, type Swipe } from "./merge-chat-swipes.js";
 
 type Row = Record<string, unknown>;
 type Branch = { id: string; parent_branch_id: string | null; forked_from_message_id: string | null };
 export type ChatBranchImport = {
-	readonly forks: readonly { source: string; target: string; anchor: string }[];
+	/** Copies the engine re-points AFTER the insert (the arriving row's own
+	 *  pointer values still name the backup's ids): a divergence copy's
+	 *  `parent` is the branch itself; a «keep current» import re-anchored at
+	 *  the parent's last common message (BR-12b) carries the original parent.
+	 *  Only the pointer moves, never a message. */
+	readonly forks: readonly { source: string; target: string; anchor: string; parent: string }[];
 	readonly seeds: readonly { table: string; source: string; target: string }[];
 	readonly alreadyImported: boolean;
 	readonly ownedRowIds: ReadonlyMap<string, readonly string[]>;
@@ -112,8 +118,21 @@ function validTree(side: NonNullable<ReturnType<typeof branchFamilies>>, root: s
 	});
 }
 
-/** ChatStore branches materialize their entire history, including a private prefix. */
-export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>, assetDigests?: ReadonlyMap<string, string>): Map<string, ChatBranchImport> {
+/** ChatStore branches materialize their entire history, including a private prefix.
+ *
+ * One planner for «keep both» AND «keep current» (BR-12b — never a second
+ * planner and never a filter over the «keep both» answer). The policy changes
+ * only the walk: under «keep current» a shared branch that diverged gets no
+ * copy (the user kept their branch — a copy of it would be the other policy's
+ * result arriving unasked), while a branch only the backup has still arrives
+ * WHEREVER it forks — anchored where the backup has it when the anchor will
+ * exist in the merged chat, and re-anchored at the parent's last common
+ * message when the anchor lies in a divergent tail that does not arrive
+ * (the plan's own "Missing branch" scenario: a self-contained history can
+ * stand as a separate branch of the same chat without a dangling fork
+ * anchor). Under «keep both» the walk reads exactly as it always has. */
+export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>, assetDigests?: ReadonlyMap<string, string>, policy: MergeConflictPolicy = "keep-both"): Map<string, ChatBranchImport> {
+	const keepCurrent = policy === "keep-current";
 	const plans = new Map<string, ChatBranchImport>();
 	const work = roots.find(({ rule }) => rule.root === "chats");
 	if (work === undefined) return plans;
@@ -182,10 +201,17 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 				prefix.add(message.id);
 			}
 			const historyEqual = prefix.size === a.length && prefix.size === b.length;
+			// BR-12b: a backup branch that stops early is an EQUAL history when
+			// every one of ITS messages matched — its history is a strict prefix
+			// of the current one's. Nothing of the current side is ever
+			// truncated and nothing of the backup's is lost (every backup
+			// message already stands on the current side); the caller treats it
+			// by the same rules as historyEqual.
+			const backupPrefix = prefix.size === b.length;
 			// A later divergent turn can depend on the response visible at the
 			// first changed selection. The fork gets the whole archive history.
 			const anchors = !historyEqual && firstSwitchedResponse !== undefined ? new Set([...prefix].slice(0, Math.max(1, firstSwitchedResponse))) : prefix;
-			return { prefix: anchors, historyEqual, live, incoming, swipes };
+			return { prefix: anchors, historyEqual, backupPrefix, live, incoming, swipes };
 		};
 		if (existing) {
 			if (existing.chat_id === id && shared(existing.parent_branch_id)?.prefix.has(existing.forked_from_message_id)) {
@@ -201,8 +227,16 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			const comparison = shared(branch.id);
 			if (!liveBranch || !comparison) continue;
 			if (liveBranch.parent_branch_id !== branch.parent_branch_id || liveBranch.forked_from_message_id !== branch.forked_from_message_id) { compatible = false; break; }
-			const { prefix, historyEqual, live, incoming, swipes } = comparison;
-			if (historyEqual && [...incoming].every(([table, rows]) => table === "messages" || table === "message_variants" || canonicalRows(rows) === canonicalRows(live.get(table) ?? []))) {
+			const { prefix, historyEqual, backupPrefix, live, incoming, swipes } = comparison;
+			// BR-12b: a shorter backup branch is an equal history. Its new
+			// unused rerolls are retained swipes on their message, and it is a
+			// divergence only when its OTHER owned rows differ — by the same
+			// condition an equal history has today (the whole chat then falls
+			// to the policy's whole-chat decision). The copy that carries
+			// nothing new is not made: a summary or a variant state that exists
+			// only in the backup is data the current side lacks, and there
+			// today's copy stays.
+			if ((historyEqual || backupPrefix) && [...incoming].every(([table, rows]) => table === "messages" || table === "message_variants" || canonicalRows(rows) === canonicalRows(live.get(table) ?? []))) {
 				retainedSwipes.push(...swipes);
 				continue;
 			}
@@ -219,7 +253,7 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 				(branch.forked_from_message_id === null || !parent.prefix.has(branch.forked_from_message_id));
 		})) continue;
 		const ownedRowIds = new Map<string, string[]>(work.rule.owns.map((table) => [table, []]));
-		const forks: { source: string; target: string; anchor: string }[] = [];
+		const forks: { source: string; target: string; anchor: string; parent: string }[] = [];
 		const seeds: { table: string; source: string; target: string }[] = [];
 		const swipeIndices = new Map<string, number>();
 		for (const { source, target, index } of retainedSwipes) {
@@ -233,7 +267,10 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		if (!compatible) continue;
 		const targets = new Map<string, string>();
 		// Topological walk: an incoming-only child follows the selected archive
-		// copy of its parent, whereas a diverged shared child forks from itself.
+		// copy of its parent, whereas a diverged shared child forks from itself
+		// («keep both»). Under «keep current» (BR-12b) the diverged shared
+		// child is skipped entirely — the user kept their branch — and only
+		// the branches only the backup has are imported.
 		const children = Map.groupBy(backup.branches, (branch) => branch.parent_branch_id);
 		const queue = [...(children.get(null) ?? [])];
 		for (let index = 0; index < queue.length; index++) {
@@ -241,6 +278,10 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			queue.push(...(children.get(branch.id) ?? []));
 			const divergence = divergences.get(branch.id);
 			if (!divergence && current.byBranch.has(branch.id)) continue;
+			// «keep current» makes no divergence copy (BR-12b): no fork, no rows
+			// of it, no seeds. Branches only the backup has still arrive below —
+			// wherever they fork.
+			if (keepCurrent && divergence) continue;
 			const family = backup.byBranch.get(branch.id)!;
 			if (divergence) {
 				const matchingLegacy = current.branches.flatMap((candidate) => {
@@ -265,7 +306,33 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			const target = `brnch-merge-v2-${digest}`;
 			const liveTarget = db.query<Branch & { chat_id: string }, [string]>("SELECT * FROM chat_branches WHERE id = ?").get(target);
 			const sourceAnchor = divergence?.anchor ?? branch.forked_from_message_id;
-			const anchor = divergence || sourceAnchor === null ? sourceAnchor : seeds.find((seed) => seed.table === "messages" && seed.source === sourceAnchor)?.target ?? sourceAnchor;
+			let anchor = divergence || sourceAnchor === null ? sourceAnchor : seeds.find((seed) => seed.table === "messages" && seed.source === sourceAnchor)?.target ?? sourceAnchor;
+			// «keep current» (BR-12b): an incoming-only branch whose fork anchor
+			// lies in a parent's divergent tail — a message the merged chat
+			// will not have under this policy — STILL arrives, re-anchored at
+			// the parent's last common message (the divergence's prefix): a
+			// branch materializes its whole history, so the imported copy
+			// carries the backup's tail and its own messages inside it and
+			// nothing of the current side changes; only the pointer moves,
+			// never a message, and never a dangling anchor. Its parent stays
+			// the original branch (the current one, or the imported copy —
+			// `parent` above), never a divergence copy; its children follow the
+			// imported copy (their anchors map through the seeds). Without a
+			// common message to anchor on the chat is declined.
+			let reanchorTo: { parent: string; anchor: string } | undefined;
+			if (keepCurrent && !divergence && sourceAnchor !== null && branch.parent_branch_id !== null) {
+				const parentId = branch.parent_branch_id;
+				const parentImported = targets.has(parentId);
+				const anchorWillExist = parentImported
+					? seeds.some((seed) => seed.table === "messages" && seed.source === sourceAnchor)
+					: current.byBranch.get(parentId)?.get("messages")?.some((row) => row.id === sourceAnchor) === true;
+				if (!anchorWillExist) {
+					const fallback = divergences.get(parentId)?.anchor;
+					if (fallback === undefined) { compatible = false; break; }
+					anchor = fallback;
+					reanchorTo = { parent: parentId, anchor: fallback };
+				}
+			}
 			if (liveTarget && (liveTarget.chat_id !== id || liveTarget.parent_branch_id !== parent ||
 				(divergence ? liveTarget.forked_from_message_id === null || !divergence.prefix.has(liveTarget.forked_from_message_id) : liveTarget.forked_from_message_id !== anchor))) { compatible = false; break; }
 			targets.set(branch.id, target);
@@ -278,7 +345,13 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 				if (!liveTarget) ownedRowIds.get(table)?.push(row.id);
 			}
 			if (!compatible) break;
-			if (!liveTarget && divergence) forks.push({ source: branch.id, target, anchor: divergence.anchor });
+			// The pointer fix-ups the engine runs after the insert (the arriving
+			// row's own values still name the backup's ids): a divergence copy
+			// is parented on the branch itself; a «keep current» import whose
+			// anchor lay in a divergent tail is re-anchored at the parent's last
+			// common message (BR-12b).
+			if (!liveTarget && divergence) forks.push({ source: branch.id, target, anchor: divergence.anchor, parent: branch.id });
+			else if (!liveTarget && reanchorTo !== undefined) forks.push({ source: branch.id, target, anchor: reanchorTo.anchor, parent: reanchorTo.parent });
 		}
 		if (compatible) plans.set(encodedKey, { forks, seeds, alreadyImported: ![...ownedRowIds.values()].some((ids) => ids.length > 0), ownedRowIds, swipeIndices });
 	}

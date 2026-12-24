@@ -3,11 +3,12 @@
  * archive applied TWICE IN A ROW on ONE copy of the current side, for the
  * S2, S4, S6, S7 and S11 fixtures, each under all three conflict policies.
  * Each cell records, per apply, its own preceding analysis, the apply's
- * answer and the merged state. Characterization only: these pins photograph
- * TODAY's engine. The second apply's analysis stays a conflict under
- * keep-current and keep-both (the row-level diff cannot see the recognition
- * the engine does at apply time) — pinned as it ran; the fix is another
- * unit's, and it rewrites these pins with its change.
+ * answer and the merged state. The second apply's analysis stays a conflict
+ * under keep-current and keep-both (the row-level diff cannot see the
+ * recognition the engine does at apply time) — pinned as it ran. Since
+ * BR-12b the keep-current cells import on the FIRST apply (the branches only
+ * the backup have, and the rerolls) and add nothing on the second — BR-12b
+ * rewrote those cells.
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -62,14 +63,24 @@ describe("branch merge matrix — repeat import (S13)", () => {
 
 	// ─── S13 over S2 (the incoming-only branch) ─────────────────────────────
 
-	it("S13 S2 under keep-current applies nothing twice, the conflict stays", async () => {
+	it("S13 S2 under keep-current imports the fork once, then recognizes its own import and applies nothing", async () => {
 		const repeat = await cell("S2", "keep-current");
 		const state = {
-			chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+			chats: [
+				chatOf("Matrix chat", "store", "Matrix chat", "root", [
+					branch("incoming fork (imported)", "merge-copy", "incoming fork", "root", "u2", [
+						...baseMessages().slice(0, 3),
+						{ content: "incoming fork message", variants: [{ content: "incoming fork message", selected: true }] },
+					]),
+					branch("root", "store", "Matrix chat", null, null, baseMessages()),
+				]),
+			],
 			integrity: cleanIntegrity(),
 		};
 		expect(repeat).toEqual({
-			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
+			// BR-12b: the first apply imports the incoming-only fork (ADDED), the
+			// second recognizes its own import — nothing arrives twice.
+			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }), state),
 			second: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
 		});
 	}, CELL_TIMEOUT_MS);
@@ -221,14 +232,26 @@ describe("branch merge matrix — repeat import (S13)", () => {
 
 	// ─── S13 over S7 (rerolls only) ─────────────────────────────────────────
 
-	it("S13 S7 under keep-current applies nothing twice, the conflict stays", async () => {
+	it("S13 S7 under keep-current imports the rerolls once, then recognizes them and applies nothing", async () => {
 		const repeat = await cell("S7", "keep-current");
 		const state = {
-			chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+			chats: [
+				chatOf("Matrix chat", "store", "Matrix chat", "root", [
+					branch("root", "store", "Matrix chat", null, null, [
+						...baseMessages().slice(0, 3),
+						msgv("a2", [sel("a2"), unsel("reroll one"), unsel("reroll two")]),
+					]),
+				]),
+			],
 			integrity: cleanIntegrity(),
 		};
 		expect(repeat).toEqual({
-			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
+			// BR-12b: the retained-swipes import runs under keep-current — the
+			// rerolls arrive re-id'd to content-hashed merge-swipe-* ids on the
+			// first apply (ADDED), and the second apply recognizes its own
+			// import (the analysis still flags the chat) — nothing arrives
+			// twice.
+			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }), state),
 			second: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
 		});
 	}, CELL_TIMEOUT_MS);
@@ -278,14 +301,27 @@ describe("branch merge matrix — repeat import (S13)", () => {
 
 	// ─── S13 over S11 (the incoming tail with a nested fork) ────────────────
 
-	it("S13 S11 under keep-current applies nothing twice, the conflict stays", async () => {
+	it("S13 S11 under keep-current imports the re-anchored fork once, then applies nothing", async () => {
 		const repeat = await cell("S11", "keep-current");
 		const state = {
-			chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+			chats: [
+				chatOf("Matrix chat", "store", "Matrix chat", "root", [
+					branch("incoming child (imported)", "merge-copy", "incoming child", "root", "a2", [
+						...baseMessages(),
+						msg("incoming u3"),
+						msg("incoming a3"),
+						msg("incoming child message"),
+					]),
+					branch("root", "store", "Matrix chat", null, null, baseMessages()),
+				]),
+			],
 			integrity: cleanIntegrity(),
 		};
 		expect(repeat).toEqual({
-			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
+			// BR-12b: the first apply imports the nested fork re-anchored at the
+			// root's last common message (ADDED); the second apply recognizes
+			// its own import — nothing arrives twice, the state stands.
+			first: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }), state),
 			second: half(analysisOf({ new: 0, identical: 0, conflict: 1 }, true), applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }), state),
 		});
 	}, CELL_TIMEOUT_MS);

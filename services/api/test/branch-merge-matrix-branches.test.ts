@@ -3,8 +3,9 @@
  * branch, S3 local-only branch, S10 chat-wide rename), each under all three
  * conflict policies. The pins photograph the engine as it runs: since BR-12a
  * "take from backup" keeps every branch only the current side has (S3 — the
- * unit that made the change rewrote the cell), while "keep current" still
- * brings nothing of a conflicting chat (another unit's to change).
+ * unit that made the change rewrote the cell), and since BR-12b "keep
+ * current" imports the branches only the backup has into the same chat
+ * (S2 — BR-12b rewrote the cell).
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -79,14 +80,24 @@ describe("branch merge matrix — branches (S1, S2, S3, S10)", () => {
 		});
 	}, CELL_TIMEOUT_MS);
 
-	it("S2 under keep-current loses the incoming-only branch", async () => {
+	it("S2 under keep-current imports the incoming-only branch into the same chat", async () => {
 		expect(await cell("S2", "keep-current")).toEqual({
 			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			// A conflicting chat brings nothing under keep-current — the whole
-			// incoming branch (fork and its message) never arrives.
-			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			// BR-12b: the incoming-only fork joins the SAME chat as a merge-copy
+			// branch anchored at the shared u2, with its materialized private
+			// prefix (u1/a1/u2 copies). The chat counts ADDED ("added: 1") —
+			// never "kept both", the other policy's word for its re-id'd copy.
+			apply: applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }),
 			state: {
-				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("incoming fork (imported)", "merge-copy", "incoming fork", "root", "u2", [
+							...baseMessages().slice(0, 3),
+							{ content: "incoming fork message", variants: [{ content: "incoming fork message", selected: true }] },
+						]),
+						branch("root", "store", "Matrix chat", null, null, baseMessages()),
+					]),
+				],
 				integrity: cleanIntegrity(),
 			},
 		});

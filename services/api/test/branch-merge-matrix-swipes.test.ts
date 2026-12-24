@@ -1,10 +1,10 @@
 /**
  * The BR-12 merge matrix — the SWIPE cells (S7 rerolls only with the
  * selection kept, S8 another selected reply then play), each under all three
- * conflict policies. Characterization only: these pins photograph TODAY's
- * engine. S8 under "take from backup" takes the local play AND the local
- * selection with the replacement — pinned as it ran and named as a loss; the
- * fix is another unit's, and it rewrites these pins with its change.
+ * conflict policies. S8 under "take from backup" takes the local play AND the
+ * local selection with the replacement — pinned as it ran and named as a
+ * loss; the fix is another unit's. Since BR-12b the retained-swipes path also
+ * runs under "keep current" (S7 — BR-12b rewrote that cell).
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -50,12 +50,23 @@ describe("branch merge matrix — swipes (S7, S8)", () => {
 	/** Run one cell and pin it with ONE literal. */
 	const cell = (id: ScenarioId, policy: MergePolicy) => runCell(fixture, scenarios[id]!, policy, `${id.toLowerCase()}-${policy}`);
 
-	it("S7 under keep-current loses the incoming rerolls", async () => {
+	it("S7 under keep-current imports the incoming rerolls with the selection kept", async () => {
 		expect(await cell("S7", "keep-current")).toEqual({
 			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			// BR-12b: the retained-swipes path runs under keep-current too — the
+			// incoming rerolls join the CURRENT a2 as unselected swipes and the
+			// selection stays on the original. The chat counts ADDED
+			// ("added: 1"), never "kept both".
+			apply: applied("keep-current", { inserted: 1, overwritten: 0, keptBoth: 0 }),
 			state: {
-				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [
+							...baseMessages().slice(0, 3),
+							msgv("a2", [sel("a2"), unsel("reroll one"), unsel("reroll two")]),
+						]),
+					]),
+				],
 				integrity: cleanIntegrity(),
 			},
 		});

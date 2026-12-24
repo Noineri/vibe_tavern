@@ -47,8 +47,12 @@
  *   those row ids, extended by every promoted entity's own rows as the
  *   fixpoint promotes it (a review round bound to an identical-but-promoted
  *   thread follows the thread).
- * - «keep current»: no parent arrives, nothing is removed — the promotion is
- *   empty by construction.
+ * - «keep current»: nothing is deleted and no whole-chat conflict arrives —
+ *   the only parents that arrive are the branch plan's rows (BR-12b: a chat
+ *   whose branch import planned rows carries `ownedRowIds`), so the triggers
+ *   are exactly those planned rows; a conflict without a branch plan does
+ *   not arrive at all and seeds nothing. A promotion extends the triggers
+ *   again, as under «keep both».
  *
  * The traces-omitted keep: when the backup carries no traces, nothing
  * restores the replaced chats' CURRENT traces that the cascade removed. The
@@ -205,8 +209,9 @@ export function planDependentRows(input: {
 	readonly policy: MergeConflictPolicy;
 	readonly classifiedRoots: readonly ClassifiedRootWork[];
 }): DependentRowPlan {
-	// «keep current»: no parent arrives, nothing is removed — nothing to plan.
-	if (input.policy === "keep-current") return emptyPlan();
+	// «keep current» (BR-12b) is planned like «keep both» — but only the
+	// branch imports arrive, so only their planned rows seed the triggers
+	// (below); nothing is deleted and nothing is captured as removed.
 	const conflictEntities: AttributedEntity[] = [];
 	for (const work of input.classifiedRoots) {
 		for (const item of work.classified) {
@@ -248,18 +253,24 @@ export function planDependentRows(input: {
 	} else {
 		// «keep both»: every arriving conflict row (root row included) is
 		// re-created under a fresh id — its backup id is the trigger.
+		// «keep current» (BR-12b): only the branch imports arrive — a conflict
+		// WITH `ownedRowIds` seeds exactly its planned rows; any other
+		// conflict does not arrive at all and seeds nothing.
 		for (const entity of conflictEntities) {
 			if (entity.ownedRowIds) {
 				for (const [table, ids] of entity.ownedRowIds) extendTriggers(table, ids);
-			} else collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers);
+			} else if (input.policy === "keep-both") {
+				collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers);
+			}
 		}
 	}
 
 	// The promotion fixpoint: promote identical entities hanging on a trigger;
-	// under «keep both» each promotion extends the triggers by the promoted
-	// entity's own rows (a dependent-of-a-dependent follows transitively — a
-	// review round bound to an identical-but-promoted thread). Under «take
-	// from backup» no extension is needed: the simulation already holds every
+	// under «keep both» and «keep current»'s branch imports (BR-12b) each
+	// promotion extends the triggers by the promoted entity's own rows (a
+	// dependent-of-a-dependent follows transitively — a review round bound to
+	// an identical-but-promoted thread). Under «take from backup» no
+	// extension is needed: the simulation already holds every
 	// row the cascade will remove, the promoted entity's deleted rows among
 	// them, and a dependent of a SURVIVING promoted row resolves as it stands.
 	//
@@ -305,7 +316,12 @@ export function planDependentRows(input: {
 				promotedByRoot.set(candidate.work.rule.root, promoted);
 			}
 			promoted.add(candidate.encodedKey);
-			if (input.policy === "keep-both" && collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers)) {
+			// «keep both» and «keep current»'s branch imports (BR-12b) alike:
+			// each promotion extends the triggers by the promoted entity's own
+			// rows (a dependent-of-a-dependent follows transitively). Under
+			// «take from backup» no extension is needed — the simulation
+			// already holds every row the cascade will remove.
+			if (input.policy !== "take-backup" && collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers)) {
 				triggerVersion += 1;
 			}
 		}
