@@ -8,9 +8,13 @@
  * BR-12b an older backup branch adds nothing under "keep both" (S5, S12 —
  * BR-12b rewrote those cells) and the S11 nested fork arrives under "keep
  * current" re-anchored at the root's last common message (BR-12b rewrote
- * that cell too). The take-backup tail cells (S5, S6) still photograph the
- * whole-root replacement — a tail of a branch the backup ALSO has is
- * replaced, not kept; only branches only the current side has stay.
+ * that cell too). Since BR-12c a chat that is not a conflict is never one:
+ * S5 and S12 are no-ops (identical; under "take from backup" nothing is
+ * written any more — BR-12c rewrote those cells, S12's refusal included),
+ * while S4, S6, S9 and S11 keep their conflicts with the branch scope
+ * named. The S6 take-backup cell still photographs the whole-root
+ * replacement — a tail of a branch the backup ALSO has is replaced, not
+ * kept; only branches only the current side have stay.
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -58,7 +62,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S4 under keep-current keeps the local tail and loses the backup's", async () => {
 		expect(await cell("S4", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: the backup's longer tail is a BRANCH conflict.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
@@ -69,7 +74,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S4 under take-backup extends the root with the backup's tail", async () => {
 		expect(await cell("S4", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — replaced by the policy as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The local side carried nothing beyond the shared prefix here, so
 			// the replacement loses nothing — the root ends as the backup's.
 			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
@@ -86,7 +92,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S4 under keep-both imports the backup's continuation as another branch anchored at a2", async () => {
 		expect(await cell("S4", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — the plan's copy arrives as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The branch-aware import: the diverged root's incoming history
 			// joins the SAME chat as a merge-copy fork of the root, anchored at
 			// the last shared message (a2), carrying the whole materialized
@@ -106,7 +113,9 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S5 under keep-current keeps the local tail", async () => {
 		expect(await cell("S5", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a no-op — the rows differ but the backup brings nothing
+			// the current side lacks, so it counts identical and asks nothing.
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
 			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [
@@ -119,15 +128,22 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 		});
 	}, CELL_TIMEOUT_MS);
 
-	it("S5 under take-backup loses the local-only tail", async () => {
+	it("S5 under take-backup keeps the local-only tail — nothing is written", async () => {
 		expect(await cell("S5", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			// THE LOSS: the replacement deletes the chat's whole current
-			// family; the local-only u3/a3 vanish and the root is exactly the
-			// backup's shorter history. Photographed as it ran.
-			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			// BR-12c: a no-op — never replaced, its own row never touched. The
+			// backup brings nothing the chat lacks (its history is a strict
+			// prefix of the current one), so the silent truncation of the
+			// longer local tail is gone: the merge writes nothing at all and
+			// the chat stands exactly as it was. (The baseline photographed
+			// the loss this cell now pins the end of.)
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
+			apply: applied("take-backup", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
-				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
 				integrity: cleanIntegrity(),
 			},
 		});
@@ -135,7 +151,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S5 under keep-both adds nothing — the backup's shorter root is an equal history", async () => {
 		expect(await cell("S5", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a no-op — identical, no policy asked.
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
 			// BR-12b: every backup message already stands on the current side,
 			// so the shorter backup root reads as an EQUAL history — no copy of
 			// a branch that carries nothing new is made, the local tail stays,
@@ -154,7 +171,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S6 under keep-current keeps the local continuation and loses the backup's", async () => {
 		expect(await cell("S6", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: two continuations of one shared prefix — a BRANCH conflict.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [
@@ -169,7 +187,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S6 under take-backup loses the local continuation", async () => {
 		expect(await cell("S6", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — replaced by the policy as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// THE LOSS: the replacement takes the whole root family; the local
 			// u3/a3 are gone and the incoming continuation stands in their
 			// place. Photographed as it ran.
@@ -187,7 +206,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S6 under keep-both keeps both continuations in one chat", async () => {
 		expect(await cell("S6", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — the plan's copy arrives as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The branch-aware import: two histories in one chat, the incoming
 			// one as a merge-copy fork anchored at the shared a2.
 			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
@@ -205,7 +225,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S9 under keep-current keeps the unedited u1", async () => {
 		expect(await cell("S9", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: an earlier message edited on one side is a BRANCH conflict.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
@@ -216,7 +237,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S9 under take-backup takes the edited u1", async () => {
 		expect(await cell("S9", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — replaced by the policy as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The replacement applies the incoming edit to the SAME chat; the
 			// original u1 text is overwritten (nothing else differs here).
 			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
@@ -236,7 +258,9 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S9 under keep-both keeps the original chat and imports the edited one as a second chat", async () => {
 		expect(await cell("S9", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict (an edit with no common anchor) — the
+			// ordinary whole-chat copy decides it, as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// TODAY's shape: an edit at index 0 leaves no shared prefix, the
 			// branch import has no anchor and declines, so «keep both» falls to
 			// the ordinary entity path — the edited chat arrives WHOLE as a
@@ -256,7 +280,9 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S11 under keep-current keeps the root and imports the nested fork re-anchored at a2", async () => {
 		expect(await cell("S11", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: the diverged root is a BRANCH conflict (the nested fork
+			// still arrives re-anchored, as BR-12b pinned).
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// BR-12b: the diverged root itself gets NO copy (the user kept their
 			// branch), but the incoming-only child still arrives — as a separate
 			// branch of the current root, anchored at the root's last common
@@ -282,7 +308,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S11 under take-backup takes the tail and the nested fork", async () => {
 		expect(await cell("S11", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — replaced by the policy as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The whole backup family replaces the local one — tail and nested
 			// fork arrive with their own ids; the local side carried nothing
 			// extra here, so nothing is lost.
@@ -305,7 +332,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S11 under keep-both imports the tail and the nested fork beside the current root", async () => {
 		expect(await cell("S11", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a branch conflict — the plan's copies arrive as before.
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1, branchConflicts: 1 }, true),
 			// The branch-aware import: the diverged root arrives as a
 			// merge-copy fork anchored at a2, and the incoming-only child
 			// follows its parent's COPY (anchored inside the imported branch).
@@ -329,7 +357,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S12 under keep-current keeps the local fork", async () => {
 		expect(await cell("S12", "keep-current")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a no-op — identical, no policy asked.
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
 			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [
@@ -347,21 +376,17 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 		});
 	}, CELL_TIMEOUT_MS);
 
-	it("S12 under take-backup refuses: the kept fork's anchor lies beyond the backup", async () => {
+	it("S12 under take-backup writes nothing — the local fork is not worth a replacement", async () => {
 		expect(await cell("S12", "take-backup")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			// BR-12a: the narrowed delete would keep the local fork, but its
-			// anchor (local a3) stands in the root the backup replaces, and the
-			// backup's root does not carry that message — keeping the fork
-			// whole is impossible, so the merge refuses BEFORE anything is
-			// written, naming the branch; the chat's shape is exactly what it
-			// was before the merge.
-			apply: {
-				status: "refused",
-				kind: "Unprocessable",
-				message: "The merge was not started: a branch that exists only here forks from a message the backup's version of its branch does not have.",
-				details: { reason: "merge_branch_anchor_lost", branch: "local child" },
-			},
+			// BR-12c: a no-op — never replaced, so BR-12a's anchor refusal has
+			// nothing to fire on: the backup brings nothing the chat lacks and
+			// the merge writes nothing at all. The local fork whose anchor lies
+			// beyond the backup stands exactly as it was. (The baseline
+			// photographed the refusal; the chat it refused is no longer a
+			// conflict — the refusal itself is rewritten to a real conflict in
+			// branch-merge-keep-branches.test.ts, where it must still fire.)
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
+			apply: applied("take-backup", { inserted: 0, overwritten: 0, keptBoth: 0 }),
 			state: {
 				chats: [
 					chatOf("Matrix chat", "store", "Matrix chat", "root", [
@@ -380,7 +405,8 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 
 	it("S12 under keep-both adds nothing — the backup's shorter root is an equal history", async () => {
 		expect(await cell("S12", "keep-both")).toEqual({
-			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// BR-12c: a no-op — identical, no policy asked.
+			analysis: analysisOf({ new: 0, identical: 1, conflict: 0 }, false),
 			// BR-12b: the backup's root is a strict prefix of the current one
 			// (an equal history), so no copy of it is made; the local fork
 			// (anchored beyond the backup's history) stays untouched and the

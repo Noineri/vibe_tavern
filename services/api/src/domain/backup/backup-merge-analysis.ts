@@ -46,6 +46,16 @@
  * Unanalysed roots carry all-zero counts so the analysis covers the ONE
  * entity list, aligned with the preview's `entityCounts`.
  *
+ * Since BR-12c the CHATS root counts by the branch planner's OWN comparison
+ * (merge-chat-branches.ts — the planner is the classifier, one answer for
+ * the preview and the apply): a chat is `conflict` only for a branch changed
+ * on both sides or a chat-wide difference (its own row, a chat-wide row, a
+ * binding, an outside reference, an unreadable tree); a chat the backup
+ * merely ADDS to counts under `added`, and a no-op (rows differ, nothing to
+ * bring) counts as identical (`identical = both − conflict − added`). The
+ * chats entry always carries `added`/`branchConflicts`/`chatWideConflicts`;
+ * every other root keeps its three buckets.
+ *
  * File-only content (RV-9, wave 9 item 9): the analysis also classifies the
  * content a full archive carries as files — the user themes and the
  * file-backed skill libraries — against the current install's data dir,
@@ -100,62 +110,24 @@ import type { InventoryViolation } from "./backup-inventory-guard.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
 import { scanMergePortraitFacts, type MergePortraitFacts } from "./merge-portrait-facts.js";
 import { decodeKey } from "./merge-apply-statements.js";
+import type { ClassifiedRootWork } from "./merge-apply-dependents.js";
 import { scanMergeFileContent } from "./merge-file-inventory.js";
 import { MERGE_FILE_ROOTS, type MergeFileItemFacts } from "./merge-file-plan.js";
+// A module-level cycle by design (this module ← merge-chat-branches ← here):
+// both sides bind only inside functions, so the ESM live bindings resolve
+// before any call. The planner IS the chats classifier (BR-12c) — the
+// analysis consumes the one comparison instead of deriving a second one.
+import { planChatBranchImports, type ChatBranchAssessment } from "./merge-chat-branches.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-/**
- * The temp copy's removal budget (FIX-V1): bun:sqlite releases the file
- * handles ASYNCHRONOUSLY after sqlite.close() — measured 400 ms idle, 0.7–1.5
- * s under load, and BEYOND the old 0/0.5/1/2 s window on the live install's
- * first validation (the ~700 MB copy then waited for BR-4's start-up sweep).
- * The attempts back off over TENS OF SECONDS (0 + 1 + 2 + 4 + 8 + 16 = 31 s):
- * a prompt removal when the handle releases, a window the release always
- * fits — and only the locked attempts pay the wait, so a clean close still
- * removes on the first try. A failure that survives the whole budget stays a
- * warning, never a failed analysis: the copy is `.tmp-`-named inside BR-4's
- * staging tree, whose start-up sweep removes leftovers.
- */
-export const TEMP_COPY_REMOVAL_DELAYS_MS: readonly number[] = [0, 1000, 2000, 4000, 8000, 16000];
-
-/**
- * Remove the analysis's temp-copy paths (the `-wal`/`-shm` sidecars first,
- * then the copy itself — the caller owns the order), retrying each through
- * {@link TEMP_COPY_REMOVAL_DELAYS_MS} for the OS's asynchronous handle
- * release, and logging a warning when a path survives the whole budget.
- * Non-fatal by contract. The io seams exist for the tests; production uses
- * the defaults (node's `rm`, the wall clock, `console.warn`).
- */
-export async function removeTempCopyPaths(
-	paths: readonly string[],
-	io: {
-		readonly rm?: (path: string) => Promise<void>;
-		readonly delay?: (ms: number) => Promise<void>;
-		readonly warn?: (message: string) => void;
-	} = {},
-): Promise<void> {
-	const doRemove = io.rm ?? ((path: string) => rm(path, { force: true }));
-	const delay = io.delay ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-	const warn = io.warn ?? ((message: string) => console.warn(message));
-	for (const path of paths) {
-		let removed = false;
-		let lastError: unknown = null;
-		for (const delayMs of TEMP_COPY_REMOVAL_DELAYS_MS) {
-			if (delayMs > 0) await delay(delayMs);
-			try {
-				await doRemove(path);
-				removed = true;
-				break;
-			} catch (error) {
-				lastError = error;
-			}
-		}
-		if (!removed) {
-			warn(`[backup] merge analysis: the temp copy could not be removed and is left for the staging sweep — ${path} (${lastError instanceof Error ? lastError.message : String(lastError)})`);
-		}
-	}
-}
+// The temp-copy removal (FIX-V1 — the budgeted backoff over the OS's
+// asynchronous handle release) moved VERBATIM to merge-analysis-temp-copy.ts
+// when BR-12c's counting pushed this file over its arch-gate cap; the same
+// extraction remedy as every phase helper before. Re-exported so every
+// importer (legacy-wal-reconcile.ts, the tests) keeps its path.
+export { removeTempCopyPaths, TEMP_COPY_REMOVAL_DELAYS_MS } from "./merge-analysis-temp-copy.js";
+import { removeTempCopyPaths } from "./merge-analysis-temp-copy.js";
 
 /** One root entity type's analysis: how many of its backup entities are new,
  *  identical and in conflict against the current install. */
@@ -163,6 +135,21 @@ export interface MergeEntityCounts {
 	readonly new: number;
 	readonly identical: number;
 	readonly conflict: number;
+	/** BR-12c, the chats root only: the chats whose kind is `addition` — the
+	 *  backup adds to them (a branch only it has, unused rerolls) and changes
+	 *  nothing they have. Not a conflict: no policy is asked for them. */
+	readonly added?: number;
+	/** BR-12c, the chats root only: how many of the conflicting chats' have
+	 *  their difference in a BRANCH (a divergence, an edited earlier message,
+	 *  a branch with no common message, an unprovable link, an equal history
+	 *  whose other owned rows differ). */
+	readonly branchConflicts?: number;
+	/** BR-12c, the chats root only: how many of the conflicting chats' differ
+	 *  in the chat itself — its own row, a chat-wide (unscoped) row, a
+	 *  chat-level binding, an outside row referencing the chat, an unreadable
+	 *  tree. A chat carrying both scopes counts in both sub-counters and once
+	 *  in `conflict`. */
+	readonly chatWideConflicts?: number;
 }
 
 /** Per ROOT_ENTITIES root — the ONE entity list, aligned with `entityCounts`. */
@@ -577,23 +564,48 @@ export function collectRootEntitySets(
 
 /** One content root's analysis against the attached sides. */
 function analyseRoot(
-	db: Database,
 	rule: RootEntityRule,
-	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	secretsIncluded: boolean,
-	mediaConflicts?: ReadonlySet<string>,
+	sets: RootEntitySets | undefined,
+	mediaConflicts: ReadonlySet<string> | undefined,
+	chatAssessments: ReadonlyMap<string, ChatBranchAssessment> | undefined,
 ): MergeEntityCounts {
 	const zero: MergeEntityCounts = { new: 0, identical: 0, conflict: 0 };
 	// Never analysed — the current install wins there: the traces family
 	// (behind its checkbox) and the `assets` pseudo-root (no table). Both
 	// carry all-zero counts so the analysis covers the ONE entity list.
 	if (rule.class !== "content" || rule.root === "assets") return zero;
-	const rootFacts = byTable.get(rule.root);
-	if (rootFacts === undefined) return zero;
-	const { backupIds, currentIds, flaggedIds } = collectRootEntitySets(db, rule, byTable, secretsIncluded);
-
-	const conflict = [...backupIds].filter((key) => currentIds.has(key) && (flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])))).length;
+	// A missing root table is BR-2's refusal — the zero keeps the ONE list.
+	// The chats root always carries its BR-12c fields, zeros included.
+	if (sets === undefined) return rule.root === "chats" ? { ...zero, added: 0, branchConflicts: 0, chatWideConflicts: 0 } : zero;
+	const { backupIds, currentIds, flaggedIds } = sets;
 	const both = [...backupIds].filter((key) => currentIds.has(key)).length;
+	if (rule.root === "chats" && chatAssessments !== undefined) {
+		// BR-12c: the chats root counts by the branch planner's OWN kind —
+		// `conflict` only for a branch changed on both sides or a chat-wide
+		// difference; `added` for the additions; `identical` absorbs the
+		// no-ops (both − conflict − added). A chat with no assessment (a
+		// malformed key — unreachable for the chats key) falls back to the
+		// flagged conflict, exactly as the engine's classification does.
+		let conflict = 0;
+		let added = 0;
+		let branchConflicts = 0;
+		let chatWideConflicts = 0;
+		for (const key of backupIds) {
+			if (!currentIds.has(key)) continue;
+			const mediaHit = mediaConflicts?.has(String(decodeKey(key)[0])) === true;
+			const kind = chatAssessments.get(key)?.kind;
+			const isConflict = mediaHit || kind === undefined || kind.kind === "conflict";
+			if (isConflict) {
+				conflict += 1;
+				if (kind?.kind === "conflict" && kind.branchConflict) branchConflicts += 1;
+				if (kind?.kind === "conflict" && kind.chatWideConflict) chatWideConflicts += 1;
+			} else if (kind.kind === "addition") {
+				added += 1;
+			}
+		}
+		return { new: backupIds.size - both, identical: both - conflict - added, conflict, added, branchConflicts, chatWideConflicts };
+	}
+	const conflict = [...backupIds].filter((key) => currentIds.has(key) && (flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])))).length;
 	return {
 		new: backupIds.size - both,
 		identical: both - conflict,
@@ -605,9 +617,37 @@ function analyseRoot(
 function compareAgainstCurrent(db: Database, secretsIncluded: boolean, portraitFacts: MergePortraitFacts): MergeAnalysis {
 	const facts = readSchemaFacts(db);
 	const byTable = new Map(facts.map((f) => [f.table, f]));
+	// BR-12c: the chats root counts by the branch planner's OWN comparison —
+	// the classifier runs on the same attached copy over the same flagged
+	// sets the engine's phase A builds, so the preview and the apply answer
+	// every chat identically (one derivation, never a second comparison).
+	// The analysis has no asset-file facts (the probed flat-asset facts are
+	// the stager's, supplied to the engine only): a chat whose only
+	// difference lies in attachment FILES declines in the planner's
+	// comparison and reads as a CONFLICT here while the apply may call it an
+	// addition — the safe direction (the preview asks, the apply adds without
+	// a conflict, nothing is lost).
+	const classifiedRoots: ClassifiedRootWork[] = [];
+	const setsByRoot = new Map<string, RootEntitySets>();
+	for (const rule of ROOT_ENTITIES) {
+		if (rule.class !== "content") continue;
+		if (rule.root === "assets") continue;
+		const rootFacts = byTable.get(rule.root);
+		if (rootFacts === undefined) continue;
+		const sets = collectRootEntitySets(db, rule, byTable, secretsIncluded);
+		setsByRoot.set(rule.root, sets);
+		const mediaConflicts = portraitFacts.conflicts.get(rule.root);
+		const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
+		const classified = [...sets.backupIds].map((encodedKey) => ({
+			classification: !sets.currentIds.has(encodedKey) ? ("new" as const) : isConflict(encodedKey) ? ("conflict" as const) : ("identical" as const),
+			encodedKey,
+		}));
+		classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
+	}
+	const chatAssessments = planChatBranchImports(db, byTable, classifiedRoots, {});
 	const analysis: Record<string, MergeEntityCounts> = {};
 	for (const rule of ROOT_ENTITIES) {
-		analysis[rule.root] = analyseRoot(db, rule, byTable, secretsIncluded, portraitFacts.conflicts.get(rule.root));
+		analysis[rule.root] = analyseRoot(rule, setsByRoot.get(rule.root), portraitFacts.conflicts.get(rule.root), rule.root === "chats" ? chatAssessments : undefined);
 	}
 	return analysis;
 }

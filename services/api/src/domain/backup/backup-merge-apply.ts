@@ -195,7 +195,7 @@ import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, 
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 import { applyCharacterVersions, planCharacterVersions } from "./merge-character-versions.js";
 import type { MergePortraitFacts } from "./merge-portrait-facts.js";
-import { planChatBranchImports, type ChatBranchImport } from "./merge-chat-branches.js";
+import { planChatBranchImports } from "./merge-chat-branches.js";
 import { planSwipeTraces } from "./merge-chat-swipes.js";
 import { readChatAssetIds } from "./merge-chat-asset-refs.js";
 import { applyTakeBackupDeletes } from "./merge-chat-branch-keep.js";
@@ -393,23 +393,47 @@ export async function applyMergePolicies(
 			// THE APPLY ONLY, transitively; for «take from backup» the same
 			// simulation captures the rows the replacement will cascade-remove
 			// (the traces-omitted write-back's capture and the lost count).
-			// The branch planner runs under «keep both» AND «keep current»
-			// (BR-12b): ONE planner, and under «keep current» it plans no
-			// divergence copy — only the branches only the backup has and the
-			// retained swipes. «Take from backup» needs no plan: the
-			// replacement brings every row.
-			const branchImports = input.conflictPolicy === "take-backup" ? new Map<string, ChatBranchImport>() : planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests, input.conflictPolicy);
-			const swipeTraces = planSwipeTraces(db, new Map(input.tracesIncluded ? [...branchImports.values()].flatMap((plan) => plan.seeds
+			// The branch planner runs under EVERY policy since BR-12c: it IS
+			// the classifier (one comparison, never a second one beside it —
+			// the preview and this engine answer every chat identically), and
+			// under «take from backup» an addition chat still receives its rows
+			// through the plan (it has no divergence by definition), while a
+			// conflict chat gets no plan — the replacement brings every row.
+			// Under «keep both» and «keep current» the plans of BR-12b hold as
+			// they are: under «keep current» no divergence copy, only the
+			// branches only the backup has and the retained swipes.
+			const branchAssessments = planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests, input.conflictPolicy);
+			// The chats root's classification is refined BY the planner's kinds
+			// (BR-12c): a `no-op` chat is `identical` for everything the policy
+			// does and an `addition` chat arrives through its plan labelled
+			// new — never replaced, its own row never re-id'd or updated (B1
+			// keys on the arrival's classification below). The refinement runs
+			// AFTER the planner: it must still compare every flagged chat — an
+			// addition included — to draw its plan; a planner that skipped by
+			// the refined classification would plan nothing for additions.
+			// A `conflict` chat stays exactly today's conflict.
+			const classifiedForPolicy = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
+				...work,
+				classified: work.classified.map((item) => {
+					if (item.classification !== "conflict") return item;
+					const kind = branchAssessments.get(item.encodedKey)?.kind;
+					if (kind === undefined) return item;
+					if (kind.kind === "identical" || kind.kind === "no-op") return { ...item, classification: "identical" as const };
+					if (kind.kind === "addition") return { ...item, classification: "addition" as const };
+					return item;
+				}),
+			});
+			const swipeTraces = planSwipeTraces(db, new Map(input.tracesIncluded ? [...branchAssessments.values()].flatMap((assessment) => (assessment.plan?.seeds ?? [])
 				.filter((seed) => seed.table === "message_variants" && seed.target.startsWith("merge-swipe-")).map((seed) => [seed.source, seed.target] as const)) : []));
-			const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
+			const dependentRoots = classifiedForPolicy.map((work) => work.rule.root !== "chats" ? work : {
 				...work,
 				classified: work.classified.flatMap((item) => {
-					const plan = branchImports.get(item.encodedKey);
+					const plan = branchAssessments.get(item.encodedKey)?.plan;
 					return plan?.alreadyImported ? [] : [plan ? { ...item, ownedRowIds: plan.ownedRowIds } : item];
 				}),
 			});
 			const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
-			const roots: RootWork[] = buildRootArrivals({ classifiedRoots, branchImports, swipeTraces, promotedByRoot: dependentPlan.promotedByRoot, policy: input.conflictPolicy });
+			const roots: RootWork[] = buildRootArrivals({ classifiedRoots: classifiedForPolicy, branchAssessments, swipeTraces, promotedByRoot: dependentPlan.promotedByRoot, policy: input.conflictPolicy });
 
 			// ── Phase B (writes): deferred FKs — arriving rows may reference
 			// entities inserted later in the pass, and any missed rewrite
@@ -433,7 +457,7 @@ export async function applyMergePolicies(
 				perTable.set(oldId, newId);
 			};
 			const applied = { inserted: 0, overwritten: 0, keptBoth: applyCharacterVersions(db, versionPlans) };
-			for (const plan of branchImports.values()) for (const { table, source, target } of plan.seeds) seedMap(table, source, target);
+			for (const assessment of branchAssessments.values()) for (const { table, source, target } of assessment.plan?.seeds ?? []) seedMap(table, source, target);
 			for (const [source, trace] of swipeTraces) seedMap("prompt_traces", source, trace.target);
 			const mediaEntities: MergeMediaEntityEntry[] = [];
 			const mediaAssets: MergeMediaAssetEntry[] = [];
@@ -453,9 +477,9 @@ export async function applyMergePolicies(
 			// The flat arriving-entity list, in the roots' own order — every
 			// write phase below walks THIS list, and the skip pass (B2c)
 			// addresses each entity by its index in it.
-			const branchImportFor = (entity: ArrivingEntity) => entity.work.rule.root === "chats" ? branchImports.get(entity.arrival.encodedKey) : undefined;
+			const branchImportFor = (entity: ArrivingEntity) => entity.work.rule.root === "chats" ? branchAssessments.get(entity.arrival.encodedKey)?.plan : undefined;
 			const entities: ArrivingEntity[] = roots.flatMap((work) => work.arrivals.map((arrival) => {
-				const plan = work.rule.root === "chats" ? branchImports.get(arrival.encodedKey) : undefined;
+				const plan = work.rule.root === "chats" ? branchAssessments.get(arrival.encodedKey)?.plan : undefined;
 				return { work: plan ? { ...work, ownedRowIds: plan.ownedRowIds } : work, arrival };
 			}));
 

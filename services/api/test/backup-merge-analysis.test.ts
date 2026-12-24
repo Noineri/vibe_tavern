@@ -320,7 +320,9 @@ describe("merge analysis over a same-install backup", () => {
 
 		expectAnalysisCoversEntityList(analysis, validated);
 		expect(analysis.characters).toEqual({ new: 0, identical: 2, conflict: 0 });
-		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0 });
+		// BR-12c: the chats entry always carries the kind fields (all zero
+		// here — nothing differs).
+		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
 		expect(analysis.proxy_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
 		// Never-analysed roots stay at zero even on a green same-install run.
@@ -343,11 +345,11 @@ describe("merge analysis over a same-install backup", () => {
 		// merge decides nothing about it, so no bucket counts it.
 		expectAnalysisCoversEntityList(analysis, validated);
 		expect(analysis.characters).toEqual({ new: 0, identical: 1, conflict: 1 });
-		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0 });
+		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a row present on only one side is a differing row (a new message conflicts its chat)", async () => {
+	it("a row present on only one side brings nothing the chat lacks (the chat is not a conflict)", async () => {
 		const bytes = await createBackupBytes(false, false);
 		const chat = seeded.get(charAId)!;
 		stores.db.insert(messages).values({
@@ -366,10 +368,12 @@ describe("merge analysis over a same-install backup", () => {
 		const { validated, analysis } = await analyseArchive(bytes, false);
 
 		// The late message exists only in the current install: its chat is a
-		// conflict, the untouched chat is identical; every character (whose
-		// rows ride inside this backup) is identical — counted against this
-		// backup's own entity count so the test stays self-contained.
-		expect(analysis.chats).toEqual({ new: 0, identical: 1, conflict: 1 });
+		// NO-OP since BR-12c (the rows differ, the backup brings nothing the
+		// chat lacks), so both chats count identical and no policy is asked;
+		// every character (whose rows ride inside this backup) is identical —
+		// counted against this backup's own entity count so the test stays
+		// self-contained.
+		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 		expect(analysis.characters).toEqual({
 			new: 0,
 			identical: validated.preview.entityCounts.characters,
@@ -427,7 +431,7 @@ describe("disjoint installs", () => {
 
 		expectAnalysisCoversEntityList(analysis, validated);
 		expect(analysis.characters).toEqual({ new: 1, identical: 0, conflict: 0 });
-		expect(analysis.chats).toEqual({ new: 0, identical: 0, conflict: 0 });
+		expect(analysis.chats).toEqual({ new: 0, identical: 0, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 0, conflict: 0 });
 	}, SLOW_TEST_TIMEOUT_MS);
 });
@@ -513,7 +517,10 @@ describe("a backup older than the storage change", () => {
 		expect(analysis.characters.conflict).toBe(1);
 		expect(analysis.characters.new).toBe(0);
 		expect(analysis.characters.identical).toBe(validated.preview.entityCounts.characters - 1);
-		expect(analysis.chats).toEqual({ new: 0, identical: 1, conflict: 1 });
+		// The chat whose reconciled summary differs from the live row is a
+		// BRANCH conflict (an equal history whose other owned rows differ —
+		// BR-12c's branch scope); the untouched chat counts identical.
+		expect(analysis.chats).toEqual({ new: 0, identical: 1, conflict: 1, added: 0, branchConflicts: 1, chatWideConflicts: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
 	}, SLOW_TEST_TIMEOUT_MS);
 });
@@ -555,7 +562,7 @@ describe("never-analysed tables", () => {
 		const { analysis } = await analyseArchive(bytes, false);
 
 		expect(analysis.prompt_traces).toEqual({ new: 0, identical: 0, conflict: 0 });
-		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0 });
+		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0, added: 0, branchConflicts: 0, chatWideConflicts: 0 });
 	}, SLOW_TEST_TIMEOUT_MS);
 });
 

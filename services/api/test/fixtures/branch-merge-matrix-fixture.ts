@@ -718,8 +718,18 @@ export const cleanIntegrity = (): CellIntegrity => ({
 	missingActiveBranches: [],
 });
 
+/** The analysis cell's chats literal: the chats counts as the analysis
+ *  answers them — the three buckets plus, always, the BR-12c fields (the
+ *  chats entry carries `added`/`branchConflicts`/`chatWideConflicts` even at
+ *  zero; every other root keeps the three buckets only). A cell with
+ *  something to say passes the extras; the zeros are derived here. */
 export const analysisOf = (chats: MergeEntityCounts, asksPolicy: boolean): CellAnalysis => ({
-	chats,
+	chats: {
+		...chats,
+		added: chats.added ?? 0,
+		branchConflicts: chats.branchConflicts ?? 0,
+		chatWideConflicts: chats.chatWideConflicts ?? 0,
+	},
 	notableRoots: {},
 	asksPolicy,
 });

@@ -28,7 +28,12 @@
  * the ordinary insert restores them), fresh ids with mapped references under
  * «keep both», and the existing insert-time rules and skip verdicts (the
  * engine's B2c) for an entity whose key or references cannot be rewritten.
- * What "hangs on" means, per policy:
+ * What "hangs on" means, per policy (the parent sets split by BR-12c: a chat
+ * arriving THROUGH its branch plan — an addition under every policy, a
+ * branch-conflict copy under the two planning policies — seeds exactly its
+ * planned rows as triggers under EVERY policy; the deletion simulation and
+ * the capture stay for the replaced conflicts only, and a no-op chat neither
+ * seeds nor is promoted — the engine's dependentRoots drop it):
  * - «take from backup»: the parent's family rows are deleted and restored
  *   under the SAME ids, and the database's own ON DELETE CASCADE removes the
  *   dependent rows in between. The trigger is therefore the set of rows the
@@ -48,11 +53,12 @@
  *   fixpoint promotes it (a review round bound to an identical-but-promoted
  *   thread follows the thread).
  * - «keep current»: nothing is deleted and no whole-chat conflict arrives —
- *   the only parents that arrive are the branch plan's rows (BR-12b: a chat
- *   whose branch import planned rows carries `ownedRowIds`), so the triggers
- *   are exactly those planned rows; a conflict without a branch plan does
- *   not arrive at all and seeds nothing. A promotion extends the triggers
- *   again, as under «keep both».
+ *   the only parents that arrive are the branch plans' rows (BR-12b: a chat
+ *   whose branch import planned rows carries `ownedRowIds`; BR-12c adds the
+ *   addition chats, whose plans carry rows under every policy), so the
+ *   triggers are exactly those planned rows; a conflict without a branch plan
+ *   does not arrive at all and seeds nothing. A promotion extends the
+ *   triggers again, as under «keep both».
  *
  * The traces-omitted keep: when the backup carries no traces, nothing
  * restores the replaced chats' CURRENT traces that the cascade removed. The
@@ -118,10 +124,12 @@ export interface AttributedEntity {
 }
 
 /** One classified backup entity of a root (the engine's Phase A keeps ALL
- *  three classifications until the dependent plan has run). */
+ *  the classifications until the dependent plan has run). "addition" is a
+ *  chats-root classification only (BR-12c — the planner's own kind refined
+ *  the flagged conflict; it arrives through its plan under every policy). */
 export interface ClassifiedArrival {
 	readonly ownedRowIds?: ReadonlyMap<string, readonly string[]>;
-	readonly classification: "new" | "conflict" | "identical";
+	readonly classification: "new" | "conflict" | "identical" | "addition";
 	readonly encodedKey: string;
 }
 
@@ -209,18 +217,29 @@ export function planDependentRows(input: {
 	readonly policy: MergeConflictPolicy;
 	readonly classifiedRoots: readonly ClassifiedRootWork[];
 }): DependentRowPlan {
-	// «keep current» (BR-12b) is planned like «keep both» — but only the
-	// branch imports arrive, so only their planned rows seed the triggers
-	// (below); nothing is deleted and nothing is captured as removed.
-	const conflictEntities: AttributedEntity[] = [];
+	// The two disjoint sets of parents the dependents can hang on (BR-12c
+	// split of the former single conflict list): a chat arriving THROUGH its
+	// branch plan seeds exactly its planned rows as triggers — an addition
+	// under every policy, a branch-conflict copy under «keep both» and «keep
+	// current» (BR-12b's rule, generalized to every policy) — while every
+	// other conflict is replaced or arrived whole and stays policy-specific
+	// below. A no-op chat (BR-12c) has no plan with rows and is classified
+	// identical besides: the engine's dependentRoots drop it altogether, so
+	// it neither seeds nor is promoted.
+	const importingChats: AttributedEntity[] = [];
+	const replacedEntities: AttributedEntity[] = [];
 	for (const work of input.classifiedRoots) {
 		for (const item of work.classified) {
-			if (item.classification === "conflict") {
-				conflictEntities.push({ rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey, ownedRowIds: item.ownedRowIds });
+			const plannedRows = item.ownedRowIds;
+			const hasPlannedRows = plannedRows !== undefined && [...plannedRows.values()].some((ids) => ids.length > 0);
+			if (work.rule.root === "chats" && hasPlannedRows) {
+				importingChats.push({ rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey, ownedRowIds: plannedRows });
+			} else if (item.classification === "conflict") {
+				replacedEntities.push({ rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey, ownedRowIds: item.ownedRowIds });
 			}
 		}
 	}
-	if (conflictEntities.length === 0) return emptyPlan();
+	if (replacedEntities.length === 0 && importingChats.length === 0) return emptyPlan();
 
 	// The trigger sets: the row ids a dependent's FK value is checked against.
 	// `extendTriggers` answers whether it ADDED anything — the promotion
@@ -243,20 +262,26 @@ export function planDependentRows(input: {
 		}
 		return added;
 	};
+	// The importing chats' planned rows are triggers under EVERY policy
+	// (BR-12c — the generalization of BR-12b's rule; the deletion simulation
+	// and the capture below stay for the replaced conflicts only).
+	for (const chat of importingChats) {
+		for (const [table, ids] of chat.ownedRowIds ?? []) extendTriggers(table, ids);
+	}
 	// «take from backup»: simulate B1's deletions and the database's own
 	// ON DELETE CASCADE over the pre-deletion state — the simulation's output
 	// IS both the promotion trigger and the removed-rows capture.
 	let cascadeDeleted: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 	if (input.policy === "take-backup") {
-		cascadeDeleted = collectCascadeDeletedRowIds(input.db, input.byTable, conflictEntities);
+		cascadeDeleted = collectCascadeDeletedRowIds(input.db, input.byTable, replacedEntities);
 		for (const [table, ids] of cascadeDeleted) extendTriggers(table, [...ids]);
 	} else {
 		// «keep both»: every arriving conflict row (root row included) is
 		// re-created under a fresh id — its backup id is the trigger.
-		// «keep current» (BR-12b): only the branch imports arrive — a conflict
-		// WITH `ownedRowIds` seeds exactly its planned rows; any other
-		// conflict does not arrive at all and seeds nothing.
-		for (const entity of conflictEntities) {
+		// «keep current» (BR-12b): only the branch plans arrive — a chat whose
+		// plan carried rows already seeded above; any other conflict does not
+		// arrive at all under this policy and seeds nothing.
+		for (const entity of replacedEntities) {
 			if (entity.ownedRowIds) {
 				for (const [table, ids] of entity.ownedRowIds) extendTriggers(table, ids);
 			} else if (input.policy === "keep-both") {
@@ -333,7 +358,7 @@ export function planDependentRows(input: {
 	}
 
 	const removed = input.policy === "take-backup"
-		? captureReplacedDependentRows(input.db, input.byTable, conflictEntities, cascadeDeleted)
+		? captureReplacedDependentRows(input.db, input.byTable, replacedEntities, cascadeDeleted)
 		: emptyRemoved();
 	return {
 		promotedByRoot: new Map<string, readonly string[]>([...promotedByRoot].map(([root, keys]) => [root, [...keys]])),

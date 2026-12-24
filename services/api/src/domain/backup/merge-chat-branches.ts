@@ -25,6 +25,42 @@ export type ChatBranchImport = {
 	readonly swipeIndices?: ReadonlyMap<string, number>;
 };
 
+/**
+ * The ONE per-chat answer of the planner's own comparison (BR-12c, the plan's
+ * "apply the scenario rules before counting conflicts"): the analysis counts
+ * by it and the engine classifies by it — never a second comparison beside
+ * the planner's, so the preview can never promise what the apply breaks.
+ * - `identical` — nothing differs (the planner is not consulted);
+ * - `no-op` — rows differ and the plan has no rows to bring: every branch the
+ *   backup has is identical or merely older, it has no branch the current
+ *   side lacks and no reroll to add, or its copies are already imported;
+ * - `addition` — the plan has rows and no divergence: a branch only the
+ *   backup has (wherever it forks), unused rerolls — and the chat's own row,
+ *   its chat-wide rows and its bindings are equal;
+ * - `conflict` — with scope `branchConflict` when the difference lies in a
+ *   branch (a divergence, an earlier message edited on one side, a branch
+ *   with no common message, a link the planner cannot prove, an equal
+ *   history whose OTHER owned rows differ, a liveTarget that disagrees, a
+ *   retained swipe whose target exists) and scope `chatWideConflict` when the
+ *   chat's own row, an unscoped table or a chat-level binding differs, an
+ *   outside row references the chat, or the tree itself cannot be read. A
+ *   chat may carry both scopes.
+ */
+export type ChatMergeKind =
+	| { readonly kind: "conflict"; readonly branchConflict: boolean; readonly chatWideConflict: boolean }
+	| { readonly kind: "addition" }
+	| { readonly kind: "no-op" }
+	| { readonly kind: "identical" };
+
+/** One chat's full assessment: its kind, and — when the run's policy's walk
+ *  plans rows for it — the plan. A conflict chat carries no plan under «take
+ *  from backup» (the replacement brings every row and consults no plan);
+ *  every other emitted plan rides the entry that produced it. */
+export interface ChatBranchAssessment {
+	readonly kind: ChatMergeKind;
+	readonly plan?: ChatBranchImport;
+}
+
 const canonicalRows = (rows: readonly Row[]): string => canonicalJsonString(rows.map((row) => canonicalJsonString(row)).sort());
 
 type RowSeed = ChatBranchImport["seeds"][number];
@@ -130,10 +166,21 @@ function validTree(side: NonNullable<ReturnType<typeof branchFamilies>>, root: s
  * message when the anchor lies in a divergent tail that does not arrive
  * (the plan's own "Missing branch" scenario: a self-contained history can
  * stand as a separate branch of the same chat without a dangling fork
- * anchor). Under «keep both» the walk reads exactly as it always has. */
-export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>, assetDigests?: ReadonlyMap<string, string>, policy: MergeConflictPolicy = "keep-both"): Map<string, ChatBranchImport> {
+ * anchor). Under «keep both» the walk reads exactly as it always has.
+ *
+ * Since BR-12c the planner is also THE classifier: every chat it walks gets
+ * its kind ({@link ChatMergeKind}) from this one comparison — the analysis
+ * counts by it and the engine classifies by it, so the preview and the apply
+ * can never disagree. Under «take from backup» the planner runs too (the
+ * engine needs the kinds, and an addition chat receives its rows through the
+ * plan — it has no divergence by definition), but a conflict chat gets no
+ * plan: the replacement brings every row and consults none. The chat-level
+ * declines record the chat-wide scope and the comparison continues, so a chat
+ * can carry both scopes (a renamed chat with a diverging tail). */
+export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>, assetDigests?: ReadonlyMap<string, string>, policy: MergeConflictPolicy = "keep-both"): Map<string, ChatBranchAssessment> {
 	const keepCurrent = policy === "keep-current";
-	const plans = new Map<string, ChatBranchImport>();
+	const takeBackup = policy === "take-backup";
+	const plans = new Map<string, ChatBranchAssessment>();
 	const work = roots.find(({ rule }) => rule.root === "chats");
 	if (work === undefined) return plans;
 	for (const { classification, encodedKey } of work.classified) {
@@ -150,16 +197,34 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			return value !== null && roots.some(({ rule, classified }) => rule.root === table && classified.some((item) => item.classification === "conflict" && decodeKey(item.encodedKey)[0] === value));
 		};
 		const bindings = byTable.get("chats")?.foreignKeys ?? [];
-		if (classification === "identical" && !bindings.some((fk) => selectionFields.has(fk.column) && bindingConflict(fk.column, fk.targetTable))) continue;
+		// BR-12c: identical — nothing differs, the planner is not consulted.
+		if (classification === "identical" && !bindings.some((fk) => selectionFields.has(fk.column) && bindingConflict(fk.column, fk.targetTable))) {
+			plans.set(encodedKey, { kind: { kind: "identical" } });
+			continue;
+		}
 		const common = (row: Row) => Object.fromEntries(Object.entries(row).filter(([column]) => !selectionFields.has(column) && !["updated_at", "active_branch_id", "insights_current_scene_json"].includes(column)));
-		if (canonicalJsonString(common(currentChat)) !== canonicalJsonString(common(backupChat))) continue;
-		// A copied participant/configuration would require different links on one
-		// branch of a chat whose top-level bindings are shared.
-		if (bindings.some((fk) => !selectionFields.has(fk.column) && bindingConflict(fk.column, fk.targetTable))) continue;
+		// The chat-level checks (BR-12c): each records the chat-wide scope and
+		// FALLS THROUGH — the branch comparison still runs, so a chat can carry
+		// both scopes (a renamed chat with a diverging tail). A top-level
+		// binding never makes the chat a conflict here: a binding pointing at
+		// a CONFLICTING entity (the same id on both sides) is decided at that
+		// entity's own root — the chat's binding stays valid either way, and
+		// the planner compares the chat's branches as they stand (an arriving
+		// row's references follow the engine's id map); a binding whose VALUE
+		// differs is one of the selection fields the row comparison above
+		// deliberately tolerates — the current selection wins without a
+		// whole-chat decision, as the merge has always kept it.
+		let chatWide = false;
+		if (canonicalJsonString(common(currentChat)) !== canonicalJsonString(common(backupChat))) chatWide = true;
 		const current = branchFamilies(db, "main", id, work.rule, byTable);
 		const backup = branchFamilies(db, BACKUP_SCHEMA, id, work.rule, byTable);
 		const root = backup?.branches.find((branch) => branch.parent_branch_id === null)?.id;
-		if (!current || !backup || !root || !validTree(current, root) || !validTree(backup, root)) continue;
+		// The tree itself cannot be read — the branches cannot be compared, so
+		// the chat-wide scope stands alone.
+		if (!current || !backup || !root || !validTree(current, root) || !validTree(backup, root)) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: false, chatWideConflict: true } });
+			continue;
+		}
 		const matchesAttachments = (row: Row, table: string) => {
 			const ids = attachmentIds(row.attachments_json, table);
 			return ids !== null && [...ids].every((id) => assetFacts[id] === "identical");
@@ -167,12 +232,12 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		// Keep the full-snapshot fingerprint so a repeat is recognized even
 		// after an incoming-only descendant has been reparented to its copy.
 		const hash = createHash("sha256").update(canonicalJsonString(backupChat));
-		if ([...backup.unscoped].some(([table, rows]) => canonicalRows(rows) !== canonicalRows(current.unscoped.get(table) ?? []))) continue;
+		if ([...backup.unscoped].some(([table, rows]) => canonicalRows(rows) !== canonicalRows(current.unscoped.get(table) ?? []))) chatWide = true;
 		for (const [table, rows] of backup.all) if (!backup.unscoped.has(table)) hash.update(canonicalJsonString([table, canonicalRows(rows)]));
 		// Ownership of these rows follows the ordinary merge's FK/JSON rewriting;
 		// shared chat-level bindings with external owners must not be copied here.
 		if (work.rule.sites.some((site) => site.scope === "external" && site.column === "chat_id" && site.table !== "prompt_traces" && site.table !== "openrouter_requests" &&
-			db.query(`SELECT 1 FROM ${BACKUP_SCHEMA}.${q(site.table)} WHERE ${q(site.column)} = ? LIMIT 1`).get(id) !== null)) continue;
+			db.query(`SELECT 1 FROM ${BACKUP_SCHEMA}.${q(site.table)} WHERE ${q(site.column)} = ? LIMIT 1`).get(id) !== null)) chatWide = true;
 		const target = `brnch-merge-${hash.digest("hex")}`;
 		const existing = db.query<{ chat_id: string; parent_branch_id: string; forked_from_message_id: string }, [string]>("SELECT chat_id, parent_branch_id, forked_from_message_id FROM chat_branches WHERE id = ?").get(target);
 		const shared = (branchId: string) => {
@@ -214,8 +279,16 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			return { prefix: anchors, historyEqual, backupPrefix, live, incoming, swipes };
 		};
 		if (existing) {
-			if (existing.chat_id === id && shared(existing.parent_branch_id)?.prefix.has(existing.forked_from_message_id)) {
-				plans.set(encodedKey, { forks: [], seeds: [], alreadyImported: true, ownedRowIds: new Map() });
+			// BR-12c: a clean recognition of this chat's own prior import is a
+			// no-op (rows may still differ — the imported copy's ids do — but
+			// the plan has nothing to bring); anything else the fingerprint
+			// turns up (another chat owns the target, or the chat already
+			// carries a chat-wide difference) declines the chat — the policy
+			// decides it as before.
+			if (!chatWide && existing.chat_id === id && shared(existing.parent_branch_id)?.prefix.has(existing.forked_from_message_id)) {
+				plans.set(encodedKey, { kind: { kind: "no-op" }, plan: { forks: [], seeds: [], alreadyImported: true, ownedRowIds: new Map() } });
+			} else {
+				plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: false, chatWideConflict: true } });
 			}
 			continue;
 		}
@@ -244,14 +317,22 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			if (!anchor || historyEqual) { compatible = false; break; }
 			divergences.set(branch.id, { anchor, prefix });
 		}
-		if (!compatible) continue;
+		// BR-12c: a decline inside the branches' comparison is the branch
+		// scope of the conflict.
+		if (!compatible) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: true, chatWideConflict: chatWide } });
+			continue;
+		}
 		// Every shared child (including a diverged one) is anchored on its
 		// original branch. The link to its original parent must be proven too.
 		if (backup.branches.some((branch) => {
 			const parent = branch.parent_branch_id === null ? undefined : divergences.get(branch.parent_branch_id);
 			return current.byBranch.has(branch.id) && parent !== undefined &&
 				(branch.forked_from_message_id === null || !parent.prefix.has(branch.forked_from_message_id));
-		})) continue;
+		})) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: true, chatWideConflict: chatWide } });
+			continue;
+		}
 		const ownedRowIds = new Map<string, string[]>(work.rule.owns.map((table) => [table, []]));
 		const forks: { source: string; target: string; anchor: string; parent: string }[] = [];
 		const seeds: { table: string; source: string; target: string }[] = [];
@@ -264,13 +345,20 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 				ownedRowIds.get("message_variants")?.push(source);
 			}
 		}
-		if (!compatible) continue;
+		if (!compatible) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: true, chatWideConflict: chatWide } });
+			continue;
+		}
 		const targets = new Map<string, string>();
 		// Topological walk: an incoming-only child follows the selected archive
 		// copy of its parent, whereas a diverged shared child forks from itself
 		// («keep both»). Under «keep current» (BR-12b) the diverged shared
 		// child is skipped entirely — the user kept their branch — and only
-		// the branches only the backup has are imported.
+		// the branches only the backup has are imported. BR-12c: whether a
+		// diverged branch still BRINGS rows decides the kind — a divergence
+		// whose copy is already built again (liveTarget) is a no-op, never a
+		// conflict the policy must decide twice.
+		let divergencesBringRows = false;
 		const children = Map.groupBy(backup.branches, (branch) => branch.parent_branch_id);
 		const queue = [...(children.get(null) ?? [])];
 		for (let index = 0; index < queue.length; index++) {
@@ -335,6 +423,7 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			}
 			if (liveTarget && (liveTarget.chat_id !== id || liveTarget.parent_branch_id !== parent ||
 				(divergence ? liveTarget.forked_from_message_id === null || !divergence.prefix.has(liveTarget.forked_from_message_id) : liveTarget.forked_from_message_id !== anchor))) { compatible = false; break; }
+			if (divergence && !liveTarget) divergencesBringRows = true;
 			targets.set(branch.id, target);
 			for (const [table, rows] of family) for (const row of rows) {
 				if (typeof row.id !== "string") { compatible = false; break; }
@@ -353,7 +442,39 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			if (!liveTarget && divergence) forks.push({ source: branch.id, target, anchor: divergence.anchor, parent: branch.id });
 			else if (!liveTarget && reanchorTo !== undefined) forks.push({ source: branch.id, target, anchor: reanchorTo.anchor, parent: reanchorTo.parent });
 		}
-		if (compatible) plans.set(encodedKey, { forks, seeds, alreadyImported: ![...ownedRowIds.values()].some((ids) => ids.length > 0), ownedRowIds, swipeIndices });
+		if (!compatible) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: true, chatWideConflict: chatWide } });
+			continue;
+		}
+		// ── BR-12c: the chat's kind, the planner's own answer. A divergence
+		// that still BRINGS rows (its copy is not built yet) is a branch
+		// changed on both sides — a conflict the policy decides; a chat-wide
+		// difference is likewise, and WHOLE: the ordinary entity path (a fresh
+		// whole-chat copy under «keep both», the narrowed replacement under
+		// «take from backup», nothing under «keep current») — the planner
+		// emits no plan for it, exactly as before this unit. Under «take from
+		// backup» a conflict chat consults no plan at all: the replacement
+		// brings every row. A divergence whose copies are all already imported
+		// brings nothing and is a NO-OP, never a conflict asked twice. Without
+		// any conflict, the plan answers for the chat: rows to bring →
+		// addition; nothing to bring → no-op.
+		const hasRows = [...ownedRowIds.values()].some((ids) => ids.length > 0);
+		if (chatWide) {
+			plans.set(encodedKey, { kind: { kind: "conflict", branchConflict: divergencesBringRows, chatWideConflict: true } });
+			continue;
+		}
+		if (divergences.size > 0 && divergencesBringRows) {
+			plans.set(encodedKey, takeBackup
+				? { kind: { kind: "conflict", branchConflict: true, chatWideConflict: false } }
+				: {
+					kind: { kind: "conflict", branchConflict: true, chatWideConflict: false },
+					plan: { forks, seeds, alreadyImported: !hasRows, ownedRowIds, swipeIndices },
+				});
+			continue;
+		}
+		plans.set(encodedKey, hasRows
+			? { kind: { kind: "addition" }, plan: { forks, seeds, alreadyImported: false, ownedRowIds, swipeIndices } }
+			: { kind: { kind: "no-op" }, plan: { forks: [], seeds, alreadyImported: true, ownedRowIds, swipeIndices } });
 	}
 	return plans;
 }

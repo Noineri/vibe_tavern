@@ -197,7 +197,15 @@ export interface BackupValidateWireResponse {
    *  file-only content roots (merge-file-plan.ts's MERGE_FILE_ROOTS —
    *  `themes` and one key per supported user skill root), so file-backed
    *  themes and skills participate in the preview and the conflict choice
-   *  like every other content. */
+   *  like every other content. Since BR-12c the `chats` entry additionally
+   *  always carries `added` (chats the backup merely adds to — a branch only
+   *  it has, unused rerolls; not a conflict, no policy asked for them),
+   *  `branchConflicts` and `chatWideConflicts` (the conflicting chats split
+   *  by where their difference lies — a branch changed on both sides vs the
+   *  chat's own row, a chat-wide row or a binding; a chat carrying both
+   *  scopes counts in both and once in `conflict`), and its `identical`
+   *  absorbs the no-op chats (rows differ, nothing to bring: `identical` =
+   *  both − conflict − added). Every other root keeps its three buckets. */
   readonly mergeAnalysis: MergeAnalysis;
   readonly secretsIncluded: boolean;
   readonly tracesIncluded: boolean;
@@ -340,6 +348,11 @@ export interface BackupRuntimeApi {
    * both sides with no differing row) and in conflict (on both sides with
    * at least one differing row). Never-analysed roots — the traces family,
    * the `assets` pseudo-root — carry zeros: the current install wins there.
+   * Since BR-12c the chats entry carries the three extra fields documented
+   * on `mergeAnalysis` above: a chat is a conflict only for a branch
+   * changed on both sides or a chat-wide difference, and what the backup
+   * merely adds to an existing chat counts under `added` — the preview asks
+   * for a policy only for the conflicts.
    *
    * Stable refusal reasons in `details.reason` (BR-10's i18n keys):
    * `invalid_staging_path`, `unknown_upload`, `unsafe_entry`,
