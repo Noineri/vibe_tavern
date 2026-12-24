@@ -265,16 +265,23 @@ describe("assembleCoauthorPrompt: the baseline on the everyday editor path", () 
    * list, the clean flag. The markdown mirrors the client's pure emitter
    * `draftToBody` (apps/web/src/components/build/editors/vibe-md-sync.ts) as
    * an equivalent literal — the client's own module is not importable from a
-   * services/api test: emitSection trims newlines at both ends, the sections
-   * join with a blank line, 3+ newline runs collapse to two, per-line
-   * trailing spaces strip, one trailing newline. The synthesized GREETINGS
-   * section rides the REAL db codecs — the same functions the client imports
-   * from `@vibe-tavern/db/codecs` (the server splits that section off before
-   * the profile codec runs; it is here for realism).
+   * services/api test. The emitter carries a section's text verbatim:
+   * emitSection trims a section's OUTER newlines and nothing else — the body
+   * is carried verbatim — an EMPTY body emits the bare heading, the sections
+   * join with exactly one blank line, and one trailing newline closes the
+   * body; the emitter runs no global pass over the finished body. The
+   * mirror's `emitSection` is the real one's shape; the passes it keeps over
+   * the joined body are no-ops on this file's canonical fixtures. The
+   * synthesized GREETINGS section rides the REAL db codecs — the same
+   * functions the client imports from `@vibe-tavern/db/codecs` (the server
+   * splits that section off before the profile codec runs; it is here for
+   * realism).
    */
   function editorBuffer(row: Character, over?: { description?: string; cardClean?: boolean }): CoauthorEditorState {
-    const emitSection = (heading: string, body: string): string =>
-      `# ${heading}\n${(body ?? "").replace(/^\n+|\n+$/g, "")}`;
+    const emitSection = (heading: string, body: string): string => {
+      const trimmed = (body ?? "").replace(/^\n+|\n+$/g, "");
+      return trimmed ? `# ${heading}\n${trimmed}` : `# ${heading}`;
+    };
     const sections = [
       emitSection("PERSONALITY", over?.description ?? row.description),
       emitSection("SCENARIO", row.defaultScenario || ""),
