@@ -1206,8 +1206,24 @@ For each of those fields Apply reads the saved row in the node's own representat
 A field the draft did not change is never written, so a merge's or an editor's change to it survives by itself.
 The refusal is read twice: before the character update, so that nothing is applied (`422` `lore_draft_conflict`, `cardUpdated: false`), and again inside the transaction before its first write, for a value that slipped in between (`cardUpdated: true` — the card was updated, the lore was not).
 A node without `fieldBaselines` — one the co-author created, or an edit proposed by a build before the decision — is written whole, every defined field, as before; so is a node whose row was deleted behind the draft's back.
-The character card's fields in the same Apply — the profile, the greetings, the tracker template — are not part of the decision and are written as before.
+The character card's fields in the same Apply follow the same rule by their own decision — see [The co-author's card proposal applies by fields](#the-co-authors-card-proposal-applies-by-fields).
 The interface words the refusal in its own language and names each conflict — the entry's title or the lorebook's name, and the field (`apps/web/src/lib/coauthor-lore-conflict.ts`; the sentences `coauthor.review.apply_conflict` and `coauthor.review.apply_conflict_card`).
+
+### The co-author's card proposal applies by fields
+
+A co-author's proposal can edit a character card that is already saved: the co-author rewrites a section, a greeting or the tracker template, and Apply writes the card back (`services/api/src/runtime/session/session-runtime-coauthor-apply.ts`).
+Apply writes a card proposal field by field (the owner's decision of 2026-12-23, AD-038), from `cardBaseline` on the request — digests of the card's fields at the start of the turn, the card the proposal was written against.
+The source follows the editor's buffer: a clean buffer, or no editor state, gives the working document (`buildCoauthorWorkingDocument`) — a clean buffer that differs from the saved card is another window's change the proposal was written against stale; a dirty buffer gives the saved card — the user's unsaved edits are part of what Apply is asked to write.
+`services/api/src/domain/chat/coauthor-prompt.ts` builds it once per turn (`buildCoauthorCardBaseline`, `services/api/src/domain/coauthor/card-baseline.ts`), every profile tool's, greeting tool's and `set_tracker_template`'s result carries it, and the review envelope keeps it, so the client sends it back with the Apply (`apps/web/src/lib/coauthor-apply-aggregate.ts`).
+For each field Apply reads the saved card and decides with the lore's four readings: the proposal left the field as it was written against — not written; the saved value still equals the baseline — written; the saved value already equals the draft's — not written; neither — one and the same field changed on both sides, and the whole Apply is refused before anything is written (`422` `card_draft_conflict`, `details.conflicts`, one `{ field }` per conflict, an alternate greeting with its 1-based `index`).
+The card's refusal is read before the lore's.
+The card fields are the ones `mapCoauthorProfileToCharacterFields` writes plus `name`, derived from that mapping; the profile-authored extension keys carry their extension names.
+The saved card is projected through the same codec its profile text comes from, and the editor body carries a section's text verbatim (`draftToBody`, `apps/web/src/components/build/editors/vibe-md-sync.ts`) — so on the clean-buffer path the editor's wording of the card digests identically to the saved one.
+Greetings are decided per slot; an addition beyond the baseline keeps the live side's additions in place.
+The tracker template is one field.
+One reading is enough: while a live merge writes, every data-changing request is answered `503` `restore_merge_in_progress`.
+A request without `cardBaseline` — a proposal saved by a build before the decision — is written as before.
+The interface words the refusal in its own language and names each conflicting field — the field's own word, an alternate greeting's word with its index (`apps/web/src/lib/coauthor-card-conflict.ts`; the sentence `coauthor.review.apply_card_conflict`).
 
 ### Storage usage and trace cleanup
 

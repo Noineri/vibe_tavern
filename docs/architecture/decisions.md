@@ -1023,7 +1023,7 @@ Until the owner's decision of 2026-12-23 Apply overwrote every defined field of 
 - A field the draft did not change is never written: the saved row keeps its current value, and a merge's changes survive by themselves.
 - The refusal is read twice: before the character update, so that nothing is applied (`422` `lore_draft_conflict`, `cardUpdated: false`), and again inside the transaction before its first write, for a value that slipped in between (`cardUpdated: true` — the card was updated, the lore was not).
 - A node without `fieldBaselines` — one the co-author created, or an edit proposed by a build before this decision — is written whole, as before; so is a node whose row was deleted behind the draft's back.
-- The character card's fields in the same Apply are not part of the decision: the profile, the greetings and the tracker template are written as before.
+- The character card's fields in the same Apply follow the same rule by their own decision — AD-038.
 
 **Rationale:**
 - The end user's convenience: a merge's result must not be undone by an Apply made in good faith, and an Apply must not be refused over a field it never touched.
@@ -1034,4 +1034,42 @@ Apply's equality is by value — arrays in order, object keys unordered — so a
 
 **Evidence:** `packages/db/test/coauthor-lore-apply.test.ts` (the decision per field), `services/api/test/lore-draft-state.test.ts` (the baseline's derivation), `services/api/test/coauthor-apply.test.ts` (the refusal before the character update), `apps/web/src/api/coauthor-lore-conflict.test.ts`, `apps/web/src/lib/coauthor-lore-conflict.test.ts` and `apps/web/src/components/coauthor/CoauthorCharacterForm.lore-conflict.test.tsx` (the typed refusal and its sentence).
 
-**Revisit trigger:** the same protection for the character card's fields; a need to keep both values of a conflicting field instead of refusing.
+**Revisit trigger:** a need to keep both values of a conflicting field instead of refusing.
+
+## AD-038: A Card Proposal Applies Field by Field
+
+**Context:** A co-author's proposal can edit a character card that is already saved: the co-author rewrites a section, a greeting or the tracker template, and Apply writes the card back (`services/api/src/runtime/session/session-runtime-coauthor-apply.ts`).
+Until the owner's decision of 2026-12-23 Apply wrote everything the request carried — the whole profile, the greetings, the template — so the sections the co-author never touched were reverted to what the co-author had seen.
+A merge that lands while a proposal waits (AD-036: the page reloads and the review comes back from its envelope) is silently undone by the next Apply.
+
+| Approach | Description | Problem |
+|----------|-------------|-------------|
+| Rebase the selected hunks onto the live card, line by line | A three-way merge of the live text, the proposal's base and the chosen hunks | The project has no three-way merge (jsdiff as installed compares two texts); the conflict is a line range, which the refusal cannot name in a sentence the user can act on |
+| Send the baseline's values with the proposal | The whole card as the proposal was written against it, in every tool result | Every persisted tool result grows by a second copy of the card |
+| **Digests of the card at the start of the turn, decided per field** | The server digests each card field once per turn, attaches the digests to every proposal-carrying tool result, and Apply compares the draft, the baseline and the saved card per field | A section changed on both sides is refused whole — the user deselects it and asks again; no line-level merge |
+
+**Decision:** Apply writes a card proposal field by field (`services/api/src/domain/coauthor/card-baseline.ts`), from `cardBaseline` on the request — the same four readings as AD-037.
+- The baseline is the card the proposal was written against, taken once at the start of the turn (`services/api/src/domain/chat/coauthor-prompt.ts`).
+- Its source follows the editor's buffer: a clean buffer, or no editor state at all, gives the working document (`buildCoauthorWorkingDocument` — the editor's fields over the saved profile, the one document every profile tool composes on), because a clean buffer that differs from the saved card means another window saved a change the proposal was written against stale; a dirty buffer gives the saved card, because the user's unsaved edits are part of what Apply is asked to write, never a change behind its back.
+- Each field is a SHA-256 digest of a canonical JSON form (keys sorted at every depth, arrays in order) — small enough to ride every result; the form is frozen, because baselines are persisted and compared later.
+- Every profile tool's, greeting tool's and `set_tracker_template`'s result carries the baseline (`packages/api-contracts/src/schemas/chat-schema.ts`, `coauthorCardBaselineSchema`), so it survives the persisted tool row and the review envelope (`coauthor-review.ts`); the client hands it back with the Apply request (`apps/web/src/lib/coauthor-apply-aggregate.ts`).
+- The card fields are the ones `mapCoauthorProfileToCharacterFields` writes plus `name` — derived from that mapping, never a second list; the profile-authored extension keys carry their extension names, `creator` and `character_version`.
+- The saved card is projected through the same codec its profile text comes from, and the editor body carries a section's text verbatim (`draftToBody`), so an unchanged card digests identically to its baseline.
+- A field the proposal left alone is never written: the saved card keeps its current value, and a merge's changes survive by themselves.
+- A field changed on both sides refuses the whole Apply before anything is written (`422` `card_draft_conflict`, `details.conflicts`, one `{ field }` per conflict, an alternate greeting with its 1-based `index`).
+- The card's refusal is read before the lore's: a request whose card and lore both conflict answers the card's first.
+- Greetings are decided per slot; a slot beyond the baseline is an addition — the live side's additions keep their places and the draft's follow them.
+- The tracker template is one field.
+- One reading is enough where the lore has two: while a live merge writes, every data-changing request is answered `503` `restore_merge_in_progress`, so an Apply and a merge never interleave.
+- What the single reading does not guard is a write inside the Apply's own few milliseconds between its reading and `character.update`.
+- A request without `cardBaseline` — a proposal saved by a build before this decision — is written as before.
+
+**Rationale:**
+- The end user's convenience: a merge's result must not be undone by an Apply made in good faith, the sections the co-author did not touch must not be refused or rewritten, and a request may be made while the card is not yet saved — those unsaved edits land with the proposal, as they did before.
+- The refusal names each field and tells what to do next — ask the co-author to redo the edits on the current values, or deselect them and apply the rest — in the interface's language (`apps/web/src/lib/coauthor-card-conflict.ts`; the sentence `coauthor.review.apply_card_conflict`).
+
+**Trade-off:** a section changed on both sides is refused whole, where a line-level merge could have kept both; the millisecond window inside the Apply stays open, because the character update is not a transaction.
+
+**Evidence:** `services/api/test/coauthor-card-baseline.test.ts` (the decision per field, per slot and for the template), `services/api/test/coauthor-tools-card-baseline.test.ts` (the baseline built once per turn; the clean, the dirty and the stale buffer through the real prompt builder), `services/api/test/coauthor-apply.test.ts` (the refusal before any write; a clean Apply leaving a change in place), `apps/web/src/components/build/editors/vibe-md-sync.test.ts` (the editor's wording of a section through the real codec), `apps/web/src/lib/coauthor-apply-aggregate.test.ts`, `apps/web/src/api/coauthor-lore-conflict.test.ts`, `apps/web/src/lib/coauthor-card-conflict.test.ts` and `apps/web/src/components/coauthor/CoauthorCharacterForm.card-conflict.test.tsx` (the baseline on its way back, the typed refusal, its list and its sentence).
+
+**Revisit trigger:** a line-level rebase of the selected hunks onto the live card; a need to keep both values of a conflicting field instead of refusing; a transactional character update that would close the window inside the Apply.
