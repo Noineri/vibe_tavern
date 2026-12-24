@@ -1055,6 +1055,9 @@ The result is the preview: version, date, entity counts per root, the two flags,
 **3. Merge analysis.** `analyseStagedBackupForMerge` (`backup-merge-analysis.ts`) brings the staged snapshot to the current shape on its own temp copy — the `createDb` migrations and the two storage passes, with the staged tree as their data dir — and compares it with the current database, opened read-only.
 Each root entity of the backup is counted `new` (only in the backup), `identical` (on both sides, no differing row) or `conflict` (on both sides, at least one differing row) — per root entity, never half an entity.
 Roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
+A chat present on both sides is read by its branches before it is counted (BR-12c, "The branch-aware chat merge" below): the branch planner's comparison gives it its kind, the `chats` entry carries three more counts for it — `added`, `branchConflicts`, `chatWideConflicts` — and its `identical` counts the chats whose backup is merely older too.
+The engine classifies a chat from the same comparison, so the preview and the apply never disagree about a chat.
+The analysis has no asset-file facts: a chat whose only difference lies in attachment files still counts as a conflict there, while the apply may call it an addition — the preview asks where nothing is lost, never the other way round.
 User themes and file-backed skills take part in the same comparison (RV-9, `merge-file-plan.ts` and `merge-file-inventory.ts`): the `themes/` folder and the skill folders of the coauthor, the experience copilot, the agent script and the agent sidechat are compared file by file — new, identical or conflicting — and the single conflict choice decides them together with the entities.
 
 **4. Staging.** `stageReplaceRestore` (`restore-service.ts`) writes nothing live while the server runs — only inside the excluded `backups/` tree:
@@ -1121,13 +1124,13 @@ A live merge has no copy to overtake and records neither that fact nor a drift r
 
 ### The merge
 
-`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-result.ts`, `merge-apply-statements.ts`, `merge-apply-insert.ts`, `merge-apply-skip-pass.ts`, `merge-apply-dependents.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a destination it is told: the working database itself when the caller names the live destination (`writeIntoLiveDatabase`, BR-13a) — the only caller today, the live merge — or, by default, a `VACUUM INTO` copy of the current database, the engine's shape before BR-13, which no restore path uses now.
+`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-result.ts`, `merge-apply-statements.ts`, `merge-apply-insert.ts`, `merge-apply-skip-pass.ts`, `merge-apply-arrivals.ts`, `merge-apply-dependents.ts`, `merge-chat-branches.ts`, `merge-chat-branch-keep.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a destination it is told: the working database itself when the caller names the live destination (`writeIntoLiveDatabase`, BR-13a) — the only caller today, the live merge — or, by default, a `VACUUM INTO` copy of the current database, the engine's shape before BR-13, which no restore path uses now.
 The user makes ONE conflict choice, and it applies to every conflict per root entity:
 
 | Policy | Entities only in the backup | A conflicting entity |
 |---|---|---|
-| `keep-current` | arrive | stays as it is — nothing arrives |
-| `take-backup` | arrive | its own family rows are replaced by the backup's; its root row is updated, never deleted |
+| `keep-current` | arrive | stays as it is — nothing of it arrives; for a chat, what the backup merely adds still arrives (the branch-aware chat merge, below) |
+| `take-backup` | arrive | its own family rows are replaced by the backup's; its root row is updated, never deleted; a chat keeps the branches only the current side has (below) |
 | `keep-both` | arrive | the backup's copy is inserted beside the current one under a fresh id |
 
 - A root row is never deleted: its `ON DELETE CASCADE` would reach other families — deleting a character would cascade away the user's current chats with it.
@@ -1145,6 +1148,27 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 - User themes and file-backed skills follow the same three policies (RV-9, RV-10): their planned operations are applied with the merged database by the same move-aside-then-in primitive — at once by a live merge, and by the start-up hook for a marker an older build wrote; `keep-both` lands a differing file beside the current one under a fresh name (`-2`, `-3`), and a file the archive does not carry is never moved aside.
 - The write phase is one transaction with deferred foreign keys, opened with `BEGIN IMMEDIATE` before the classification reads for both destinations: a reference nobody rewrote fails at commit and the merge refuses with `merge_apply_failed` — a copy destination is removed, the working database is rolled back to exactly what it was — never half-installed.
   The two rituals of a packed copy, the journal-mode switch and the removal of a failed copy, never touch the live file: they would take the working database out of WAL.
+
+### The branch-aware chat merge
+
+A chat is merged by its branches, not as one row set (BR-12): a branch materializes its whole history, so each one stands alone — only the fork anchor points into its parent.
+The branch planner (`merge-chat-branches.ts`) draws the plan and, from the same comparison, gives every chat present on both sides its kind: `identical`; `no-op` — rows differ, but the backup brings nothing the current side lacks; `addition` — the backup adds to the chat and changes nothing the current side has; or `conflict` — in a branch (a tail beyond the common messages on either side, another selected reply followed by play, an earlier message edited on one side), in the chat itself (its own row, its chat-wide rows, a tree that cannot be read), or both.
+The analysis counts by that kind and the engine classifies by it; only the plan depends on the policy.
+
+| Policy, for a chat | A branch only the current side has | A branch only the backup has | A branch changed on both sides |
+|---|---|---|---|
+| `keep-current` | stays | arrives in the same chat — anchored where the backup has it, or, when it forks inside a tail that does not arrive, as a separate branch of its parent anchored at the parent's last common message, its history whole | does not arrive |
+| `take-backup` | stays, with everything hanging on it | arrives through the replacement | the backup's version replaces the current one's |
+| `keep-both` | stays | arrives in the same chat | becomes another branch of the same chat, anchored at the last common message |
+
+- A chat that is not a conflict is never replaced: a `no-op` chat is left as it is, and an `addition` chat receives its rows under every policy and counts as added.
+- Unused rerolls on a shared reply arrive on their message under every policy; the local selection is kept — an arriving variant is never selected.
+- A backup branch that is merely older than the current one — every message of it already stands on the current side — is an equal history: it adds no copy under `keep-both`.
+- A difference in the chat itself — its title, its chat-wide rows — is decided whole by the policy: `keep-both` copies the chat, `take-backup` replaces it, and `keep-current` keeps the chat's own row while what the backup adds to it still arrives.
+- The one case `take-backup` refuses: a branch only the current side has whose fork anchor the replacement would delete — the refusal is `merge_branch_anchor_lost`, with the branch's label in `details.branch`, thrown before anything is written, and its sentence names the two ways out.
+- `merge-chat-branch-keep.ts` holds `take-backup`'s narrowed delete and that refusal; `merge-apply-arrivals.ts` decides which entities arrive; the dependents of what arrives follow it under every policy (`merge-apply-dependents.ts`).
+- The same archive a second time recognizes its own copies: the analysis counts what was brought as identical, and the merge writes nothing.
+- The scenario matrix pins every scenario under every policy, cell by cell (`services/api/test/branch-merge-matrix-*.test.ts` over `services/api/test/fixtures/branch-merge-matrix-fixture.ts`); `branch-merge-chat-kinds.test.ts` carries the kinds and the preview's agreement with the apply, `branch-merge-keep-branches.test.ts` the keep and the refusal, `branch-merge-incoming-branches.test.ts` the arrivals.
 
 ### Restore from the archives list
 

@@ -1073,3 +1073,36 @@ A merge that lands while a proposal waits (AD-036: the page reloads and the revi
 **Evidence:** `services/api/test/coauthor-card-baseline.test.ts` (the decision per field, per slot and for the template), `services/api/test/coauthor-tools-card-baseline.test.ts` (the baseline built once per turn; the clean, the dirty and the stale buffer through the real prompt builder), `services/api/test/coauthor-apply.test.ts` (the refusal before any write; a clean Apply leaving a change in place), `apps/web/src/components/build/editors/vibe-md-sync.test.ts` (the editor's wording of a section through the real codec), `apps/web/src/lib/coauthor-apply-aggregate.test.ts`, `apps/web/src/api/coauthor-lore-conflict.test.ts`, `apps/web/src/lib/coauthor-card-conflict.test.ts` and `apps/web/src/components/coauthor/CoauthorCharacterForm.card-conflict.test.tsx` (the baseline on its way back, the typed refusal, its list and its sentence).
 
 **Revisit trigger:** a line-level rebase of the selected hunks onto the live card; a need to keep both values of a conflicting field instead of refusing; a transactional character update that would close the window inside the Apply.
+
+## AD-039: A Chat Merges by Its Branches
+
+**Context:** The base merge (BR-7, BR-8) treats an entity as one row set — any differing family row is a conflict, and the one policy decides the whole entity.
+For a chat that loses branches both ways: under `take-backup` the whole family was deleted, so a branch only the current side has vanished; under `keep-current` nothing arrived, so a branch only the backup has never came.
+The owner's observation of 2026-12-11 — chats have branches — and her order to record this in the backup plan as a follow-up unit after all the others.
+A branch materializes its whole history, so each one stands alone.
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Keep the whole-chat rule | One row set per chat; the one policy decides it all | A local-only branch is lost under `take-backup`; a branch only the backup has never arrives under `keep-current`; the preview asks for a policy where there is nothing to decide |
+| A classifier beside the planner | The analysis derives a chat's kind on its own | Two comparisons of the same histories one day disagree: the preview promises what the apply breaks, and a chat the preview does not flag is replaced under `take-backup` when another conflict made the user choose that policy |
+| **The planner's comparison is the classification, read by the analysis and the engine** | One comparison answers every chat's kind; only the plan depends on the policy | Every flagged chat's branches are read once more during the preview |
+
+**Decision:** A chat present on both sides gets one of four kinds from the branch planner (`services/api/src/domain/backup/merge-chat-branches.ts`) — `identical`, `no-op`, `addition`, or `conflict` in a branch, in the chat itself, or both; the analysis counts by it (`backup-merge-analysis.ts`) and the engine classifies by it (`backup-merge-apply.ts`).
+- A chat that is not a conflict is never replaced: an `addition` receives its rows under every policy and counts as added.
+- A branch only the backup has arrives wherever it forks — re-anchored at the parent's last common message when its own anchor lies in a tail that does not arrive under the chosen policy; unused rerolls arrive on their message with the local selection kept.
+- A branch only the current side has stays under `take-backup`, with everything hanging on it; the one case that cannot be kept whole — its fork anchor is a message the backup's version of its parent does not carry — refuses the merge before anything is written (`merge_branch_anchor_lost`, `merge-chat-branch-keep.ts`).
+- A backup branch that is merely older is an equal history: no copy under `keep-both`, and no truncation of the longer local history under any policy.
+- A difference in the chat itself is decided whole by the policy, separate from its branches: under `keep-current` the chat's own row stays and what the backup adds to it still arrives.
+- The preview tells the two scopes apart (`branchConflicts`, `chatWideConflicts`) and shows what the backup adds (`added`), and still asks for one policy.
+
+**Rationale:**
+- The end user's convenience: an incoming-only branch joins its chat without a conflict, a local-only branch stays — absence from an archive is not a deletion request — and the merge keeps its own description to the user, that new things are added.
+- One derivation: the plan's rule that the preview distinguish branch conflicts from chat-wide ones is honest only when the apply reads the same answer.
+
+**Trade-off:** A merge no longer rolls one chat back to an older state under `take-backup` — a chat whose backup is merely older is not a conflict; the replace mode remains the way.
+A longer tail in the backup stays a conflict: the data keeps no record of a deleted message, so nothing can verify a tail as a continuation.
+The preview has no asset-file facts and may ask for a chat whose only difference lies in attachment files — the safe direction: the apply then adds without a conflict and nothing is lost.
+
+**Evidence:** `services/api/test/branch-merge-matrix-*.test.ts` (every scenario under every policy, cell by cell), `branch-merge-chat-kinds.test.ts` (the kinds; the preview's agreement with the apply — a chat whose backup is merely older keeps its local tail under `take-backup` beside a replaced character), `branch-merge-keep-branches.test.ts` (the keep and the refusal), `branch-merge-incoming-branches.test.ts` (the arrivals, the re-anchoring), and the client's `restore-backup-block-merge-chips.test.tsx`.
+
+**Revisit trigger:** a provenance record for deleted messages — a tail could then be verified as a continuation; a second root branch per chat.

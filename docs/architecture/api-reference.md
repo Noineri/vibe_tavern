@@ -1932,6 +1932,7 @@ After a success the extracted set stays staged for the restore; after a refusal 
 - `vtVersion`, `createdAt` — from the manifest; `null` for a legacy data-dir zip without one.
 - `entityCounts` — rows per root entity of the backup (one count per `ROOT_ENTITIES` root; a missing table counts 0).
 - `mergeAnalysis` — per root entity, against THIS install: `new` (only in the backup), `identical` (on both sides, no differing row), `conflict` (on both sides, at least one differing row); roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
+  For `chats` three more counts ride along — `added`, `branchConflicts`, `chatWideConflicts`: a chat is in `conflict` only for a difference in a branch (a tail beyond the common messages, an edited message) or in the chat itself (its title, its settings), and a chat whose backup is merely older counts as `identical`.
 - `secretsIncluded`, `tracesIncluded` — the archive's two flags; both `true` for a legacy zip (it may carry anything).
 - `droppedEntries` — every extracted entry the exclusion list removed, with the exclusion's reason.
 - `directLocal` — `true` when the request came from the server's own device; the interface shows the restart warning only when it is `false` (RV-0).
@@ -1956,7 +1957,7 @@ A merge is refused with `409` `merge_while_busy` while a generation or a run is 
 **Response:** `200 { restartRequired: true }` for a replace — then the process stops serving and exits with the restart request code (75); the client shows a non-dismissable restart notice and reloads when the restored server answers.
 `200 { restartRequired: false }` for a merge — the server keeps serving, the outcome is already recorded (`GET /api/backup/restore/status`), and the client marks the return and reloads onto it.
 
-**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging or one live merge at a time, whichever stager runs), `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6) and `merge_while_busy` (a generation or a run is in progress); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied — nothing was staged, and on a live merge the working database is exactly as it was).
+**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging or one live merge at a time, whichever stager runs), `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6) and `merge_while_busy` (a generation or a run is in progress); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied — nothing was staged, and on a live merge the working database is exactly as it was); `merge_branch_anchor_lost` (under `take-backup`, a branch only the current side has forks from a message the backup's version of its parent does not have — nothing was written, and `details.branch` carries the branch's label).
 
 ### `GET /api/backup/restore/status`
 
