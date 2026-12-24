@@ -1,0 +1,369 @@
+/**
+ * The BR-12 merge matrix — the TAIL AND FORK cells (S4 the backup longer,
+ * S5 the local longer, S6 two continuations, S9 an older edit, S11 an
+ * incoming tail with a nested fork, S12 a local fork beyond the incoming
+ * parent), each under all three conflict policies. Characterization only:
+ * these pins photograph TODAY's engine. The cells where "take from backup"
+ * takes a local-only continuation or fork with the replacement (S5, S6, S12)
+ * are pinned as they ran and named as losses — the fix is another unit's,
+ * and it rewrites these pins with its change.
+ *
+ * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
+ */
+import { beforeAll, describe, expect, it } from "bun:test";
+import {
+	analysisOf,
+	applied,
+	baseMessages,
+	branch,
+	cleanIntegrity,
+	chatOf,
+	createMatrixFixture,
+	msg,
+	runCell,
+	type BuiltScenario,
+	type MatrixFixture,
+	type MergePolicy,
+	type ScenarioId,
+} from "./fixtures/branch-merge-matrix-fixture.js";
+
+/**
+ * The full live pipeline per cell (validation with its analysis, the restore
+ * point, the merge, the media ops) costs well past bun's 5s default while the
+ * suite runs beside it — SU-12/A2 discipline: explicit headroom, no assertion
+ * changes. Measured ~1.5s per cell solo; the headroom covers a loaded runner.
+ */
+const CELL_TIMEOUT_MS = 60_000;
+const SETUP_TIMEOUT_MS = 120_000;
+
+/** The incoming/local tail messages, as the fixture's extend builds them. */
+const tail = (userContent: string, assistantContent: string) => [msg(userContent), msg(assistantContent)];
+
+describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", () => {
+	let fixture: MatrixFixture;
+	let scenarios: Partial<Record<ScenarioId, BuiltScenario>>;
+
+	beforeAll(async () => {
+		fixture = await createMatrixFixture();
+		scenarios = {};
+		for (const id of ["S4", "S5", "S6", "S9", "S11", "S12"] as ScenarioId[]) scenarios[id] = await fixture.buildScenario(id);
+	}, SETUP_TIMEOUT_MS);
+
+	/** Run one cell and pin it with ONE literal. */
+	const cell = (id: ScenarioId, policy: MergePolicy) => runCell(fixture, scenarios[id]!, policy, `${id.toLowerCase()}-${policy}`);
+
+	it("S4 under keep-current keeps the local tail and loses the backup's", async () => {
+		expect(await cell("S4", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S4 under take-backup extends the root with the backup's tail", async () => {
+		expect(await cell("S4", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The local side carried nothing beyond the shared prefix here, so
+			// the replacement loses nothing — the root ends as the backup's.
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S4 under keep-both imports the backup's continuation as another branch anchored at a2", async () => {
+		expect(await cell("S4", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The branch-aware import: the diverged root's incoming history
+			// joins the SAME chat as a merge-copy fork of the root, anchored at
+			// the last shared message (a2), carrying the whole materialized
+			// history.
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("Matrix chat (imported)", "merge-copy", "Matrix chat", "root", "a2", [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+						branch("root", "store", "Matrix chat", null, null, baseMessages()),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S5 under keep-current keeps the local tail", async () => {
+		expect(await cell("S5", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S5 under take-backup loses the local-only tail", async () => {
+		expect(await cell("S5", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// THE LOSS: the replacement deletes the chat's whole current
+			// family; the local-only u3/a3 vanish and the root is exactly the
+			// backup's shorter history. Photographed as it ran.
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S5 under keep-both keeps the local tail and copies the shared prefix into another branch", async () => {
+		expect(await cell("S5", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// TODAY's shape: the backup's SHORTER history is treated as a
+			// divergence from the local root's tail, so the engine imports it
+			// as a fork anchored at a2 — a redundant copy of the chat's own
+			// shared prefix. Photographed as it ran.
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("Matrix chat (imported)", "merge-copy", "Matrix chat", "root", "a2", baseMessages()),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S6 under keep-current keeps the local continuation and loses the backup's", async () => {
+		expect(await cell("S6", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S6 under take-backup loses the local continuation", async () => {
+		expect(await cell("S6", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// THE LOSS: the replacement takes the whole root family; the local
+			// u3/a3 are gone and the incoming continuation stands in their
+			// place. Photographed as it ran.
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S6 under keep-both keeps both continuations in one chat", async () => {
+		expect(await cell("S6", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The branch-aware import: two histories in one chat, the incoming
+			// one as a merge-copy fork anchored at the shared a2.
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("Matrix chat (imported)", "merge-copy", "Matrix chat", "root", "a2", [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S9 under keep-current keeps the unedited u1", async () => {
+		expect(await cell("S9", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S9 under take-backup takes the edited u1", async () => {
+		expect(await cell("S9", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The replacement applies the incoming edit to the SAME chat; the
+			// original u1 text is overwritten (nothing else differs here).
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("root", "store", "Matrix chat", null, null, [
+							msg("u1 edited on the incoming device"),
+							...baseMessages().slice(1),
+						]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S9 under keep-both keeps the original chat and imports the edited one as a second chat", async () => {
+		expect(await cell("S9", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// TODAY's shape: an edit at index 0 leaves no shared prefix, the
+			// branch import has no anchor and declines, so «keep both» falls to
+			// the ordinary entity path — the edited chat arrives WHOLE as a
+			// second chat under a fresh id. Photographed as it ran.
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())]),
+					chatOf("Matrix chat (imported)", "uuid", "Matrix chat", "root", [
+						branch("root", "uuid", "Matrix chat", null, null, [msg("u1 edited on the incoming device"), ...baseMessages().slice(1)]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S11 under keep-current loses the incoming tail and its nested fork", async () => {
+		expect(await cell("S11", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S11 under take-backup takes the tail and the nested fork", async () => {
+		expect(await cell("S11", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The whole backup family replaces the local one — tail and nested
+			// fork arrive with their own ids; the local side carried nothing
+			// extra here, so nothing is lost.
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("incoming child", "store", "incoming child", "root", "incoming a3", [
+							...baseMessages(),
+							...tail("incoming u3", "incoming a3"),
+							msg("incoming child message"),
+						]),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S11 under keep-both imports the tail and the nested fork beside the current root", async () => {
+		expect(await cell("S11", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The branch-aware import: the diverged root arrives as a
+			// merge-copy fork anchored at a2, and the incoming-only child
+			// follows its parent's COPY (anchored inside the imported branch).
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("Matrix chat (imported)", "merge-copy", "Matrix chat", "root", "a2", [...baseMessages(), ...tail("incoming u3", "incoming a3")]),
+						branch("incoming child (imported)", "merge-copy", "incoming child", "Matrix chat (imported)", "incoming a3", [
+							...baseMessages(),
+							...tail("incoming u3", "incoming a3"),
+							msg("incoming child message"),
+						]),
+						branch("root", "store", "Matrix chat", null, null, baseMessages()),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S12 under keep-current keeps the local fork", async () => {
+		expect(await cell("S12", "keep-current")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			apply: applied("keep-current", { inserted: 0, overwritten: 0, keptBoth: 0 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("local child", "store", "local child", "root", "local a3", [
+							...baseMessages(),
+							...tail("local u3", "local a3"),
+							msg("local child message"),
+						]),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S12 under take-backup loses the local fork beyond the incoming parent", async () => {
+		expect(await cell("S12", "take-backup")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// THE LOSS: the backup knows nothing beyond a2, yet the replacement
+			// deletes the whole current family — the local u3/a3 AND the fork
+			// anchored beyond them vanish. Photographed as it ran.
+			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			state: {
+				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+
+	it("S12 under keep-both keeps the local fork and imports the backup's root as another branch", async () => {
+		expect(await cell("S12", "keep-both")).toEqual({
+			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
+			// The branch-aware import adds the backup's shorter root as a
+			// merge-copy fork; the local fork (anchored beyond the backup's
+			// history) stays untouched.
+			apply: applied("keep-both", { inserted: 0, overwritten: 0, keptBoth: 1 }),
+			state: {
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("Matrix chat (imported)", "merge-copy", "Matrix chat", "root", "a2", baseMessages()),
+						branch("local child", "store", "local child", "root", "local a3", [
+							...baseMessages(),
+							...tail("local u3", "local a3"),
+							msg("local child message"),
+						]),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
+				integrity: cleanIntegrity(),
+			},
+		});
+	}, CELL_TIMEOUT_MS);
+});
