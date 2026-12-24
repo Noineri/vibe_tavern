@@ -270,8 +270,6 @@ describe("assembleCoauthorPrompt: the baseline on the everyday editor path", () 
    * is carried verbatim — an EMPTY body emits the bare heading, the sections
    * join with exactly one blank line, and one trailing newline closes the
    * body; the emitter runs no global pass over the finished body. The
-   * mirror's `emitSection` is the real one's shape; the passes it keeps over
-   * the joined body are no-ops on this file's canonical fixtures. The
    * synthesized GREETINGS section rides the REAL db codecs — the same
    * functions the client imports from `@vibe-tavern/db/codecs` (the server
    * splits that section off before the profile codec runs; it is here for
@@ -288,7 +286,7 @@ describe("assembleCoauthorPrompt: the baseline on the everyday editor path", () 
       emitSection("EXAMPLES", row.mesExample || ""),
     ];
     sections.push(emitSection("GREETINGS", compileGreetingsInline(greetingsFromCharacter(row.firstMessage ?? "", row.alternateGreetings))));
-    const body = sections.join("\n\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]+$/gm, "").trimEnd() + "\n";
+    const body = sections.join("\n\n") + "\n";
     return {
       card: {
         name: row.name,
