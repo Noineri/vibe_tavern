@@ -1,11 +1,10 @@
 /**
  * The BR-12 merge matrix — the BRANCH cells (S1 identical, S2 incoming-only
  * branch, S3 local-only branch, S10 chat-wide rename), each under all three
- * conflict policies. Characterization only: these pins photograph TODAY's
- * engine (the packet's facts: "take from backup" deletes a conflicting
- * chat's whole family, "keep current" brings nothing of it). A cell that
- * shows a data loss is pinned as it ran and says so in its name — the fix is
- * another unit's, and it rewrites these pins with its change.
+ * conflict policies. The pins photograph the engine as it runs: since BR-12a
+ * "take from backup" keeps every branch only the current side has (S3 — the
+ * unit that made the change rewrote the cell), while "keep current" still
+ * brings nothing of a conflicting chat (another unit's to change).
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -156,15 +155,25 @@ describe("branch merge matrix — branches (S1, S2, S3, S10)", () => {
 		});
 	}, CELL_TIMEOUT_MS);
 
-	it("S3 under take-backup loses the local-only branch and its message", async () => {
+	it("S3 under take-backup keeps the local-only branch and its message", async () => {
 		expect(await cell("S3", "take-backup")).toEqual({
 			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			// THE LOSS: the replacement deletes the chat's whole current family
-			// — the local-only fork and its message vanish with it; what is
-			// left is exactly the backup's root. Photographed as it ran.
+			// BR-12a: the narrowed delete keeps the local-only fork with its
+			// message — absence from the archive is not a deletion request.
+			// The root is replaced by the backup's (identical here), and the
+			// fork's anchor u2 stands in the backup's root rows, so the fork
+			// keeps its anchor by id. Nothing is skipped and nothing doubled.
 			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
 			state: {
-				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("local fork", "store", "local fork", "root", "u2", [
+							...baseMessages().slice(0, 3),
+							{ content: "local fork message", variants: [{ content: "local fork message", selected: true }] },
+						]),
+						branch("root", "store", "Matrix chat", null, null, baseMessages()),
+					]),
+				],
 				integrity: cleanIntegrity(),
 			},
 		});

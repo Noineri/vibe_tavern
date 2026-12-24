@@ -1,8 +1,10 @@
 /**
  * Shared fixture for the BR-12 branch-aware merge matrix (the
  * characterization units that pin how today's merge treats a chat's branches
- * under each conflict policy). NOT a test file — the hygiene guard scans
- * `*.test.ts` files only; every matrix test file imports its cells from here.
+ * under each conflict policy) and for BR-12a's own keep-the-branch pins,
+ * which build their scenarios through {@link buildCustomScenario}. NOT a test
+ * file — the hygiene guard scans `*.test.ts` files only; every matrix test
+ * file imports its cells from here.
  *
  * The harness mirrors `services/api/test/merge-chat-branches.test.ts`'s
  * `fixture()`: one base install on its own `vt-` root under `tmpdir()`
@@ -76,7 +78,9 @@ export interface SidePaths {
 }
 
 export interface BuiltScenario {
-	readonly id: ScenarioId;
+	/** A plan scenario's id (S1–S12), or `custom-N` for a BR-12a unit scenario
+	 *  built through {@link buildCustomScenario}. */
+	readonly id: string;
 	/** The changed current side — settled, closed, never merged into directly. */
 	readonly local: SidePaths;
 	/** The archive made from the changed incoming side. */
@@ -107,7 +111,9 @@ export interface CellApplyAnswer {
 
 export type CellApply =
 	| { readonly status: "applied"; readonly answer: CellApplyAnswer }
-	| { readonly status: "refused"; readonly kind: string; readonly details: Record<string, unknown> };
+	/** The refusal pins the server's own sentence too (BR-12a's anchor
+	 *  refusal is the first refused cell of the matrix). */
+	| { readonly status: "refused"; readonly kind: string; readonly message: string; readonly details: Record<string, unknown> };
 
 export interface CellVariantShape {
 	readonly content: string;
@@ -256,12 +262,24 @@ const SCENARIO_CHANGES: Readonly<Record<ScenarioId, { readonly local: SideChange
 	S12: { local: extendThenFork("local u3", "local a3", "local child", "local child message"), incoming: null },
 };
 
+/** Options of a {@link buildCustomScenario} build — the archive producer's
+ *  flags a BR-12a scenario needs beyond the matrix's defaults. */
+export interface CustomScenarioOptions {
+	/** Whether the archive claims to carry the trace family (the matrix's
+	 *  own archives are made with false; a promotion case needs true). */
+	readonly tracesIncluded?: boolean;
+}
+
 // ─── The fixture ─────────────────────────────────────────────────────────────
 
 export interface MatrixFixture {
 	readonly journal: RunningMigrationJournal;
 	readonly ids: FixtureIds;
 	buildScenario(id: ScenarioId): Promise<BuiltScenario>;
+	/** A BR-12a unit scenario: the named side changes on fresh copies of the
+	 *  base, archived like every matrix scenario (the trace flag via the
+	 *  options; the matrix's own default is false). */
+	buildCustomScenario(local: SideChange, incoming: SideChange | null, options?: CustomScenarioOptions): Promise<BuiltScenario>;
 	/** A FRESH copy of a side's data directory — the only thing an apply may
 	 *  run on (the live merge writes the working database). */
 	prepareCell(side: SidePaths, label: string): Promise<SidePaths>;
@@ -334,7 +352,7 @@ export async function createMatrixFixture(): Promise<MatrixFixture> {
 	// The archive is made from a THROWAWAY copy of the incoming side so the
 	// producer's temp snapshot in its own backups/ never lands in a cell.
 	let archiveAttempts = 0;
-	const makeArchive = async (side: SidePaths): Promise<string> => {
+	const makeArchive = async (side: SidePaths, tracesIncluded: boolean): Promise<string> => {
 		const source = join(root, `archive-src-${archiveAttempts++}`);
 		await copyTree(side.dir, source);
 		const archivePath = join(root, `archive-${archiveAttempts}.vtbackup`);
@@ -343,7 +361,7 @@ export async function createMatrixFixture(): Promise<MatrixFixture> {
 			dbPath: join(source, DB_FILE),
 			vtVersion: "test",
 			secretsIncluded: true,
-			tracesIncluded: false,
+			tracesIncluded,
 		});
 		await writeArchiveToFile(created.archive, archivePath);
 		await rm(source, { recursive: true, force: true });
@@ -351,20 +369,26 @@ export async function createMatrixFixture(): Promise<MatrixFixture> {
 	};
 
 	let applyAttempts = 0;
+	let customAttempts = 0;
+	/** The one scenario builder under both entries: named sides, an archive
+	 *  from the incoming side (the trace flag per the matrix's default or the
+	 *  custom options), the running journal. */
+	const buildFromChanges = async (name: string, changes: { readonly local: SideChange | null; readonly incoming: SideChange | null }, tracesIncluded: boolean): Promise<BuiltScenario> => {
+		const localDir = join(root, `${name}-local`);
+		await copyTree(baseDir, localDir);
+		const local = await openSide(localDir, changes.local);
+		const incomingDir = join(root, `${name}-incoming`);
+		await copyTree(baseDir, incomingDir);
+		await openSide(incomingDir, changes.incoming);
+		const archivePath = await makeArchive({ dir: incomingDir, dbPath: join(incomingDir, DB_FILE) }, tracesIncluded);
+		return { id: name, local, archivePath, journal };
+	};
 	const fixture: MatrixFixture = {
 		journal,
 		ids,
-		buildScenario: async (id: ScenarioId): Promise<BuiltScenario> => {
-			const changes = SCENARIO_CHANGES[id];
-			const localDir = join(root, `${id}-local`);
-			await copyTree(baseDir, localDir);
-			const local = await openSide(localDir, changes.local);
-			const incomingDir = join(root, `${id}-incoming`);
-			await copyTree(baseDir, incomingDir);
-			await openSide(incomingDir, changes.incoming);
-			const archivePath = await makeArchive({ dir: incomingDir, dbPath: join(incomingDir, DB_FILE) });
-			return { id, local, archivePath, journal };
-		},
+		buildScenario: async (id: ScenarioId): Promise<BuiltScenario> => buildFromChanges(id, SCENARIO_CHANGES[id], false),
+		buildCustomScenario: async (local: SideChange, incoming: SideChange | null, options?: CustomScenarioOptions): Promise<BuiltScenario> =>
+			buildFromChanges(`custom-${++customAttempts}`, { local, incoming }, options?.tracesIncluded ?? false),
 		prepareCell: async (side: SidePaths, label: string): Promise<SidePaths> => {
 			const dir = join(root, label);
 			await copyTree(side.dir, dir);
@@ -438,7 +462,7 @@ export async function createMatrixFixture(): Promise<MatrixFixture> {
 				};
 			} catch (error) {
 				if (!isDomainError(error)) throw error;
-				return { status: "refused", kind: error.kind, details: error.details ?? {} };
+				return { status: "refused", kind: error.kind, message: error.message, details: error.details ?? {} };
 			} finally {
 				__resetRestoreHoldForTests();
 				Bun.gc(true);

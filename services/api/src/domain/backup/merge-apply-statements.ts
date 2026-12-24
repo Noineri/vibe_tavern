@@ -250,8 +250,22 @@ export function decodeKey(encodedKey: string): readonly MergeKeyValue[] {
 // it): both are single statements built from the attribution / key
 // predicates this module owns.
 
+/** The family tables of one rule in delete order — deepest chains first, so
+ *  the cascade never does the work twice. Shared by the plain scoped delete
+ *  below and the branch-keeping delete of merge-chat-branch-keep.ts (BR-12a). */
+export function orderedFamilyTables(rule: RootEntityRule, byTable: ReadonlyMap<string, MergeSchemaFacts>): readonly string[] {
+	const family = [rule.root, ...rule.owns].filter((table) => table !== rule.root);
+	const familySet = new Set<string>(family);
+	const depthOf = (table: string): number =>
+		cascadeChains(table, rule.root, familySet, byTable).reduce((max, hops) => Math.max(max, hops.length), 0);
+	return [...family].sort((a, b) => depthOf(b) - depthOf(a));
+}
+
 /** Scoped deletion of one arriving entity's family rows — every row the
- *  cascade chains attribute to it, in the given schema. Never the root row. */
+ *  cascade chains attribute to it, in the given schema. Never the root row.
+ *  A conflicting CHAT under «take from backup» goes through the narrowed
+ *  delete instead (merge-chat-branch-keep.ts, BR-12a): the branches only the
+ *  current side has stay, with everything hanging on them. */
 export function deleteFamilyRows(
 	db: Database,
 	rule: RootEntityRule,
@@ -259,12 +273,7 @@ export function deleteFamilyRows(
 	keyColumns: readonly string[],
 	keyValues: readonly MergeKeyValue[],
 ): void {
-	const family = [rule.root, ...rule.owns].filter((table) => table !== rule.root);
-	const familySet = new Set<string>(family);
-	const depthOf = (table: string): number =>
-		cascadeChains(table, rule.root, familySet, byTable).reduce((max, hops) => Math.max(max, hops.length), 0);
-	const ordered = [...family].sort((a, b) => depthOf(b) - depthOf(a));
-	for (const table of ordered) {
+	for (const table of orderedFamilyTables(rule, byTable)) {
 		const filter = ownedAttribution("main", table, rule, byTable, keyColumns, keyValues, table);
 		db.query(`DELETE FROM main.${q(table)} WHERE ${filter.sql}`).run(...filter.params);
 	}

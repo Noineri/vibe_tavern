@@ -2,11 +2,12 @@
  * The BR-12 merge matrix — the TAIL AND FORK cells (S4 the backup longer,
  * S5 the local longer, S6 two continuations, S9 an older edit, S11 an
  * incoming tail with a nested fork, S12 a local fork beyond the incoming
- * parent), each under all three conflict policies. Characterization only:
- * these pins photograph TODAY's engine. The cells where "take from backup"
- * takes a local-only continuation or fork with the replacement (S5, S6, S12)
- * are pinned as they ran and named as losses — the fix is another unit's,
- * and it rewrites these pins with its change.
+ * parent), each under all three conflict policies. The pins photograph the
+ * engine as it runs: since BR-12a the S12 cell under "take from backup" is
+ * the anchor refusal (the unit that made the change rewrote it), while the
+ * tail cells (S5, S6) keep photographing the whole-root replacement — a
+ * tail of a branch the backup ALSO has is replaced, not kept; only branches
+ * only the current side has stay (another unit's to widen, if ever).
  *
  * Fixture and shape vocabulary: ./fixtures/branch-merge-matrix-fixture.ts.
  */
@@ -329,15 +330,32 @@ describe("branch merge matrix — tails and forks (S4, S5, S6, S9, S11, S12)", (
 		});
 	}, CELL_TIMEOUT_MS);
 
-	it("S12 under take-backup loses the local fork beyond the incoming parent", async () => {
+	it("S12 under take-backup refuses: the kept fork's anchor lies beyond the backup", async () => {
 		expect(await cell("S12", "take-backup")).toEqual({
 			analysis: analysisOf({ new: 0, identical: 0, conflict: 1 }, true),
-			// THE LOSS: the backup knows nothing beyond a2, yet the replacement
-			// deletes the whole current family — the local u3/a3 AND the fork
-			// anchored beyond them vanish. Photographed as it ran.
-			apply: applied("take-backup", { inserted: 0, overwritten: 1, keptBoth: 0 }),
+			// BR-12a: the narrowed delete would keep the local fork, but its
+			// anchor (local a3) stands in the root the backup replaces, and the
+			// backup's root does not carry that message — keeping the fork
+			// whole is impossible, so the merge refuses BEFORE anything is
+			// written, naming the branch; the chat's shape is exactly what it
+			// was before the merge.
+			apply: {
+				status: "refused",
+				kind: "Unprocessable",
+				message: "The merge was not started: a branch that exists only here forks from a message the backup's version of its branch does not have.",
+				details: { reason: "merge_branch_anchor_lost", branch: "local child" },
+			},
 			state: {
-				chats: [chatOf("Matrix chat", "store", "Matrix chat", "root", [branch("root", "store", "Matrix chat", null, null, baseMessages())])],
+				chats: [
+					chatOf("Matrix chat", "store", "Matrix chat", "root", [
+						branch("local child", "store", "local child", "root", "local a3", [
+							...baseMessages(),
+							...tail("local u3", "local a3"),
+							msg("local child message"),
+						]),
+						branch("root", "store", "Matrix chat", null, null, [...baseMessages(), ...tail("local u3", "local a3")]),
+					]),
+				],
 				integrity: cleanIntegrity(),
 			},
 		});

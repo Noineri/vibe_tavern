@@ -35,6 +35,11 @@
  *   replacement WILL cascade-delete — collected by simulating B1's scoped
  *   family deletions over the pre-deletion state, then following every
  *   CASCADE FK until the fixpoint (chats → branches → threads → rounds …).
+ *   Since BR-12a the chat's own seeding comes from the NARROWED delete's
+ *   row sets (merge-chat-branch-keep.ts): the branches only the current
+ *   side have stay, and a dependent of a kept row is neither captured nor
+ *   promoted — the simulation predicts exactly the delete B1 runs, never
+ *   the whole-family delete this module was written under.
  *   A dependent pointing at a row that survives (the replaced entity's own
  *   root row never is) is fine as it stands and is NOT promoted.
  * - «keep both»: nothing is deleted, but every arriving parent row (root
@@ -75,6 +80,7 @@ import { BACKUP_TABLE_CLASSES, ROOT_ENTITIES, type RootEntityRule } from "./back
 import { BACKUP_SCHEMA, mergeEntityKeyColumns, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
 import type { MergeConflictPolicy } from "./backup-merge-apply.js";
 import { decodeKey, identityColumns, keyPredicate, ownedAttribution, restrictOwnedRows, type MergeKeyValue } from "./merge-apply-statements.js";
+import { takeBackupDeletedRowIds } from "./merge-chat-branch-keep.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -421,6 +427,16 @@ function collectCascadeDeletedRowIds(
 	};
 	for (const entity of conflictEntities) {
 		const keyValues = decodeKey(entity.encodedKey);
+		if (entity.rule.root === "chats") {
+			// BR-12a: the chat's delete is the NARROWED one — the branches only
+			// the current side have stay, so the whole-family seeds this
+			// simulation was written under would lie. The chat's per-table
+			// seeds come from the SAME prediction B1 deletes with (one
+			// derivation, merge-chat-branch-keep.ts); every other rule keeps
+			// the whole-family seeding below.
+			for (const [table, ids] of takeBackupDeletedRowIds(db, entity.rule, byTable, entity.keyColumns, keyValues)) addDeleted(table, ids);
+			continue;
+		}
 		for (const table of entity.rule.owns) {
 			const tableFacts = byTable.get(table);
 			if (tableFacts === undefined || tableFacts.primaryKeys.length !== 1) continue;

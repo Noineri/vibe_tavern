@@ -23,10 +23,17 @@
  *   never DELETEd. A root-row delete would fire its ON DELETE CASCADE into
  *   OTHER families (deleting a character would cascade away the user's
  *   current chats with it) — that is exactly what this module never does.
- *   What a scoped delete still takes with it are the rows whose own FK
- *   actions point into the entity's family (traces of replaced messages, a
- *   copilot thread bound to a replaced branch) — the FK-true content of the
- *   entity being replaced, preserved by the restore point;
+ *   Since BR-12a a conflicting CHAT's delete is the narrowed one
+ *   (merge-chat-branch-keep.ts): every branch only the current side has
+ *   stays, with its messages, their variants and everything else hanging on
+ *   it — only what the backup also has is replaced. The one case a keep
+ *   cannot survive — a kept branch whose fork anchor the replacement would
+ *   delete — refuses the merge before anything is written
+ *   (`merge_branch_anchor_lost`, naming the branch). What a scoped delete
+ *   still takes with it are the rows whose own FK actions point into the
+ *   entity's family (traces of replaced messages, a copilot thread bound to
+ *   a replaced branch) — the FK-true content of the entity being replaced,
+ *   preserved by the restore point;
  * - «keep both» gives the backup entity a fresh id and inserts its family
  *   under it, re-id'ing colliding family-row ids too, and rewrites every
  *   ARRIVING row's references through the inventory's reference sites —
@@ -145,7 +152,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { renameWithRetry } from "@vibe-tavern/db";
-import { unprocessable } from "../../shared/errors.js";
+import { isDomainError, unprocessable } from "../../shared/errors.js";
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
 import { NON_ENTITY_ID_COLUMNS, ROOT_ENTITIES, type RootEntityRule } from "./backup-inventory.js";
 import type { JsonReferenceSite } from "./backup-json-columns.js";
@@ -161,7 +168,6 @@ import {
 	buildSiteIndex,
 	collectArrivingFileReferences,
 	decodeKey,
-	deleteFamilyRows,
 	FAMILY_MEDIA_ROOTS,
 	ID_MAP_TABLE,
 	identityColumns,
@@ -169,7 +175,6 @@ import {
 	ownedAttribution,
 	restrictOwnedRows,
 	readDisplayName,
-	updateRootRow,
 	type ArrivingEntity,
 	type MergeKeyValue,
 	type RootWork,
@@ -191,6 +196,7 @@ import type { MergePortraitFacts } from "./merge-portrait-facts.js";
 import { planChatBranchImports } from "./merge-chat-branches.js";
 import { planSwipeTraces } from "./merge-chat-swipes.js";
 import { readChatAssetIds } from "./merge-chat-asset-refs.js";
+import { applyTakeBackupDeletes } from "./merge-chat-branch-keep.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -306,9 +312,11 @@ const CONTENT_ADDRESSED_TABLES: ReadonlySet<string> = new Set(["prompt_trace_chu
  * or, with the live destination, into the working database itself — under
  * the ONE conflict policy, and return the media plan the stager turns into
  * folder/file operations. Refuses with `merge_apply_failed` when any write
- * fails (a commit-time FK violation included) — a failed run's copy is
- * removed and a failed live run rolls back to the file exactly as it was;
- * nothing half-merged survives either way.
+ * fails (a commit-time FK violation included), and with the named
+ * `merge_branch_anchor_lost` before the first write when a kept branch's
+ * fork anchor would be deleted (BR-12a) — a failed run's copy is removed
+ * and a failed live run rolls back to the file exactly as it was; nothing
+ * half-merged survives either way.
  */
 export async function applyMergePolicies(
 	input: ApplyMergePoliciesCopyInput | ApplyMergePoliciesLiveInput,
@@ -464,17 +472,13 @@ export async function applyMergePolicies(
 			}));
 
 			// ── B1. «take from backup»: scoped family deletions + the root row's
-			// update. Children before parents (deepest chains first), so the
-			// cascade never does the work twice. The root row is UPDATEd, never
-			// DELETEd — see the module doc.
+			// update — one call into merge-chat-branch-keep.ts since BR-12a: the
+			// pre-write anchor refusal, then the chat's NARROWED delete (every
+			// branch only the current side has stays, with everything hanging on
+			// it) beside the plain scoped delete of every other root; the root
+			// row is UPDATEd, never DELETEd — see the module doc.
 			if (input.conflictPolicy === "take-backup") {
-				for (const entity of entities) {
-					if (entity.arrival.classification !== "conflict") continue;
-					const keyValues = decodeKey(entity.arrival.encodedKey);
-					deleteFamilyRows(db, entity.work.rule, byTable, entity.work.keyColumns, keyValues);
-					updateRootRow(db, entity.work, byTable, keyValues, input.secretsIncluded);
-					applied.overwritten += 1;
-				}
+				applied.overwritten += applyTakeBackupDeletes(db, entities, byTable, input.secretsIncluded);
 			}
 
 			// ── B2. Collision maps (post-deletion state): every arriving family
@@ -733,6 +737,11 @@ export async function applyMergePolicies(
 			} catch (rollbackError) {
 				console.warn(`[backup] merge engine: the failed transaction could not be rolled back cleanly (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
 			}
+			// A refusal the engine itself named (BR-12a's anchor refusal — the
+			// supervisor's reading) keeps its own code: the client maps it to
+			// the sentence that names the way out. The wrapper below is for
+			// failures nobody named.
+			if (isDomainError(error)) throw error;
 			throw unprocessable("The merge could not be applied to the destination database.", {
 				reason: "merge_apply_failed",
 				detail: error instanceof Error ? error.message : String(error),

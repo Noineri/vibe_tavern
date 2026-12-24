@@ -424,8 +424,16 @@ describe("merge engine — the removed-rows capture staging (CF-1)", () => {
 	it("stages the captured trace rows in a temp table and writes them back from it", async () => {
 		const scratch = join(rootA, `.tmp-dep-capture-${crypto.randomUUID()}.db`);
 		await vacuumIntoWithRetry(dbPathA, scratch);
+		// Since BR-12a the take-backup plan reads the backup side's
+		// chat_branches (the keep set is part of predicting the delete) —
+		// this raw connection carries the side the engine always ATTACHes:
+		// a copy of the same install, whose branches are identical, so
+		// nothing is kept and the capture runs exactly as before.
+		const backupCopy = join(rootA, `.tmp-dep-capture-backup-${crypto.randomUUID()}.db`);
+		await vacuumIntoWithRetry(dbPathA, backupCopy);
 		const db = new Database(scratch);
 		try {
+			db.exec(`ATTACH DATABASE '${backupCopy.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
 			const byTable = new Map(readSchemaFacts(db).map((f) => [f.table, f]));
 			const chatsRule = ROOT_ENTITIES.find((r) => r.root === "chats");
 			if (chatsRule === undefined) throw new Error("chats root rule missing from the inventory");
@@ -459,8 +467,14 @@ describe("merge engine — the removed-rows capture staging (CF-1)", () => {
 			expect((db.query("SELECT COUNT(*) AS n FROM prompt_traces").get() as { n: number }).n).toBe(3);
 			expect((db.query("SELECT model FROM prompt_traces WHERE id = ?").get(T_LOCAL) as { model: string }).model).toBe("model-local");
 		} finally {
+			try {
+				db.exec(`DETACH DATABASE ${BACKUP_SCHEMA}`);
+			} catch (detachError) {
+				console.warn(`the CF-1 staging test's backup copy could not be detached cleanly (${detachError instanceof Error ? detachError.message : String(detachError)})`);
+			}
 			db.close();
 			await rm(scratch, { force: true });
+			await rm(backupCopy, { force: true });
 		}
 	});
 });
