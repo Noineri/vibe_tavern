@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { BuildCharacterDraft } from "@vibe-tavern/api-contracts";
 import {
+  characterFromGreetings,
+  compileGreetingsInline,
+  greetingsFromCharacter,
+  parseProfileMd,
+  serializeProfileMd,
+  splitGreetingsInline,
+  type VtfProfile,
+} from "@vibe-tavern/db/codecs";
+import {
   applyBodyToDraft,
   draftToBody,
   pinBodyFields,
@@ -308,5 +317,159 @@ describe("bodyIsCanonical", () => {
     const drifted = draftToBody(draft).replace("# PERSONALITY", "#  PERSONALITY");
     const stabilized = draftToBody(applyBodyToDraft(drifted, draft));
     expect(bodyIsCanonical(stabilized, draft)).toBe(true);
+  });
+  test("a body typed with a run of blank lines round-trips to itself", () => {
+    // The emitter alters nothing inside a section, so a blank-line run the
+    // user typed (or an imported card carries) is the canonical emission of
+    // its own pinned fields — the emitter no longer fights it on every
+    // debounce cycle.
+    const draft = fullDraft();
+    const runBody =
+      "# PERSONALITY\nPara one.\n\n\n\nPara two.\n\n# SCENARIO\n\n# EXAMPLES\n\n# GREETINGS\nDinner is served, my lord.\n";
+    expect(bodyIsCanonical(runBody, draft)).toBe(true);
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * Verbatim section emission — the card-baseline wording agreement.
+ *
+ * The server digests the EDITOR's wording of the card: the co-author's
+ * working document parses the editor body (`buildCoauthorWorkingDocument`
+ * overlays `parseProfileMd` of the body onto the saved profile), while the
+ * live side digests the codec's own serialize→parse reading of the saved
+ * card (`liveProfileFieldsOf`, services/api/src/domain/coauthor/card-baseline.ts).
+ * One wording must therefore serve the editor, the working document and the
+ * review's diff alike — the emitter alters nothing inside a section and may
+ * only trim a section's OUTER newlines (the codec trims them too).
+ *
+ * The cut at the GREETINGS heading mirrors the server's `splitEditorBody`
+ * (services/api/src/domain/chat/coauthor-working-document.ts:34–37): the
+ * working document splits that synthesized section off before the profile
+ * codec runs, and parses the prose behind a bare frontmatter fence.
+ */
+describe("verbatim section emission (the codec-wording agreement)", () => {
+  /** Cut the body at its `# GREETINGS` heading, like the server's working document. */
+  function editorProseOf(body: string): string {
+    const m = /^#[ \t]+GREETINGS[ \t]*$/m.exec(body);
+    const prose = m?.index === undefined ? body : body.slice(0, m.index).replace(/\n+$/, "");
+    return `---\n---\n${prose}`;
+  }
+
+  /** A stored profile carrying `description` (and optional sections) as it came. */
+  function storedProfile(description: string, scenario?: string, mesExample?: string): VtfProfile {
+    return {
+      name: "Pin",
+      tags: [],
+      creator: null,
+      characterVersion: null,
+      creatorNotes: null,
+      mesExampleMode: "always",
+      mesExampleDepth: 4,
+      description,
+      scenario: scenario ?? null,
+      mesExample: mesExample ?? null,
+    };
+  }
+
+  /** The stored texts the pin covers — the shapes an imported card carries as it came. */
+  const storedTexts = {
+    runOfThree: "Para one.\n\n\nPara two.",
+    runOfFive: "Para one.\n\n\n\n\nPara two.",
+    trailingSpaces: "line one  \nline two",
+    trailingTab: "line one\t\nline two",
+    outerNewlines: "\n\nedges the codec trims\n\n",
+  };
+
+  test("the body's section parses to the saved card's own codec wording (the baseline agreement)", () => {
+    for (const stored of Object.values(storedTexts)) {
+      const savedCard = serializeProfileMd({ profile: storedProfile(stored) });
+      const saved = parseProfileMd(savedCard).profile;
+      // The client draft is the codec's reading of the saved card.
+      const draft: BuildCharacterDraft = {
+        ...fullDraft(),
+        description: saved.description,
+        scenario: saved.scenario ?? "",
+        mesExample: saved.mesExample ?? "",
+      };
+      const body = draftToBody(draft);
+      expect(parseProfileMd(editorProseOf(body)).profile.description).toBe(saved.description);
+    }
+  });
+
+  test("the emitted body carries a stored section's run of blank lines verbatim", () => {
+    // The RAW stored text, as an imported card's row carries it — before any
+    // codec normalization. The emitter owns the join and alters nothing
+    // inside a section, so the run survives the emission byte for byte.
+    for (const stored of [storedTexts.runOfThree, storedTexts.runOfFive]) {
+      const draft: BuildCharacterDraft = { ...fullDraft(), description: stored };
+      const body = draftToBody(draft);
+      expect(body).toContain(stored);
+      expect(parseProfileMd(editorProseOf(body)).profile.description).toBe(stored);
+    }
+  });
+
+  test("the emitted body carries trailing spaces and tabs verbatim", () => {
+    for (const stored of [storedTexts.trailingSpaces, storedTexts.trailingTab]) {
+      const draft: BuildCharacterDraft = { ...fullDraft(), description: stored };
+      const body = draftToBody(draft);
+      expect(parseProfileMd(editorProseOf(body)).profile.description).toBe(stored);
+    }
+  });
+
+  test("outer newlines around a section's text are trimmed like the codec trims them (nothing more)", () => {
+    const stored = storedTexts.outerNewlines;
+    const draft: BuildCharacterDraft = { ...fullDraft(), description: stored };
+    const body = draftToBody(draft);
+    const saved = parseProfileMd(serializeProfileMd({ profile: storedProfile(stored) })).profile;
+    expect(parseProfileMd(editorProseOf(body)).profile.description).toBe(saved.description);
+  });
+
+  test("the codec wording agreement holds for the optional sections too", () => {
+    const scenario = "Scene one.\n\n\nScene two.";
+    const mesExample = "{{user}}: Hi  \n{{char}}: Hello\t";
+    const saved = parseProfileMd(
+      serializeProfileMd({ profile: storedProfile("Persona.\n\n\nMore.", scenario, mesExample) }),
+    ).profile;
+    const draft: BuildCharacterDraft = {
+      ...fullDraft(),
+      description: saved.description,
+      scenario: saved.scenario ?? "",
+      mesExample: saved.mesExample ?? "",
+    };
+    const pinned = parseProfileMd(editorProseOf(draftToBody(draft))).profile;
+    expect(pinned.description).toBe(saved.description);
+    expect(pinned.scenario).toBe(saved.scenario);
+    expect(pinned.mesExample).toBe(saved.mesExample);
+  });
+
+  test("an empty section emits its bare heading: the join gives exactly the locked skeleton", () => {
+    const draft: BuildCharacterDraft = {
+      ...fullDraft(),
+      description: "",
+      scenario: "",
+      mesExample: "",
+      firstMessage: "",
+      alternateGreetings: [],
+    };
+    expect(draftToBody(draft)).toBe("# PERSONALITY\n\n# SCENARIO\n\n# EXAMPLES\n\n# GREETINGS\n");
+  });
+
+  test("a greeting's text is emitted as it is (the inline codec's markers untouched, its wording kept)", () => {
+    const first = "Hello  ";
+    const alts = ["Alt one.\n\n\nAlt two.", "Tabbed\t"];
+    const draft: BuildCharacterDraft = { ...fullDraft(), firstMessage: first, alternateGreetings: alts };
+    const body = draftToBody(draft);
+    // The inline codec's own wording is the greeting's saved wording through
+    // that codec: the compile keeps trailing spaces and tabs, collapses the
+    // blank-line runs itself and trims outer newlines. The emitter's only job
+    // is to carry the compiled blob verbatim.
+    const expected = characterFromGreetings(
+      splitGreetingsInline(compileGreetingsInline(greetingsFromCharacter(first, alts))),
+    );
+    expect(pinGreetingsFields(body)).toEqual(expected);
+    expect(body).toContain("Hello  ");
+    expect(body).toContain("Tabbed\t");
   });
 });

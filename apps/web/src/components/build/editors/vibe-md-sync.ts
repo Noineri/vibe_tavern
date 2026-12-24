@@ -147,10 +147,16 @@ const GREETINGS_ALT_RE = /^[=\-]{3}\s*(?:alt|ALT)(?:\s+\d+)?\s*[=\-]{3}\s*$/;
 /** The canonical H1 headings of the editor body, in fixed order. */
 export const EDITOR_HEADINGS = ["PERSONALITY", "SCENARIO", "EXAMPLES", "GREETINGS"] as const;
 
-/** Emit one section as `# HEADING\n<body>` with a trimmed body. */
+/**
+ * Emit one section as `# HEADING` + its body. A section's OUTER newlines are
+ * trimmed — the codec trims them too (`serializeProfileMd`'s
+ * `body.replace(/^\n+|\n+$/g, "")`) — and NOTHING else: the body is carried
+ * verbatim. An empty body emits the bare heading, which is what keeps the
+ * join's skeleton exact without any global pass over the finished body.
+ */
 function emitSection(heading: string, body: string): string {
   const trimmed = (body ?? "").replace(/^\n+|\n+$/g, "");
-  return `# ${heading}\n${trimmed}`;
+  return trimmed ? `# ${heading}\n${trimmed}` : `# ${heading}`;
 }
 
 /**
@@ -167,6 +173,22 @@ function emitSection(heading: string, body: string): string {
  *
  * `# GREETINGS` is built from `firstMessage` + `alternateGreetings` via the
  * inline marker codec; it is a VIEW of the `greetings/` folder, not storage.
+ * Its markers are untouched and a greeting's text is emitted as it is (the
+ * compile itself is the inline codec's own wording — its runs it collapses,
+ * its outer newlines it trims).
+ *
+ * A section's INNER text is carried verbatim: the blank-line runs and the
+ * trailing spaces/tabs of a stored section (an imported card's text is stored
+ * as it came) reach the editor as stored. The global collapse/strip passes
+ * this emitter once ran over the joined body were dropped for exactly that —
+ * before the card baseline they silently rewrote such a card on a co-author
+ * Apply; with the baseline the server digests the EDITOR's wording of the
+ * card (the working document parses this body), so one wording must serve
+ * the editor, the working document and the review's diff — never a second
+ * emitter for the transport (the supervisor's reading of where the fix
+ * belongs). The join owns the skeleton: sections join with exactly one blank
+ * line, and an empty section emits its bare heading, so no global pass is
+ * needed to keep `# SCENARIO` and the next heading one blank line apart.
  */
 export function draftToBody(draft: BuildCharacterDraft): string {
   const sections = [
@@ -178,13 +200,10 @@ export function draftToBody(draft: BuildCharacterDraft): string {
     greetingsFromCharacter(draft.firstMessage ?? "", draft.alternateGreetings ?? []),
   );
   sections.push(emitSection("GREETINGS", greetingsInline));
-  return (
-    sections
-      .join("\n\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .replace(/[ \t]+$/gm, "")
-      .trimEnd() + "\n"
-  );
+  // Every section ends with its last text line (emitSection trims the outer
+  // newlines), so the joined document never ends in whitespace and exactly
+  // one trailing newline closes it.
+  return sections.join("\n\n") + "\n";
 }
 
 /**
@@ -217,6 +236,9 @@ export function altIndexAt(body: string, markerOffset: number): number {
  * True when `body` is already the canonical emission of `draft`'s prose fields.
  * VTF-13 uses this to avoid a dispatch→pin→dispatch loop: if the pinned body
  * equals what the editor already shows, there is nothing to write back.
+ * Since sections are carried verbatim, a body typed with a run of blank lines
+ * (or trailing spaces) round-trips to itself — the emitter no longer fights
+ * such text on every cycle.
  */
 export function bodyIsCanonical(body: string, draft: BuildCharacterDraft): boolean {
   return draftToBody(applyBodyToDraft(body, draft)) === body;
