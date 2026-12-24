@@ -474,10 +474,18 @@ function PreviewBody({ phase, onMode, onPolicy, onConfirm }: {
             );
           })}
           {/* The merge analysis's conflict counts per entity type (BR-7):
-              only roots with something to say get a row. */}
+              only roots with something to say get a row. Since BR-12c the
+              chats row also shows what the backup adds to existing chats and
+              tells a branch conflict from a chat-wide one; the three new
+              sentences are the supervisor's readings, offered to the owner
+              for her veto. Every other root keeps its three chips exactly,
+              and a chats conflict that carries neither scope (unreachable
+              for a well-formed key) falls back to the plain conflict chip —
+              a visible conflict is never lost. */}
           {Object.entries(preview.mergeAnalysis).map(([root, counts]) => {
             const labelKey = backupEntityLabelKey(root);
-            if (labelKey === null || (counts.new === 0 && counts.identical === 0 && counts.conflict === 0)) return null;
+            if (labelKey === null || (counts.new === 0 && counts.identical === 0 && counts.conflict === 0 && (counts.added ?? 0) === 0)) return null;
+            const chatRoot = root === "chats";
             return (
               <div key={`merge-${root}`} className="col-span-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 pt-0.5">
                 <span className="text-[calc(var(--ui-fs)-2px)] text-t2">{t(labelKey)}</span>
@@ -491,9 +499,24 @@ function PreviewBody({ phase, onMode, onPolicy, onConfirm }: {
                     {t("settings_data_merge_legend_identical")} · {counts.identical}
                   </span>
                 )}
-                {counts.conflict > 0 && (
+                {chatRoot && (counts.added ?? 0) > 0 && (
+                  <span className="text-[calc(var(--ui-fs)-3px)] text-t3">
+                    {t("settings_data_merge_legend_added")} · {counts.added}
+                  </span>
+                )}
+                {counts.conflict > 0 && (!chatRoot || ((counts.branchConflicts ?? 0) === 0 && (counts.chatWideConflicts ?? 0) === 0)) && (
                   <span className="text-[calc(var(--ui-fs)-3px)] text-warning-text">
                     {t("settings_data_merge_legend_conflict")} · {counts.conflict}
+                  </span>
+                )}
+                {chatRoot && (counts.branchConflicts ?? 0) > 0 && (
+                  <span className="text-[calc(var(--ui-fs)-3px)] text-warning-text">
+                    {t("settings_data_merge_legend_conflict_branches")} · {counts.branchConflicts}
+                  </span>
+                )}
+                {chatRoot && (counts.chatWideConflicts ?? 0) > 0 && (
+                  <span className="text-[calc(var(--ui-fs)-3px)] text-warning-text">
+                    {t("settings_data_merge_legend_conflict_chat_wide")} · {counts.chatWideConflicts}
                   </span>
                 )}
               </div>
