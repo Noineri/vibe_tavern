@@ -69,7 +69,7 @@ import {
   type MergeConflictPolicy,
   type RefusalFacts,
 } from "../../../api/backup-api.js";
-import { backupRefusalKey } from "../../../api/backup-refusal-key.js";
+import { backupRefusalKey, backupRefusalParams } from "../../../api/backup-refusal-key.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
@@ -370,8 +370,12 @@ export function RestoreBackupBlock({ onStaged, onApplied, onStagingChange, progr
             {t("settings_data_restore_pick")}
           </button>
           {phase.kind === "failed" && (
+            // BR-12a: the refusal's sentence carries its named fact beside the
+            // key — the anchor refusal names the kept branch, the way the
+            // files-failed outcome carries {count}; every other sentence's
+            // params are undefined and the call renders bare.
             <div className="min-w-0 flex-1 basis-48 break-words text-[calc(var(--ui-fs)-2px)] text-danger">
-              {t(backupRefusalKey(phase.facts))}
+              {t(backupRefusalKey(phase.facts), backupRefusalParams(phase.facts))}
             </div>
           )}
         </div>

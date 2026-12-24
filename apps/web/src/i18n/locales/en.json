@@ -305,6 +305,7 @@
   "settings_data_restore_fail_merge": "The merge could not be completed — nothing was changed. Try again.",
   "settings_data_restore_fail_merge_while_busy": "A generation or a run is in progress. Wait for it to finish, then merge the backup.",
   "settings_data_restore_fail_merge_in_progress": "Vibe Tavern is merging a backup and does not accept changes right now.",
+  "settings_data_restore_fail_merge_branch_anchor_lost": "The merge was not started: the branch \"{branch}\" forks from a message the backup's version of its branch does not have. Choose \"Keep both\" to leave everything as it is, or delete that branch first.",
   "settings_data_restore_fail_connection": "The connection was interrupted during the upload — nothing was changed. Try again.",
   "settings_data_restore_fail_read": "The file could not be read — it may have been moved or is in use. Try again.",
   "settings_data_restore_fail_gone": "This archive is no longer in the backups folder.",

@@ -367,7 +367,11 @@ export interface BackupRuntimeApi {
    * lands under a folder carrying its NEW identity). Refusals carry the
    * stable reasons documented on `validateBackupUpload` plus
    * `unsupported_restore_mode`, `missing_conflict_policy`,
-   * `merge_apply_failed` and `staging_in_progress` (BR-10's i18n keys).
+   * `merge_apply_failed`, `staging_in_progress` (BR-10's i18n keys) and
+   * `merge_branch_anchor_lost` (BR-12a — a merge refused before anything
+   * was written because a branch only the current side has forks from a
+   * message the backup's version of its branch does not have; the details
+   * name the branch).
    */
   /**
    * Restore one validated upload (BR-6's staging, BR-13's live apply):
@@ -386,7 +390,11 @@ export interface BackupRuntimeApi {
    * lands under a folder carrying its NEW identity). Refusals carry the
    * stable reasons documented on `validateBackupUpload` plus
    * `unsupported_restore_mode`, `missing_conflict_policy`,
-   * `merge_apply_failed` and `staging_in_progress` (BR-10's i18n keys).
+   * `merge_apply_failed`, `staging_in_progress` (BR-10's i18n keys) and
+   * `merge_branch_anchor_lost` (BR-12a — a merge refused before anything
+   * was written because a branch only the current side has forks from a
+   * message the backup's version of its branch does not have; the details
+   * name the branch).
    * RV-6: a staging refused because a COMPLETED staging
    * still holds the process for its exit grace carries
    * `restore_already_staged` — a reason of its own, never the in-flight

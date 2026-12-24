@@ -3874,6 +3874,7 @@ export default interface Resources {
     "settings_data_restore_fail_generic": "A technical error occurred. Try again or write to the developer, attaching the error description.",
     "settings_data_restore_fail_gone": "This archive is no longer in the backups folder.",
     "settings_data_restore_fail_merge": "The merge could not be completed — nothing was changed. Try again.",
+    "settings_data_restore_fail_merge_branch_anchor_lost": "The merge was not started: the branch \"{branch}\" forks from a message the backup's version of its branch does not have. Choose \"Keep both\" to leave everything as it is, or delete that branch first.",
     "settings_data_restore_fail_merge_in_progress": "Vibe Tavern is merging a backup and does not accept changes right now.",
     "settings_data_restore_fail_merge_while_busy": "A generation or a run is in progress. Wait for it to finish, then merge the backup.",
     "settings_data_restore_fail_protected_archive": "A pending restore still needs this archive — let the restore finish or roll back first.",

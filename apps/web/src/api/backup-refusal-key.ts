@@ -27,7 +27,9 @@
  * `unsafe_prior_install_path`); the surface's `protected_by_pending_restore`
  * keeps the archive protection's sentence (one situation, one code, one
  * sentence), and its `invalid_prior_install_name` — unreachable from a
- * listed row — stays with the fallback.
+ * listed row — stays with the fallback. BR-12a adds the merge refusal over a
+ * kept branch's lost anchor — the first sentence with a named fact: the
+ * branch's label rides beside the key ({@link backupRefusalParams}).
  *
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
@@ -42,6 +44,10 @@ interface RefusedFacts {
   readonly status: number | null;
   /** The server's stable code (`error.details.reason`); null when none. */
   readonly code: string | null;
+  /** A sentence's named fact from the refusal's details, when its code's
+   *  sentence carries one (BR-12a: the anchor refusal names the kept
+   *  branch) — absent for every other code and when no answer came. */
+  readonly branch?: string | null;
 }
 
 /** BR-4's upload staging reasons — the file never became a usable upload. */
@@ -126,6 +132,11 @@ const CODE_KEYS = {
   /** BR-13: a live merge is applying and the hold refuses every write with
    *  the named `503` — the followable state is waiting for it to end. */
   mergeInProgress: "settings_data_restore_fail_merge_in_progress",
+  /** BR-12a: a merge refused before anything was written because a branch
+   *  only the current side has forks from a message the backup's version of
+   *  its branch does not have — the sentence names the branch and the two
+   *  ways out ("Keep both", or delete that branch first). */
+  mergeBranchAnchorLost: "settings_data_restore_fail_merge_branch_anchor_lost",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -176,6 +187,22 @@ export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
     // the in-progress sentence.
     if (refusal.code === "merge_while_busy") return CODE_KEYS.mergeWhileBusy;
     if (refusal.code === "restore_merge_in_progress") return CODE_KEYS.mergeInProgress;
+    // BR-12a: the kept branch's lost anchor — the sentence carries the
+    // branch's label, read beside the key by {@link backupRefusalParams}.
+    if (refusal.code === "merge_branch_anchor_lost") return CODE_KEYS.mergeBranchAnchorLost;
   }
   return FALLBACK_KEY;
+}
+
+/**
+ * The refused sentence's interpolation parameters (BR-12a): the anchor
+ * refusal's sentence names the branch, the way the files-failed outcome
+ * carries `{count}` — {@link backupRefusalKey} answers the key, this
+ * answers what the section passes to `t` beside it. Undefined for every
+ * sentence with no named fact. A body without the label (the server always
+ * sends it) renders the sentence with an empty name — never a crash.
+ */
+export function backupRefusalParams(refusal: RefusedFacts): Record<string, string> | undefined {
+  if (refusal.code === "merge_branch_anchor_lost") return { branch: refusal.branch ?? "" };
+  return undefined;
 }

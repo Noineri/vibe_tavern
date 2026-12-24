@@ -250,7 +250,7 @@ describe("uploadRestoreArchive — the chunked upload", () => {
 		const outcome = await backupApi.uploadRestoreArchive(new File([content], "bad.vtbackup"));
 		expect(outcome).toEqual({
 			kind: "refused",
-			facts: { status: 422, code: "checksum_mismatch", message: "boom checksum_mismatch", detail: null },
+			facts: { status: 422, code: "checksum_mismatch", message: "boom checksum_mismatch", detail: null, branch: null },
 		});
 	});
 
@@ -500,7 +500,7 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 		const refused = await backupApi.validateBackupUpload("upload-9");
 		expect(refused).toEqual({
 			kind: "refused",
-			facts: { status: 422, code: "schema_newer", message: "boom schema_newer", detail: null },
+			facts: { status: 422, code: "schema_newer", message: "boom schema_newer", detail: null, branch: null },
 		});
 	});
 
@@ -533,7 +533,7 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 		const refused = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "merge", conflictPolicy: "keep-both" });
 		expect(refused).toEqual({
 			kind: "refused",
-			facts: { status: 409, code: "staging_in_progress", message: "boom staging_in_progress", detail: null },
+			facts: { status: 409, code: "staging_in_progress", message: "boom staging_in_progress", detail: null, branch: null },
 		});
 	});
 });
@@ -615,7 +615,7 @@ describe("the archives already in backups/", () => {
 		const refused = await backupApi.restoreBackupArchive("auto-1.vtbackup");
 		expect(refused).toEqual({
 			kind: "refused",
-			facts: { status: 403, code: null, message: "local", detail: null },
+			facts: { status: 403, code: null, message: "local", detail: null, branch: null },
 		});
 	});
 
@@ -639,7 +639,7 @@ describe("the archives already in backups/", () => {
 		const traversal = await backupApi.restoreBackupArchive("../escape.vtbackup");
 		expect(traversal).toEqual({
 			kind: "refused",
-			facts: { status: 400, code: "invalid_archive_name", message: "boom invalid_archive_name", detail: null },
+			facts: { status: 400, code: "invalid_archive_name", message: "boom invalid_archive_name", detail: null, branch: null },
 		});
 	});
 
@@ -656,7 +656,7 @@ describe("the archives already in backups/", () => {
 		const refused = await backupApi.deleteBackupArchive("gone.vtbackup");
 		expect(refused).toEqual({
 			kind: "refused",
-			facts: { status: 404, code: "archive_not_found", message: "boom archive_not_found", detail: null },
+			facts: { status: 404, code: "archive_not_found", message: "boom archive_not_found", detail: null, branch: null },
 		});
 	});
 });
@@ -736,14 +736,14 @@ describe("the prior installs (RV-16)", () => {
 		const gone = await backupApi.deletePriorInstall(ENTRY.name);
 		expect(gone).toEqual({
 			kind: "refused",
-			facts: { status: 404, code: "prior_install_not_found", message: "boom prior_install_not_found", detail: null },
+			facts: { status: 404, code: "prior_install_not_found", message: "boom prior_install_not_found", detail: null, branch: null },
 		});
 
 		globalThis.fetch = mockFetch(async () => errorBody(409, "protected_by_pending_restore"));
 		const protectedRefusal = await backupApi.deletePriorInstall(ENTRY.name);
 		expect(protectedRefusal).toEqual({
 			kind: "refused",
-			facts: { status: 409, code: "protected_by_pending_restore", message: "boom protected_by_pending_restore", detail: null },
+			facts: { status: 409, code: "protected_by_pending_restore", message: "boom protected_by_pending_restore", detail: null, branch: null },
 		});
 
 		// No answer at all (the connection died) is a refused state with the
@@ -794,7 +794,7 @@ describe("storage usage + trace cleanup", () => {
 		const refused = await backupApi.runTraceCleanup({ scope: { scope: "all" }, previewToken: "stale" });
 		expect(refused).toEqual({
 			kind: "refused",
-			facts: { status: 409, code: "preview_stale", message: "boom preview_stale", detail: null },
+			facts: { status: 409, code: "preview_stale", message: "boom preview_stale", detail: null, branch: null },
 		});
 	});
 });

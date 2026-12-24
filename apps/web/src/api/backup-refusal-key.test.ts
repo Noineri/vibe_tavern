@@ -19,7 +19,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { backupRefusalKey } from "./backup-refusal-key.js";
+import { backupRefusalKey, backupRefusalParams } from "./backup-refusal-key.js";
 
 describe("backupRefusalKey", () => {
 	test("the upload staging family maps to the upload sentence", () => {
@@ -85,6 +85,27 @@ describe("backupRefusalKey", () => {
 
 	test("a write refused while a live merge applies draws the in-progress sentence (BR-13)", () => {
 		expect(backupRefusalKey({ status: 503, code: "restore_merge_in_progress" })).toBe("settings_data_restore_fail_merge_in_progress");
+	});
+
+	// BR-12a: the merge refused over a kept branch's lost anchor — the
+	// sentence carries the branch's label beside the key, the section's
+	// first sentence with a named fact.
+	test("a merge refused over a kept branch's lost anchor draws the anchor sentence (BR-12a)", () => {
+		expect(backupRefusalKey({ status: 422, code: "merge_branch_anchor_lost" })).toBe("settings_data_restore_fail_merge_branch_anchor_lost");
+	});
+
+	test("the anchor sentence's params carry the branch's label from the refusal's details (BR-12a)", () => {
+		expect(backupRefusalParams({ status: 422, code: "merge_branch_anchor_lost", branch: "local child" })).toEqual({ branch: "local child" });
+		// The server always names the branch; a body without it renders the
+		// sentence with an empty name — never a crash, never undefined
+		// interpolation.
+		expect(backupRefusalParams({ status: 422, code: "merge_branch_anchor_lost" })).toEqual({ branch: "" });
+	});
+
+	test("every other refusal's sentence has no named fact — no params (BR-12a)", () => {
+		expect(backupRefusalParams({ status: 422, code: "merge_apply_failed" })).toBeUndefined();
+		expect(backupRefusalParams({ status: 409, code: "merge_while_busy" })).toBeUndefined();
+		expect(backupRefusalParams({ status: null, code: null })).toBeUndefined();
 	});
 
 	// RV-13: the two client-synthesized codes the upload flow answers with

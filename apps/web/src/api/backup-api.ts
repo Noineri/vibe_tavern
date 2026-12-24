@@ -60,12 +60,16 @@ import { apiFetch } from "./client.js";
 /** What a refused call carries for the UI's plain-sentence mapping: the HTTP
  *  status (null when no answer came), the stable code
  *  (`error.details.reason`), the server's message, and the technical detail
- *  (`error.details.detail`) — each null when the body has none. */
+ *  (`error.details.detail`) — each null when the body has none. A sentence's
+ *  named fact (BR-12a: the anchor refusal's branch label,
+ *  `error.details.branch`) rides beside them, present only when the body
+ *  named one. */
 export interface RefusalFacts {
   readonly status: number | null;
   readonly code: string | null;
   readonly message: string | null;
   readonly detail: string | null;
+  readonly branch?: string | null;
 }
 
 interface ErrorBody {
@@ -91,6 +95,7 @@ async function readErrorBody(response: Response): Promise<{ facts: RefusalFacts;
       code: text(details?.["reason"]),
       message: text(error?.message),
       detail: text(details?.["detail"]),
+      branch: text(details?.["branch"]),
     },
     details,
   };
