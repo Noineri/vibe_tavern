@@ -91,8 +91,10 @@ const SELECTION_FILE_MODE = 0o600;
 
 /** The token and operation-ID shape this build mints (crypto.randomUUID,
  *  lowercase). Parsed strictly: a hand-edited record with a garbage token is
- *  rejected, never carried. */
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+ *  rejected, never carried. Exported as the ONE token shape — the library
+ *  stamp (library-stamp.ts, DS-3) parses and writes the same UUIDs, so no
+ *  second pattern can drift from this one. */
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** What a confirmed location's identity is made of — see the module header:
  *  a library token stamped into the confirmed library by the confirming
