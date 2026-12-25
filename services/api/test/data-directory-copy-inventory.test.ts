@@ -28,14 +28,19 @@ import { createHash } from "node:crypto";
 import { zipSync } from "fflate";
 import {
 	buildCopyInventory,
-	classifyCopyPath,
-	copyCategoryTravels,
-	isUnmappableWindowsPath,
 	type CopyInventory,
 	type CopyInventoryInput,
 	type CopyInventoryRefusal,
-	type CopyMode,
 } from "../src/domain/data-directory/copy-inventory.js";
+// The copy vocabulary moved to the ONE walk (copy-walk.ts, extracted at
+// DS-7) — the classification, the travels rule and the Windows name rule
+// are imported from their one home.
+import {
+	classifyCopyPath,
+	copyCategoryTravels,
+	isUnmappableWindowsPath,
+	type CopyMode,
+} from "../src/domain/data-directory/copy-walk.js";
 import { STAGING_SPACE_MARGIN_BYTES, type StatFreeBytes } from "../src/domain/backup/storage-errors.js";
 
 const STAMP_FILE = ".vibe-tavern-library-stamp.json";

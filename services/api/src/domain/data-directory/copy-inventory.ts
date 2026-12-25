@@ -1,12 +1,15 @@
 /**
  * The copy inventory (DS-6 of the data-directory switch plan) — the ONE
- * classification of everything a data-directory copy touches, before
- * anything is published: every file of the source tree in its category,
- * the live database's snapshot plan with its secret facts, the bytes the
- * destination must hold, and the refusals the plan names — unmappable
- * paths, insufficient capacity, unsupported individual file sizes, and
- * the unknown-archive refusal — decided BEFORE publication (DS-7's copy
- * operation consumes this answer; wave 4 shows its facts).
+ * accounting of everything a data-directory copy touches, before anything
+ * is published: every file of the source tree in its category (the ONE
+ * walk and its classification live in copy-walk.ts, extracted at DS-7 for
+ * the copy operation to consume — the vocabulary and the tree rules moved
+ * there, and this module keeps the accounting, the refusals and the
+ * capacity), the live database's snapshot plan with its secret facts, the
+ * bytes the destination must hold, and the refusals the plan names —
+ * unmappable paths, insufficient capacity, unsupported individual file
+ * sizes, and the unknown-archive refusal — decided BEFORE publication
+ * (DS-7's copy operation consumes this answer; wave 4 shows its facts).
  *
  * Two copy modes, the plan's two sentences:
  *   - `same-pc` — "carry the ENTIRE settled data directory, including
@@ -22,8 +25,9 @@
  *     prior-install tree (`backups/replaced-<stamp>/…`), which is the
  *     whole point of the depth rule: the backup inventory's
  *     `DATA_DIR_EXCLUSIONS` matches the FIRST path segment only, so
- *     access material inside a moved-aside prior install is classified
- *     by NOTHING today — this unit builds that classification.
+ *     access material inside a moved-aside prior install is classified by
+ *     NOTHING today — the walk's classification is what holds at any
+ *     depth.
  *
  * What rides DELIBERATELY, pinned by the corrections: the library stamp
  * `.vibe-tavern-library-stamp.json` travels in both modes (a copy is the
@@ -70,18 +74,6 @@
  * user reads (the boot's refusal precedent, boot-resolution.ts; wave 4
  * owns every text). The `detail` lines are developer-facing facts.
  *
- * The walk follows the repo's walker conventions (the archive walker's
- * and the skill scanner's own: per-directory sorted order, symbolic
- * links recorded and never followed, non-regular entries recorded —
- * never silently incomplete), with deliberately different SEMANTICS from
- * backup-service.ts's `walkDataDir`: this walk lstats sizes for capacity,
- * classifies depth-independently, and reads archives to verify them. A
- * source directory the process cannot read fails the inventory loudly
- * (an unaccounted subtree must never become an under-counted copy); a
- * file that vanishes mid-walk is recorded in `skipped`, and a name the
- * platform cannot lstat at all (a reserved device name planted through
- * `\\?\`) is refused by its NAME before any size is read.
- *
  * Capacity follows the staging boundary's ONE discipline
  * (storage-errors.ts): needed bytes are the included files plus the
  * snapshot workspace plus the optional program payload (DS-9/DS-10's
@@ -90,179 +82,30 @@
  * then fails is classified at DS-7's own boundary.
  */
 
-import { lstat, readdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { DomainError, validation } from "../../shared/errors.js";
-import { DATA_DIR_EXCLUSIONS, type DataDirExclusion } from "../backup/backup-inventory.js";
-import { FILESYSTEM_IS_CASE_INSENSITIVE, isLiveDbDataDirPath, liveDbDataDirRelative } from "../backup/backup-service.js";
+import { FILESYSTEM_IS_CASE_INSENSITIVE, liveDbDataDirRelative } from "../backup/backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, statFreeBytes, type StatFreeBytes } from "../backup/storage-errors.js";
 import { parseManifest } from "../backup/backup-manifest-parse.js";
 import { isMergeAsideDirName, isReplacedDirName } from "../backup/restore-point-retention.js";
 import { listZipEntryNames, readArchiveManifestJson } from "../../server/archive-extract.js";
 import { isPreUpdateSnapshotName } from "../update/update-db-snapshot.js";
-import { FRESH_INSTALL_SEED_FILENAME } from "../../server/data-directory/fresh-install-seed.js";
+import {
+	isAccessMaterialSegment,
+	walkCopyTree,
+	type CopyCategoryTotals,
+	type CopyFileCategory,
+	type CopyMode,
+	type CopyWalkInput,
+	type WalkedCopyFile,
+} from "./copy-walk.js";
 
-// ─── Modes and categories ─────────────────────────────────────────────────────
-
-/** The plan's two copy flows: the same-machine copy-and-switch and the
- *  independent portable Windows clone. */
-export type CopyMode = "same-pc" | "portable";
-
-/**
- * What one walked file IS — mode-independent; the mode decides whether a
- * category travels (copyCategoryTravels). Every file the walk sees lands in
- * exactly one of these, so nothing is silently omitted.
- */
-export type CopyFileCategory =
-	| "content" // media, skills, themes, traces folders, logs, archives — rides both modes
-	| "cache" // the re-downloadable model caches at the data root — rides both modes
-	| "access-state" // the SIWC vault and the mobile token — rides same-PC, never a clone
-	| "live-db" // the live DB and its sidecars — the snapshot replaces them, both modes
-	| "package-marker" // the fresh-install seed — a package marker, never library content
-	| "temp-write" // `.tmp-` atomic-write temps — never travel
-	| "non-regular"; // links and other non-regular entries — recorded, never followed
-
-/** Does this category ride a copy of this mode? */
-export function copyCategoryTravels(category: CopyFileCategory, mode: CopyMode): boolean {
-	switch (category) {
-		case "content":
-		case "cache":
-			return true;
-		case "access-state":
-			return mode === "same-pc";
-		case "live-db":
-		case "package-marker":
-		case "temp-write":
-		case "non-regular":
-			return false;
-	}
-}
-
-// ─── The one exclusion selection ─────────────────────────────────────────────
-
-/**
- * One selected entry of the ONE list (backup-inventory.ts) — the names and
- * their reasons are read there, never re-spelled here. A missing entry is a
- * red import-time canary, never a silent no-op: the selection below is
- * stale exactly when the list stopped carrying what it promised.
- */
-function exclusionOf(entry: string): DataDirExclusion {
-	const found = DATA_DIR_EXCLUSIONS.find((candidate) => candidate.entry === entry);
-	if (found === undefined) {
-		throw new Error(`DATA_DIR_EXCLUSIONS no longer carries "${entry}" — the copy inventory's selection is stale`);
-	}
-	return found;
-}
-
-/** The seed and the temps never travel in EITHER mode (the corrections'
- *  facts); the vault and the mobile token are the portable clone's access
- *  exclusions. Nothing else from the list is selected: logs, backups and
- *  caches RIDE a copy (the backup list slims archives; a copy carries the
- *  settled directory whole), and `manifest.json` is the backup archive's
- *  own reserved name, not a copy concern. */
-const SEED_EXCLUSION = exclusionOf(FRESH_INSTALL_SEED_FILENAME);
-const TEMP_EXCLUSION = exclusionOf(".tmp-");
-const VAULT_EXCLUSION = exclusionOf("local-provider-auth");
-const MOBILE_TOKEN_EXCLUSION = exclusionOf("mobile-access.json");
-
-/** The re-downloadable caches the storage usage report lists separately
- *  (their `usageKind: "cache"`) — one category for the accounting, taken
- *  from the same one list. */
-const ROOT_CACHE_EXCLUSIONS = DATA_DIR_EXCLUSIONS.filter((exclusion) => exclusion.usageKind === "cache");
-
-/** One walked SEGMENT against one selected exclusion — the copy's own
- *  matching rule, deliberately different from the backup list's: an `exact`
- *  entry matches the segment at ANY DEPTH (the corrections' line — the
- *  portable exclusions must hold inside a prior-install tree, where the
- *  backup list's first-segment rule sees nothing), and a `prefix` entry
- *  matches the segment start wherever it sits (the file store writes
- *  `.tmp-` beside its target at any depth). Case folds exactly where the
- *  filesystem does (backup-service.ts's derivation). */
-function segmentMatchesExclusion(segment: string, exclusion: DataDirExclusion, caseInsensitive: boolean): boolean {
-	const foldedSegment = caseInsensitive ? segment.toLowerCase() : segment;
-	const foldedEntry = caseInsensitive ? exclusion.entry.toLowerCase() : exclusion.entry;
-	return exclusion.kind === "exact" ? foldedSegment === foldedEntry : foldedSegment.startsWith(foldedEntry);
-}
-
-/**
- * The one classification of a walked data-dir-relative path (forward
- * slashes). Pure: no filesystem, the live DB's resolved relative path and
- * the host's case verdict arrive as inputs. The live-DB comparison follows
- * its own derivation in domain/backup (`isLiveDbDataDirPath`, which folds
- * by the host's platform, not this function's argument) — the one place
- * the two folds differ, documented there.
- */
-export function classifyCopyPath(relativePath: string, liveDbRelativePath: string | null, caseInsensitive: boolean): CopyFileCategory {
-	// 1. The live database trio, by RESOLVED path — a renamed live DB is
-	//    live; a nested prior-install DB is content and rides as history.
-	if (isLiveDbDataDirPath(relativePath, liveDbRelativePath)) return "live-db";
-	const segments = relativePath.split("/");
-	// 2. The atomic-write temps and the package-only seed — never travel,
-	//    either mode, at any depth.
-	if (segments.some((segment) => segmentMatchesExclusion(segment, TEMP_EXCLUSION, caseInsensitive))) return "temp-write";
-	if (segments.some((segment) => segmentMatchesExclusion(segment, SEED_EXCLUSION, caseInsensitive))) return "package-marker";
-	// 3. The access material — the same-PC copy's cargo, the portable
-	//    clone's exclusion, at any depth (the module header's rule).
-	if (segments.some((segment) => segmentMatchesExclusion(segment, VAULT_EXCLUSION, caseInsensitive))) return "access-state";
-	if (segments.some((segment) => segmentMatchesExclusion(segment, MOBILE_TOKEN_EXCLUSION, caseInsensitive))) return "access-state";
-	// 4. The root caches — a named category so the accounting shows what a
-	//    re-download replaces; a same-named folder deeper in the tree is
-	//    ordinary content (the storage report's own root-only semantics).
-	const first = caseInsensitive ? segments[0].toLowerCase() : segments[0];
-	if (ROOT_CACHE_EXCLUSIONS.some((exclusion) => exclusion.kind === "exact" && first === (caseInsensitive ? exclusion.entry.toLowerCase() : exclusion.entry))) {
-		return "cache";
-	}
-	return "content";
-}
-
-// ─── The Windows destination-name rule ───────────────────────────────────────
-
-/** Characters a Windows file name cannot hold (Win32's own set; a segment
- *  from readdir can no longer contain separators by the time it is one). */
-const WINDOWS_INVALID_NAME_CHARACTERS = /[<>:"|?*\x00-\x1f]/;
-
-/** The reserved device names — matched on the base name (up to the first
- *  dot, so `con.txt` is as reserved as `con`). COM/LPT beyond 9 and the
- *  superscript spellings are deliberately absent: refusing more than the
- *  filesystem actually reserves blocks a repair (the owner's rule). */
-const WINDOWS_RESERVED_BASE_NAMES = new Set([
-	"con", "prn", "aux", "nul",
-	"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-	"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-]);
-
-/** Why a data-dir-relative path cannot land on a Windows destination, or
- *  null when it can. Developer-facing fact lines, never interface copy. */
-function unmappableWindowsPathDetail(relativePath: string): string | null {
-	for (const segment of relativePath.split("/")) {
-		if (WINDOWS_INVALID_NAME_CHARACTERS.test(segment)) {
-			return `the segment "${segment}" carries a character Windows file names cannot hold`;
-		}
-		const firstDot = segment.indexOf(".");
-		const base = (firstDot === -1 ? segment : segment.slice(0, firstDot)).toLowerCase();
-		if (WINDOWS_RESERVED_BASE_NAMES.has(base)) {
-			return `the segment "${segment}" is a Windows reserved device name`;
-		}
-		if (/[. ]$/.test(segment)) {
-			return `the segment "${segment}" ends with a dot or space Windows strips`;
-		}
-	}
-	return null;
-}
-
-/** Can this data-dir-relative path be created on a Windows destination at
- *  all? The destination of BOTH copy modes is a Windows folder — the rule
- *  is mode-independent. */
-export function isUnmappableWindowsPath(relativePath: string): boolean {
-	return unmappableWindowsPathDetail(relativePath) !== null;
-}
-
-// ─── The answer ──────────────────────────────────────────────────────────────
-
-export interface CopyCategoryTotals {
-	readonly files: number;
-	readonly bytes: number;
-}
+// The copy vocabulary (CopyMode, CopyFileCategory, copyCategoryTravels,
+// classifyCopyPath, isUnmappableWindowsPath) and the ONE tree walk live in
+// copy-walk.ts since DS-7 — this module imports them from there, and every
+// consumer (the inventory, the copy operation, the tests) reads that same
+// one module: no second import path for the same names.
 
 /** The live database's own plan — the snapshot the copy stages, and the
  *  secret facts about what rides inside it. */
@@ -303,16 +146,16 @@ export interface CopyRefusalOffender {
 export type CopyInventoryRefusal =
 	| { readonly kind: "refused"; readonly reason: "unmappable_path"; readonly offenders: readonly CopyRefusalOffender[] }
 	| {
-		readonly kind: "refused";
-		readonly reason: "oversized_file";
-		readonly maxFileBytes: number;
-		readonly offenders: readonly (CopyRefusalOffender & { readonly bytes: number })[];
-  }
+			readonly kind: "refused";
+			readonly reason: "oversized_file";
+			readonly maxFileBytes: number;
+			readonly offenders: readonly (CopyRefusalOffender & { readonly bytes: number })[];
+	  }
 	| {
-		readonly kind: "refused";
-		readonly reason: "unrecognized_backup_file" | "unverifiable_backup_archive" | "backup_archive_access_material";
-		readonly offenders: readonly CopyRefusalOffender[];
-  }
+			readonly kind: "refused";
+			readonly reason: "unrecognized_backup_file" | "unverifiable_backup_archive" | "backup_archive_access_material";
+			readonly offenders: readonly CopyRefusalOffender[];
+	  }
 	| { readonly kind: "refused"; readonly reason: "insufficient_capacity"; readonly neededBytes: number; readonly freeBytes: number };
 
 export interface CopyInventoryOk {
@@ -405,56 +248,39 @@ function insideRecognizedBackupsFolder(parentSegments: readonly string[], caseIn
 	return true;
 }
 
-/** An archive entry path against the portable access exclusions — folded
- *  ALWAYS (not by the host): the guarantee is about the Windows destination
+/** An archive entry path against the portable access exclusions — the
+ *  walk's ONE segment rule (copy-walk.ts `isAccessMaterialSegment`), each
+ *  segment, folded always: the guarantee is about the Windows destination
  *  the archive would extract onto, and a case-variant vault name is exactly
  *  the spelling a crafted archive would try. Over-refusing a hostile
  *  spelling is the safe side. */
 function isAccessMaterialEntryPath(entryPath: string): boolean {
-	return entryPath.split("/").some(
-		(segment) => segmentMatchesExclusion(segment, VAULT_EXCLUSION, true) || segmentMatchesExclusion(segment, MOBILE_TOKEN_EXCLUSION, true),
-	);
+	return entryPath.split("/").some((segment) => isAccessMaterialSegment(segment));
 }
 
-// ─── The walk ─────────────────────────────────────────────────────────────────
-
-interface MutableTotals {
-	files: number;
-	bytes: number;
-}
+// ─── The accounting ───────────────────────────────────────────────────────────
 
 interface WalkState {
-	readonly perCategory: Record<CopyFileCategory, MutableTotals>;
-	readonly skipped: { path: string; reason: string }[];
 	readonly unmappable: CopyRefusalOffender[];
 	readonly oversized: (CopyRefusalOffender & { bytes: number })[];
 	readonly unrecognized: CopyRefusalOffender[];
 	readonly unverifiable: CopyRefusalOffender[];
 	readonly accessMaterial: CopyRefusalOffender[];
-	includedFiles: number;
-	includedBytes: number;
 }
 
-function emptyCategoryTotals(): Record<CopyFileCategory, MutableTotals> {
-	return {
-		content: { files: 0, bytes: 0 },
-		cache: { files: 0, bytes: 0 },
-		"access-state": { files: 0, bytes: 0 },
-		"live-db": { files: 0, bytes: 0 },
-		"package-marker": { files: 0, bytes: 0 },
-		"temp-write": { files: 0, bytes: 0 },
-		"non-regular": { files: 0, bytes: 0 },
-	};
+function emptyWalkState(): WalkState {
+	return { unmappable: [], oversized: [], unrecognized: [], unverifiable: [], accessMaterial: [] };
 }
 
 /**
- * The inventory — the plan's DS-6 answer. Walks the source once, accounts
- * for every file in its category, verifies the portable clone's included
- * backups, and decides the plan's refusals before publication. The only
- * throws are the loud input validations, a missing live database (a
- * caller error — the copy runs on a live install), and a source directory
- * the process cannot read (an unaccounted subtree must never become an
- * under-counted copy); every plan-level decision is a typed value.
+ * The inventory — the plan's DS-6 answer. Walks the source once through the
+ * ONE walk (copy-walk.ts), accounts for every file in its category,
+ * verifies the portable clone's included backups, and decides the plan's
+ * refusals before publication. The only throws are the loud input
+ * validations, a missing live database (a caller error — the copy runs on
+ * a live install), and a source directory the process cannot read (an
+ * unaccounted subtree must never become an under-counted copy); every
+ * plan-level decision is a typed value.
  */
 export async function buildCopyInventory(input: CopyInventoryInput): Promise<CopyInventory> {
 	assertAbsolute("dataDir", input.dataDir);
@@ -503,17 +329,14 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		},
 	);
 
-	const state: WalkState = {
-		perCategory: emptyCategoryTotals(),
-		skipped: [],
-		unmappable: [],
-		oversized: [],
-		unrecognized: [],
-		unverifiable: [],
-		accessMaterial: [],
-		includedFiles: 0,
-		includedBytes: 0,
+	const walkInput: CopyWalkInput = {
+		dataDir,
+		mode: input.mode,
+		liveDbRelativePath: liveDbRelative,
+		caseInsensitive,
 	};
+	const walk = await walkCopyTree(walkInput);
+	const state = emptyWalkState();
 
 	/** One portable verification of a file in the app's backups territory:
 	 *  only an artifact this build can vouch for rides. A `.vtbackup` must
@@ -525,12 +348,13 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	 *  made before the backup button may carry a raw vault — so the plan's
 	 *  line answers for it: refuse the clone, never drop silently, never
 	 *  ship the bytes. */
-	const verifyBackupArtifact = async (childSegments: readonly string[], relativePath: string): Promise<void> => {
+	const verifyBackupArtifact = async (file: WalkedCopyFile): Promise<void> => {
+		const childSegments = file.relativePath.split("/");
 		const name = childSegments[childSegments.length - 1];
 		if (isPreUpdateSnapshotName(name)) return;
 		if (!name.toLowerCase().endsWith(".vtbackup")) {
 			state.unrecognized.push({
-				path: relativePath,
+				path: file.relativePath,
 				detail: "the file is not a Vibe Tavern backup archive or update snapshot",
 			});
 			return;
@@ -539,7 +363,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		const entryNames = await listZipEntryNames(archivePath);
 		if (entryNames === null) {
 			state.unverifiable.push({
-				path: relativePath,
+				path: file.relativePath,
 				code: "unreadable_archive",
 				detail: "the archive's zip directory cannot be read",
 			});
@@ -548,7 +372,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		const manifestRaw = await readArchiveManifestJson(archivePath);
 		if (manifestRaw === null) {
 			state.unverifiable.push({
-				path: relativePath,
+				path: file.relativePath,
 				code: "no_manifest",
 				detail: "the archive carries no readable backup manifest (a legacy or foreign zip)",
 			});
@@ -563,7 +387,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 			// vocabulary, one situation, one code).
 			const reason = error instanceof DomainError && typeof error.details?.reason === "string" ? error.details.reason : "invalid_manifest";
 			state.unverifiable.push({
-				path: relativePath,
+				path: file.relativePath,
 				code: reason,
 				detail: error instanceof Error ? error.message : String(error),
 			});
@@ -572,7 +396,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		const carried = manifest.entries.find((entry) => isAccessMaterialEntryPath(entry.path));
 		if (carried !== undefined) {
 			state.accessMaterial.push({
-				path: relativePath,
+				path: file.relativePath,
 				detail: `the archive's manifest lists ${carried.path} — access material no Vibe Tavern backup carries`,
 			});
 			return;
@@ -583,71 +407,35 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		);
 		if (unlisted !== undefined) {
 			state.unverifiable.push({
-				path: relativePath,
+				path: file.relativePath,
 				code: "unlisted_archive_entry",
 				detail: `the archive carries an entry its manifest does not own (${unlisted})`,
 			});
 		}
 	};
 
-	async function walk(segments: readonly string[]): Promise<void> {
-		const dirents = await readdir(join(dataDir, ...segments), { withFileTypes: true });
-		// Per-directory sort: deterministic offender and accounting order on
-		// every platform (readdir order is not guaranteed).
-		const sorted = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-		for (const dirent of sorted) {
-			const childSegments = [...segments, dirent.name];
-			const relativePath = childSegments.join("/");
-			if (dirent.isSymbolicLink()) {
-				state.skipped.push({ path: relativePath, reason: "symbolic link — not followed, not copied" });
-				state.perCategory["non-regular"].files += 1;
-				continue;
-			}
-			if (dirent.isDirectory()) {
-				await walk(childSegments);
-				continue;
-			}
-			if (!dirent.isFile()) {
-				state.skipped.push({ path: relativePath, reason: "not a regular file — skipped" });
-				state.perCategory["non-regular"].files += 1;
-				continue;
-			}
-			const category = classifyCopyPath(relativePath, liveDbRelative, caseInsensitive);
-			const travels = copyCategoryTravels(category, input.mode);
-			// The destination-name rule runs on the NAME, before any size is
-			// read: a reserved device name cannot be lstat'd through the
-			// normal path on Windows at all, and the refusal needs no size.
-			if (travels) {
-				const unmappableDetail = unmappableWindowsPathDetail(relativePath);
-				if (unmappableDetail !== null) {
-					state.unmappable.push({ path: relativePath, detail: unmappableDetail });
-					continue;
-				}
-			}
-			const entryStat = await lstat(join(dataDir, ...childSegments)).catch(() => null);
-			if (entryStat === null) {
-				state.skipped.push({ path: relativePath, reason: "vanished or unreadable while the inventory walked — recorded, never silently omitted" });
-				continue;
-			}
-			state.perCategory[category].files += 1;
-			state.perCategory[category].bytes += entryStat.size;
-			if (!travels) continue;
-			state.includedFiles += 1;
-			state.includedBytes += entryStat.size;
-			if (input.destinationMaxFileBytes !== undefined && entryStat.size > input.destinationMaxFileBytes) {
-				state.oversized.push({
-					path: relativePath,
-					detail: `the file is ${entryStat.size} bytes; the destination filesystem holds at most ${input.destinationMaxFileBytes} in one file`,
-					bytes: entryStat.size,
-				});
-				continue;
-			}
-			if (input.mode === "portable" && insideRecognizedBackupsFolder(childSegments.slice(0, -1), caseInsensitive)) {
-				await verifyBackupArtifact(childSegments, relativePath);
-			}
+	// The per-file decisions, in the walk's own sorted order: the
+	// destination-name rule's offenders, the per-file size limit, and the
+	// portable verification of what sits in the app's backups territory.
+	for (const file of walk.files) {
+		if (!file.travels) continue;
+		if (file.unmappableDetail !== null) {
+			state.unmappable.push({ path: file.relativePath, detail: file.unmappableDetail });
+			continue;
+		}
+		if (file.size === null) continue; // unreachable for a travels file — the walk sizes every non-unmappable one
+		if (input.destinationMaxFileBytes !== undefined && file.size > input.destinationMaxFileBytes) {
+			state.oversized.push({
+				path: file.relativePath,
+				detail: `the file is ${file.size} bytes; the destination filesystem holds at most ${input.destinationMaxFileBytes} in one file`,
+				bytes: file.size,
+			});
+			continue;
+		}
+		if (input.mode === "portable" && insideRecognizedBackupsFolder(file.relativePath.split("/").slice(0, -1), caseInsensitive)) {
+			await verifyBackupArtifact(file);
 		}
 	}
-	await walk([]);
 
 	// The refusal families in the module header's fixed order.
 	if (state.unmappable.length > 0) {
@@ -672,7 +460,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	// probe follows the staging boundary's discipline: it never refuses
 	// blind — the need is unknown, never proven absent.
 	const snapshotWorkspaceBytes = dbBytes + walBytes;
-	const neededBytes = state.includedBytes + snapshotWorkspaceBytes + programPayloadBytes + STAGING_SPACE_MARGIN_BYTES;
+	const neededBytes = walk.includedBytes + snapshotWorkspaceBytes + programPayloadBytes + STAGING_SPACE_MARGIN_BYTES;
 	let freeBytes: number | null = null;
 	try {
 		freeBytes = await (input.statFree ?? statFreeBytes)(input.destinationPath);
@@ -686,9 +474,9 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	return {
 		kind: "ok",
 		mode: input.mode,
-		includedFiles: state.includedFiles,
-		includedBytes: state.includedBytes,
-		categories: state.perCategory,
+		includedFiles: walk.includedFiles,
+		includedBytes: walk.includedBytes,
+		categories: walk.categories,
 		database: {
 			dbBytes,
 			walBytes,
@@ -699,6 +487,6 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		programPayloadBytes,
 		neededBytes,
 		freeBytes,
-		skipped: state.skipped,
+		skipped: walk.skipped,
 	};
 }
