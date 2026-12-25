@@ -29,7 +29,7 @@ import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { checkFreeSpace } from "./update-preflight.js";
-import { IS_COMPILED } from "../domain/update/install-kind.js";
+import { detectInstallKind, IS_COMPILED } from "../domain/update/install-kind.js";
 
 declare const VIBE_TAVERN_VERSION: string | undefined;
 
@@ -396,10 +396,6 @@ export async function runUpdate(options: UpdateOptions = {}): Promise<never> {
 		process.exit(0);
 	}
 
-	// Imported lazily: update-orchestrator.ts imports this module, so a static
-	// import here would form a cycle and evaluate its module body (which reads
-	// CURRENT_VERSION) before this module's own body has run.
-	const { detectInstallKind } = await import("../domain/update/update-orchestrator.js");
 	const installKind = detectInstallKind();
 	if (installKind !== "standalone") {
 		console.error(`update: not supported for this installation type (${installKind}).`);

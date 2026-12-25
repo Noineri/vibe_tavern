@@ -19,7 +19,8 @@ import {
 	getCurrentVersion,
 	releasePageUrl,
 } from "../../server/updater.js";
-import { canSelfUpdate, detectInstallKind } from "./update-orchestrator.js";
+import { detectInstallKind } from "./install-kind.js";
+import { canSelfUpdate } from "./update-orchestrator.js";
 import type { RuntimeUpdateCheck } from "@vibe-tavern/api-contracts";
 
 const SUCCESS_TTL_MS = 60 * 60 * 1000;

@@ -18,7 +18,8 @@ import {
 } from "../../domain/diagnostics/generation-diagnostics.js";
 import { conflict, notFound, validation } from "../../shared/errors.js";
 import type { StoreContainer } from "@vibe-tavern/db";
-import { detectInstallKind, canSelfUpdate } from "../../domain/update/update-orchestrator.js";
+import { detectInstallKind } from "../../domain/update/install-kind.js";
+import { canSelfUpdate } from "../../domain/update/update-orchestrator.js";
 import { getCurrentVersion } from "../../server/updater.js";
 import { arch, release } from "node:os";
 

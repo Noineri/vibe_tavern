@@ -1,5 +1,5 @@
 import type { OpenDataDirResult, SystemRuntimeApi } from "../contract/system-api.js";
-import { detectInstallKind } from "../../domain/update/update-orchestrator.js";
+import { detectInstallKind } from "../../domain/update/install-kind.js";
 
 /**
  * argv that opens `dir` in the platform's file manager.

@@ -1,8 +1,8 @@
 import { Hono } from "hono";
 import { getCurrentVersion } from "../../server/updater.js";
+import { detectInstallKind } from "../../domain/update/install-kind.js";
 import {
 	canSelfUpdate,
-	detectInstallKind,
 	getUpdateOrchestrator,
 	type UpdateFailureKind,
 	type UpdateOrchestratorPhase,

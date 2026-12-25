@@ -34,14 +34,6 @@ import {
 	type InstallKind,
 } from "./install-kind.js";
 
-// TEMPORARY (this unit's next commit removes it): the classifier moved to
-// ./install-kind.js so the location policy can read it without an
-// updater → paths → updater import cycle. Until the remaining importers
-// (api/adapters/diagnostics-adapter.ts, api/routes/runtime.ts,
-// update-check-service.ts and updater's CLI path) are repointed at the leaf,
-// these re-exports keep them compiling — the one classifier stays in the leaf.
-export { classifyInstallKind, detectInstallKind, canSelfUpdateInstallKind, type InstallKind } from "./install-kind.js";
-
 export type UpdateOrchestratorPhase =
 	| "idle"
 	| "checking"
