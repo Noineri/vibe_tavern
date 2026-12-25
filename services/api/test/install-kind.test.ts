@@ -4,8 +4,8 @@ import {
 	canSelfUpdateInstallKind,
 	classifyInstallKind,
 	detectInstallKind,
-	UpdateOrchestrator,
-} from "../src/domain/update/update-orchestrator.js";
+} from "../src/domain/update/install-kind.js";
+import { UpdateOrchestrator } from "../src/domain/update/update-orchestrator.js";
 
 const baseInput = {
 	declaredKind: undefined,

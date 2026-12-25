@@ -29,13 +29,13 @@ import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { checkFreeSpace } from "./update-preflight.js";
+import { IS_COMPILED } from "../domain/update/install-kind.js";
 
 declare const VIBE_TAVERN_VERSION: string | undefined;
 
 const CURRENT_VERSION: string =
 	typeof VIBE_TAVERN_VERSION !== "undefined" ? VIBE_TAVERN_VERSION : "dev";
 
-export const IS_COMPILED = typeof VIBE_TAVERN_VERSION !== "undefined";
 const IS_WINDOWS = process.platform === "win32";
 
 const REPO_OWNER = "Noineri";

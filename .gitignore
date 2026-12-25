@@ -20,9 +20,12 @@ installer/output/
 *.7z
 
 # Local runtime data (including isolated agent test instances, e.g. data-agent/)
+# `/data-*/` is root-anchored: runtime folders live beside `data/` at the repo
+# root, while source folders (services/api/src/server/data-directory/) stay
+# tracked (DS-1, the data-directory switch plan).
 data/
 data-agent/
-data-*/
+/data-*/
 *.sqlite
 *.sqlite-*
 *.db
