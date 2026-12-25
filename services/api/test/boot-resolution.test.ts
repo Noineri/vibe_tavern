@@ -532,11 +532,20 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 		expect(source).toContain("instanceof DataRootUnresolvedError");
 	});
 
-	it("the updater's protected set reads the ZIP selector's name from the policy's own export", async () => {
+	it("the updater's protected set reads every protected name from its ONE home — the policy's and the rollback leaf's exports", async () => {
 		const source = await readSource(join(SOURCE_ROOT, "server", "updater.ts"));
 		expect(source).toContain("ZIP_SETTINGS_FILENAME");
-		expect(source).toMatch(/new Set\(\["\.old", "\.next", "data", "logs", ZIP_SETTINGS_FILENAME\]\)/);
-		// Never a second copy of the name.
+		// The rollback names spread from their ONE leaf (update-rollback-names.ts,
+		// extracted when DS-5's inspection began refusing them as directories —
+		// the same export-not-second-copy convention as the ZIP selector's
+		// name). `.old`/`.next` keep their pre-existing inline uses elsewhere
+		// (the legacy `.old/` listing, the `.next/` staging dir); the SET
+		// itself reads them through the leaf, and the swap marker is the
+		// leaf's everywhere — never re-spelled here.
+		expect(source).toMatch(/new Set\(\[\.\.\.ROLLBACK_DIR_NAMES, "data", "logs", ZIP_SETTINGS_FILENAME\]\)/);
+		expect(source).toContain("update-rollback-names.js");
+		expect(source).not.toContain('".update-pending"');
+		// Never a second copy of the ZIP selector's name.
 		expect(source).not.toContain('".vibe-tavern-location.json"');
 	});
 
