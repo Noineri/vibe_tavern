@@ -126,7 +126,22 @@ export async function vacuumIntoWithRetry(
 export function snapshotPathFor(dataDir: string, version: string): string {
 	// Version strings come from a release tag; keep the filename tame anyway.
 	const safeVersion = version.replace(/[^0-9A-Za-z._-]/g, "_");
-	return join(dataDir, "backups", `pre-update-${safeVersion}.db`);
+	return join(dataDir, "backups", `${PRE_UPDATE_SNAPSHOT_PREFIX}${safeVersion}.db`);
+}
+
+const PRE_UPDATE_SNAPSHOT_PREFIX = "pre-update-";
+
+/**
+ * Is this `backups/` entry name one of THIS writer's snapshots —
+ * `pre-update-<version>.db`, with a version this writer could have
+ * sanitized? The ONE recognition derivation, beside the writer that mints
+ * the names (the data-directory copy inventory reads it when it accounts
+ * for what a portable clone carries; never a second pattern elsewhere).
+ */
+export function isPreUpdateSnapshotName(name: string): boolean {
+	if (!name.startsWith(PRE_UPDATE_SNAPSHOT_PREFIX) || !name.endsWith(".db")) return false;
+	const version = name.slice(PRE_UPDATE_SNAPSHOT_PREFIX.length, name.length - ".db".length);
+	return version.length > 0 && /^[0-9A-Za-z._-]+$/.test(version);
 }
 
 /**

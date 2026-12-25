@@ -143,6 +143,35 @@ export async function declaredUncompressedSize(archivePath: string): Promise<num
 	}
 }
 
+/**
+ * Every entry name in the archive's central directory, answered WITHOUT
+ * extracting — the same records (and the ONE reader) extraction is driven
+ * by, with `declaredUncompressedSize`'s own without-extracting shape.
+ * Answers null when the directory cannot be read (a non-zip, an unreadable
+ * or malformed archive): the caller's fallback signal, never a second zip
+ * reader. The data-directory copy inventory reads this to prove an archive
+ * carries nothing beyond what its manifest owns before the archive rides a
+ * portable clone.
+ */
+export async function listZipEntryNames(archivePath: string): Promise<string[] | null> {
+	const lower = archivePath.toLowerCase();
+	if (!lower.endsWith(".zip") && !lower.endsWith(".vtbackup")) return null;
+	let handle: FileHandle;
+	try {
+		handle = await open(archivePath, "r");
+	} catch {
+		return null;
+	}
+	try {
+		const { entries } = await readZipDirectory(handle, (await handle.stat()).size);
+		return entries.map((entry) => entry.name);
+	} catch {
+		return null;
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Above this size a manifest entry is not something this process reads
  *  whole — an honest manifest (every packed entry's path, size and SHA-256,
  *  ~150 bytes per entry) stays orders of magnitude below it even for an
