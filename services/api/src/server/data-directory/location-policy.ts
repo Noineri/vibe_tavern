@@ -14,7 +14,9 @@
  *      channel and keeps exactly today's meaning: a relative value resolves
  *      against the shell's working directory, as every existing resolver
  *      (standalone-paths.ts, prod-server.ts, session-runtime-store.ts)
- *      already treats it.
+ *      already treats it. A blank or whitespace-only value is unset, never
+ *      a path — today's meaning at every seam, where an empty variable is
+ *      absent; DS-4 hands the raw environment value here.
  *   2. the selection store's active location (DS-2's record) — honored only
  *      when absolute. A relative one is ignored, never resolved against the
  *      shell's directory: guessing the user's library from where the shell
@@ -29,7 +31,8 @@
  * VIBE_TAVERN_DB_PATH keeps exactly the meaning it has today at the one seam
  * that honors it (runtime/session/session-runtime-store.ts resolveDbPath):
  * it re-points the database ALONE — the database may lie outside the data
- * directory — and a relative value resolves against rootDir.
+ * directory — and a relative value resolves against rootDir. A blank or
+ * whitespace-only value is unset the same way as a blank data override.
  *
  * Unmanaged launch modes (docker; the dev family — `bun run prod`/the test
  * instance and the web dev server all classify `dev`; android) keep today's
@@ -78,7 +81,12 @@ export type ManagedInstallKind = (typeof MANAGED_INSTALL_KINDS)[number];
 export type SwitchingUnavailableReason = Exclude<InstallKind, ManagedInstallKind>;
 
 export function isManagedInstallKind(kind: InstallKind): kind is ManagedInstallKind {
-	return kind === "standalone" || kind === "inno-setup" || kind === "npm";
+	// `includes` wants the wide element type: the one legal widening of the
+	// const-asserted tuple above (a supertype read — `as any` is never the
+	// tool). Deriving the guard from the array keeps ONE list — add a kind
+	// to MANAGED_INSTALL_KINDS and the guard follows it, so no second
+	// hand-written list can ever drift from the first.
+	return (MANAGED_INSTALL_KINDS as readonly InstallKind[]).includes(kind);
 }
 
 export interface LocationPolicyInput {
@@ -151,6 +159,18 @@ function locationSettingsDirName(platform: string): string {
 	return platform === "linux" ? "vibe-tavern-location" : "VibeTavernLocation";
 }
 
+/** A blank or whitespace-only override is ABSENT, never a path. Every seam
+ *  today treats an empty variable as unset (standalone-paths.ts and
+ *  session-runtime-store.ts both test the value's truthiness before
+ *  resolving it), and a library that silently became the shell's working
+ *  directory would be the silent replacement this plan forbids. DS-4 hands
+ *  the policy the raw environment values — an environment value is never a
+ *  path just because it is set, so the blankness verdict is made here, once,
+ *  for both overrides. */
+function overrideOrUndefined(value: string | undefined): string | undefined {
+	return value !== undefined && value.trim() === "" ? undefined : value;
+}
+
 /** Resolve the ONE precedence rule for this launch. See the module header. */
 export function resolveLocationPolicy(input: LocationPolicyInput): LocationPolicyResult {
 	if (!isManagedInstallKind(input.installKind)) {
@@ -173,22 +193,25 @@ export function resolveLocationPolicy(input: LocationPolicyInput): LocationPolic
 			? input.selectedLocation
 			: undefined;
 
+	const dataDirOverride = overrideOrUndefined(input.dataDirOverride);
+	const dbPathOverride = overrideOrUndefined(input.dbPathOverride);
+
 	const dataDir =
-		input.dataDirOverride !== undefined
-			? paths.resolve(input.workingDir, input.dataDirOverride)
+		dataDirOverride !== undefined
+			? paths.resolve(input.workingDir, dataDirOverride)
 			: selectedLocation !== undefined
 				? selectedLocation
 				: channelDefaultDataDir;
 	const decision: LocationDecision =
-		input.dataDirOverride !== undefined
+		dataDirOverride !== undefined
 			? "explicit-data-override"
 			: selectedLocation !== undefined
 				? "selected-location"
 				: "channel-default";
 
 	const dbPath =
-		input.dbPathOverride !== undefined
-			? paths.resolve(input.rootDir, input.dbPathOverride)
+		dbPathOverride !== undefined
+			? paths.resolve(input.rootDir, dbPathOverride)
 			: paths.resolve(dataDir, "vibe-tavern.db");
 
 	const settingsFile =

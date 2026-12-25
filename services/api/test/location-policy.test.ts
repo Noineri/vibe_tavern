@@ -245,6 +245,67 @@ describe("a selected location", () => {
 	});
 });
 
+describe("a blank override is unset, never a path", () => {
+	it("an EMPTY data override beside a selected location: the selection wins (win32)", () => {
+		const result = expectManaged(
+			resolveLocationPolicy({
+				...winBase,
+				installKind: "inno-setup",
+				dataDirOverride: "",
+				selectedLocation: "G:\\chosen-library",
+			}),
+		);
+		expect(result.decision).toBe("selected-location");
+		expect(result.dataDir).toBe("G:\\chosen-library");
+	});
+
+	it("a whitespace-only data override beside a selected location: the selection wins (posix)", () => {
+		const result = expectManaged(
+			resolveLocationPolicy({
+				...linuxBase,
+				installKind: "inno-setup",
+				dataDirOverride: "   ",
+				selectedLocation: "/mnt/usb/vt-library",
+			}),
+		);
+		expect(result.decision).toBe("selected-location");
+		expect(result.dataDir).toBe("/mnt/usb/vt-library");
+	});
+
+	it("a whitespace-only data override beside a channel default: the default wins (win32)", () => {
+		const result = expectManaged(resolveLocationPolicy({ ...winBase, dataDirOverride: "   " }));
+		expect(result.decision).toBe("channel-default");
+		expect(result.dataDir).toBe("E:\\VibeTavern\\data");
+		expect(result.dbPath).toBe("E:\\VibeTavern\\data\\vibe-tavern.db");
+	});
+
+	it("an EMPTY data override beside a channel default: the default wins (posix)", () => {
+		const result = expectManaged(resolveLocationPolicy({ ...linuxBase, dataDirOverride: "" }));
+		expect(result.decision).toBe("channel-default");
+		expect(result.dataDir).toBe("/opt/vibe-tavern/data");
+		expect(result.dbPath).toBe("/opt/vibe-tavern/data/vibe-tavern.db");
+	});
+
+	it("an EMPTY DB override beside a data override: the database follows the effective data root, the data decision untouched", () => {
+		const result = expectManaged(
+			resolveLocationPolicy({
+				...winBase,
+				dataDirOverride: "F:\\vt-data",
+				dbPathOverride: "",
+			}),
+		);
+		expect(result.decision).toBe("explicit-data-override");
+		expect(result.dataDir).toBe("F:\\vt-data");
+		expect(result.dbPath).toBe("F:\\vt-data\\vibe-tavern.db");
+	});
+
+	it("a whitespace-only DB override beside a channel default: the database follows the channel default (posix)", () => {
+		const result = expectManaged(resolveLocationPolicy({ ...linuxBase, dbPathOverride: "   " }));
+		expect(result.decision).toBe("channel-default");
+		expect(result.dbPath).toBe("/opt/vibe-tavern/data/vibe-tavern.db");
+	});
+});
+
 describe("the web bundle never follows the selected root", () => {
 	it("with a data override on another drive the anchor stays the program directory", () => {
 		const result = expectManaged(
