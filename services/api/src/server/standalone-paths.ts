@@ -9,9 +9,13 @@
  * transaction composed once per launch) before anything else, so the boot,
  * the update orchestrator's pre-update snapshot and the rollback CLI's
  * listing — this function's callers — cannot disagree about which library
- * this install works in. Unmanaged launch modes (docker; the dev family;
- * android) keep today's derivation below, untouched: the resolver answers
- * the stable reason code and resolves no paths for them.
+ * this install works in. The web dir follows the same one-derivation rule:
+ * a resolved boot anchors `web/` on the anchor the policy carried
+ * (`webBundleAnchor` — the web bundle is independent of the selected root),
+ * an unmanaged launch keeps today's `baseDir` anchor below. Unmanaged
+ * launch modes (docker; the dev family; android) keep today's derivation
+ * below, untouched: the resolver answers the stable reason code and
+ * resolves no paths for them.
  *
  * Environment variables (the overrides keep today's meaning at their seams):
  *   VIBE_TAVERN_DATA_DIR  — all user data (DB, assets, traces, logs)
@@ -123,6 +127,15 @@ export async function resolveStandalonePaths(
 
 	let dataDir: string;
 	let dbPath: string;
+	// The web bundle's anchor — ONE derivation, the policy's answer: a
+	// resolved boot reads the anchor the policy carried (webBundleAnchor —
+	// the web bundle is independent of the selected root, so whatever
+	// override or selection moved the data directory, the frontend stays
+	// beside the program; location-policy.ts's contract); an unmanaged
+	// launch keeps today's options.baseDir anchor — its resolution carries
+	// no paths, and defaultWebDir's own execPath default applies when the
+	// caller passes no baseDir.
+	let webBundleAnchor: string | undefined;
 	if (resolution.kind === "unmanaged") {
 		// Today's derivation, untouched, for the launch modes the policy
 		// leaves unmanaged (docker; the dev family; android — its launcher
@@ -131,12 +144,15 @@ export async function resolveStandalonePaths(
 			? resolve(process.env.VIBE_TAVERN_DATA_DIR)
 			: defaultDataDir();
 		dbPath = resolve(dataDir, "vibe-tavern.db");
+		webBundleAnchor = options.baseDir;
 	} else if (resolution.kind === "resolved") {
-		// A managed channel: the resolver's root and the policy's database
+		// A managed channel: the resolver's root, the policy's database
 		// derivation (the same meaning the runtime-store seam applies when
-		// the store opens — agreement pinned in boot-resolution.test.ts).
+		// the store opens — agreement pinned in boot-resolution.test.ts) and
+		// the anchor the policy carried for web/ — never re-derived here.
 		dataDir = resolution.dataDir;
 		dbPath = resolution.dbPath;
+		webBundleAnchor = resolution.webBundleAnchor;
 	} else {
 		// The two states a boot must never resolve a root for: the explicit
 		// first-use choice the machine never makes, and a location record
@@ -145,9 +161,13 @@ export async function resolveStandalonePaths(
 		throw new DataRootUnresolvedError(resolution, describeBootRefusal(resolution));
 	}
 
+	// VIBE_TAVERN_WEB_DIR keeps today's meaning above the anchor (the
+	// explicit web override wins; the policy's answer carries no web path);
+	// defaultWebDir keeps its index.html probe and its <cwd>/out/apps/web
+	// fallback exactly as they are.
 	const webDir = process.env.VIBE_TAVERN_WEB_DIR
 		? resolve(process.env.VIBE_TAVERN_WEB_DIR)
-		: await defaultWebDir(options.baseDir);
+		: await defaultWebDir(webBundleAnchor);
 
 	const webEnabled = await Bun.file(resolve(webDir, "index.html")).exists();
 

@@ -117,6 +117,11 @@ export interface ResolvedBootDataRoot {
 	readonly dbPath: string;
 	readonly settingsFile: string;
 	readonly channelDefaultDataDir: string;
+	/** The web bundle's anchor — the program directory, whatever override or
+	 *  selection moved the data root (the policy's own contract,
+	 *  location-policy.ts). The ONE derivation the seam reads its web dir
+	 *  from (standalone-paths.ts resolveStandalonePaths); an unmanaged
+	 *  answer carries no anchor. */
 	readonly webBundleAnchor: string;
 	readonly firstUse: BootFirstUse;
 }

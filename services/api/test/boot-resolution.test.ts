@@ -15,7 +15,10 @@
  * here is the precedence the wiring owns — the explicit override above the
  * record (the first-use resolver never consulted for it), the dbPath
  * agreement with the runtime-store seam (the derivation the store open
- * uses), and the refusal answers the entry points must refuse on.
+ * uses), the web bundle's anchor agreement (the carried webBundleAnchor the
+ * seam's web dir reads — one derivation, whatever override or selection
+ * moved the data root), and the refusal answers the entry points must
+ * refuse on.
  *
  * The in-process seam pins (resolveStandalonePaths under this bun-test
  * process) only ever see the unmanaged `dev` kind — the compiled-input
@@ -28,9 +31,11 @@
  * wrapper's private TEMP root is swept on exit). Env mutations are captured
  * at module scope and restored in afterAll (R9): the seam-agreement rows
  * need VIBE_TAVERN_DB_PATH/VIBE_TAVERN_ROOT_DIR pointed at the same
- * disposable roots the wiring's injected env names.
+ * disposable roots the wiring's injected env names; the unmanaged web row
+ * deletes VIBE_TAVERN_WEB_DIR so the default anchor derivation runs.
  */
 import { afterAll, describe, expect, it } from "bun:test";
+import { mkdir } from "node:fs/promises";
 import { mkdtemp } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
@@ -87,6 +92,7 @@ const CAPTURED_ENV: Record<string, string | undefined> = {
 	VIBE_TAVERN_DATA_DIR: process.env.VIBE_TAVERN_DATA_DIR,
 	VIBE_TAVERN_DB_PATH: process.env.VIBE_TAVERN_DB_PATH,
 	VIBE_TAVERN_ROOT_DIR: process.env.VIBE_TAVERN_ROOT_DIR,
+	VIBE_TAVERN_WEB_DIR: process.env.VIBE_TAVERN_WEB_DIR,
 };
 
 afterAll(() => {
@@ -374,6 +380,52 @@ describe("the resolved dbPath agrees with the runtime-store seam", () => {
 		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dbPath: elsewhere })));
 		expect(resolution.dbPath).toBe(resolveRuntimeStorePaths(resolution.dataDir).dbPath);
 		expect(resolution.dbPath).toBe(elsewhere);
+	});
+});
+
+describe("the web bundle's anchor — one derivation, the policy's answer", () => {
+	it("a managed boot whose data root was moved still answers the program directory's web, from the anchor the policy carried", async () => {
+		const boot = await freshManagedBoot();
+		const movedByOverride = await mkdtemp(join(tmpdir(), "vt-boot-web-override-"));
+		const movedBySelection = await mkdtemp(join(tmpdir(), "vt-boot-web-selection-"));
+		await plantSavedChoice(boot.settingsFile, movedBySelection);
+
+		// The policy's answer under both moves: the data root is elsewhere,
+		// the web bundle's anchor stays the program directory — switching the
+		// library never moves the frontend (location-policy.ts's contract).
+		const byOverride = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dataDir: movedByOverride })));
+		expect(byOverride.dataDir).toBe(movedByOverride);
+		expect(byOverride.webBundleAnchor).toBe(boot.programDir);
+
+		const bySelection = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+		expect(bySelection.dataDir).toBe(movedBySelection);
+		expect(bySelection.webBundleAnchor).toBe(boot.programDir);
+
+		// And the seam derives the web dir from that carried answer. The
+		// in-process seam below only ever classifies dev (the compiled-input
+		// classifier is pinned at module load), so the managed consumption
+		// is pinned by source — this file's recovery-wiring idiom: the
+		// resolved branch reads the anchor the policy carried, never a
+		// second derivation through the caller's baseDir.
+		const source = await readSource(join(SOURCE_ROOT, "server", "standalone-paths.ts"));
+		expect(source).toContain("webBundleAnchor = resolution.webBundleAnchor");
+		expect(source).toContain("defaultWebDir(webBundleAnchor)");
+		expect(source).not.toContain("defaultWebDir(options.baseDir)");
+	});
+
+	it("an unmanaged launch keeps today's options.baseDir anchor for web", async () => {
+		const baseDir = await mkdtemp(join(tmpdir(), "vt-boot-web-unmanaged-"));
+		await mkdir(join(baseDir, "web"), { recursive: true });
+		await Bun.write(join(baseDir, "web", "index.html"), "<!doctype html>");
+		delete process.env.VIBE_TAVERN_WEB_DIR;
+		try {
+			const paths = await resolveStandalonePaths({ baseDir });
+			expect(paths.webDir).toBe(join(baseDir, "web"));
+			expect(paths.webEnabled).toBe(true);
+		} finally {
+			if (CAPTURED_ENV.VIBE_TAVERN_WEB_DIR === undefined) delete process.env.VIBE_TAVERN_WEB_DIR;
+			else process.env.VIBE_TAVERN_WEB_DIR = CAPTURED_ENV.VIBE_TAVERN_WEB_DIR;
+		}
 	});
 });
 
