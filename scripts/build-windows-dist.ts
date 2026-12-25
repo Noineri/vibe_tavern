@@ -8,13 +8,18 @@
  *   - out/windows-dist/tokenizers/       (runtime tokenizer JSON files)
  *   - out/windows-dist/drizzle/          (SQLite DB migrations)
  *   - out/windows-dist/prompts/          (AI assistant prompt files)
+ *   - out/windows-dist/data/             (the ZIP-only fresh-install seed)
  *   - out/vibe-tavern-windows-x64.zip
  *
  * Usage:
  *   bun run build:windows-dist
  *
  * The archive contains ONLY runtime files — no Docker configs,
- * no source code, no node_modules, no dev tooling.
+ * no source code, no node_modules, no dev tooling. The one thing beyond
+ * runtime files is the fresh-install seed under data/ — a package marker
+ * (DS-3 of the data-directory switch plan), never user data: absent in the
+ * installer, skipped by every updater swap (data/ is protected), and
+ * excluded from backups (DATA_DIR_EXCLUSIONS).
  */
 
 import { cp, mkdir, rm } from "node:fs/promises";
@@ -23,6 +28,7 @@ import { pathExists } from "./_fs.js";
 import { copyPromptAssets } from "./_prompt-assets.js";
 import { VERSION } from "./_version.js";
 import { serverCompileBuildOptions } from "./_server-compile.js";
+import { writeFreshInstallSeed } from "../services/api/src/server/data-directory/fresh-install-seed.js";
 
 const ROOT = resolve(import.meta.dir, "..");
 const OUT = join(ROOT, "out");
@@ -124,7 +130,19 @@ async function main() {
 		);
 	});
 
-	// ── Step 7: Compile standalone binary ──────────────────────────────────
+	// ── Step 7: Write the ZIP-only fresh-install seed ───────────────────────
+
+	// DS-3 of the data-directory switch plan: the package-only marker under
+	// the updater-protected data/ root. A first boot reads it to tell a
+	// fresh extraction from a legacy install (server/data-directory/
+	// first-use.ts consumes it). The installer never carries one, and a
+	// self-update never plants one — the swap skips the whole data/ tree.
+	await step("Writing the fresh-install seed (ZIP-only)", async () => {
+		const seedPath = await writeFreshInstallSeed(DIST);
+		console.log(`   → ${seedPath}`);
+	});
+
+	// ── Step 8: Compile standalone binary ──────────────────────────────────
 
 	await step("Compiling standalone binary", async () => {
 		const entrypoint = join(ROOT, "services", "api", "src", "server", "standalone-server.ts");
@@ -167,7 +185,7 @@ async function main() {
 		console.log(`   → ${finalOutfile}`);
 	});
 
-	// ── Step 8: Create zip archive (PowerShell Compress-Archive) ────────────
+	// ── Step 9: Create zip archive (PowerShell Compress-Archive) ────────────
 
 	await step("Packaging archive", async () => {
 		await run([

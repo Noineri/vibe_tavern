@@ -48,6 +48,7 @@ import {
 	JSON_REFERENCE_SITES,
 } from "./backup-json-columns.js";
 import { IMAGE_GEN_TARGET_TYPE, REGEX_TARGET_TYPE, TTS_TARGET_TYPE } from "@vibe-tavern/domain";
+import { FRESH_INSTALL_SEED_FILENAME } from "../../server/data-directory/fresh-install-seed.js";
 
 // ─── Data-dir exclusion list ─────────────────────────────────────────────────
 // Inclusion-by-default: everything under the data dir rides the backup except
@@ -82,6 +83,11 @@ export const DATA_DIR_EXCLUSIONS: readonly DataDirExclusion[] = [
 	{ entry: "mobile-access.json", kind: "exact", reason: "install-local mobile access tokens" },
 	{ entry: "manifest.json", kind: "exact", reason: "reserved archive name — the service's own manifest travels here; a user file of this name is skipped and recorded" },
 	{ entry: "logs", kind: "exact", reason: "install-local logs" },
+	{
+		entry: FRESH_INSTALL_SEED_FILENAME,
+		kind: "exact",
+		reason: "package-only fresh-install seed (DS-3) — the Windows ZIP build ships it under data/; a package marker is not library content",
+	},
 	{ entry: "kokoro-model-cache", kind: "exact", reason: "re-downloadable TTS model cache", usageKind: "cache" },
 	{ entry: "whisper-model-cache", kind: "exact", reason: "re-downloadable STT model cache", usageKind: "cache" },
 	{ entry: ".tmp-", kind: "prefix", reason: "temp files mid-write" },
