@@ -29,6 +29,7 @@ import { basename, dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { checkFreeSpace } from "./update-preflight.js";
 import { detectInstallKind, IS_COMPILED } from "../domain/update/install-kind.js";
+import { OLD_BACKUP_PREFIX, ROLLBACK_DIR_NAMES, UPDATE_PENDING_MARKER } from "../domain/update/update-rollback-names.js";
 import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { ZIP_SETTINGS_FILENAME } from "./data-directory/location-policy.js";
 import { downloadToPathWithProgress } from "./update-download.js";
@@ -118,29 +119,12 @@ function archiveExtension(assetName: string): string {
  *  ZIP_SETTINGS_FILENAME (DS-4 of the data-directory switch plan) is the ZIP
  *  channel's selection record — a swap or a rollback that moved it would
  *  strand the install's confirmed library, so the name is read from the
- *  policy's own export, never a second copy. The installed channels'
- *  settings files sit outside the program directory, where no swap reaches
- *  them. */
-const PROTECTED_NAMES = new Set([".old", ".next", "data", "logs", ZIP_SETTINGS_FILENAME]);
-
-/**
- * Every swap attempt backs up into its OWN `.old-<epoch>/` directory.
- *
- * The previous design reused a single `.old/`, which meant a backup left
- * undeletable by an earlier update (a Windows lock on the old .exe is the
- * common case) either aborted the next update outright or, worse, let it
- * rename into a directory that was not empty. A fresh directory per attempt
- * cannot collide with anything.
- */
-const OLD_BACKUP_PREFIX = ".old-";
-
-/**
- * Written into the install dir the moment a swap completes, and removed only
- * once the NEW build has answered a request. While it exists, the startup sweep
- * leaves backups alone — otherwise the first boot after an update would delete
- * the only way back at exactly the moment it might be needed.
- */
-const UPDATE_PENDING_MARKER = ".update-pending";
+ *  policy's own export, never a second copy. The rollback names are the
+ *  same: read from the ONE list (update-rollback-names.ts, extracted when
+ *  DS-5's inspection began refusing them as directories), never a second
+ *  copy. The installed channels' settings files sit outside the program
+ *  directory, where no swap reaches them. */
+const PROTECTED_NAMES = new Set([...ROLLBACK_DIR_NAMES, "data", "logs", ZIP_SETTINGS_FILENAME]);
 
 /** True for `.old`, every `.old-<epoch>` backup, and the other reserved names. */
 function isProtectedName(name: string): boolean {
