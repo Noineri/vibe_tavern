@@ -468,4 +468,18 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 		expect(snapshotSites.length).toBe(2);
 		expect(source).toContain("instanceof DataRootUnresolvedError");
 	});
+
+	it("the rollback CLI lists snapshots through the same seam and survives a refused root", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "updater.ts"));
+		expect(source).toContain("paths = await resolveStandalonePaths();");
+		expect(source).toContain("instanceof DataRootUnresolvedError");
+	});
+
+	it("the updater's protected set reads the ZIP selector's name from the policy's own export", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "updater.ts"));
+		expect(source).toContain("ZIP_SETTINGS_FILENAME");
+		expect(source).toMatch(/new Set\(\["\.old", "\.next", "data", "logs", ZIP_SETTINGS_FILENAME\]\)/);
+		// Never a second copy of the name.
+		expect(source).not.toContain('".vibe-tavern-location.json"');
+	});
 });

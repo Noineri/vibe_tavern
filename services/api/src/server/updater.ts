@@ -24,12 +24,14 @@
  * "fatal" is reserved for an install left in a mixed old/new state.
  */
 
-import { createHash } from "node:crypto";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { checkFreeSpace } from "./update-preflight.js";
 import { detectInstallKind, IS_COMPILED } from "../domain/update/install-kind.js";
+import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
+import { ZIP_SETTINGS_FILENAME } from "./data-directory/location-policy.js";
+import { downloadToPathWithProgress } from "./update-download.js";
 
 declare const VIBE_TAVERN_VERSION: string | undefined;
 
@@ -111,8 +113,15 @@ function archiveExtension(assetName: string): string {
 	return assetName.slice(assetName.lastIndexOf("."));
 }
 
-/** Names that must never be touched during a swap. */
-const PROTECTED_NAMES = new Set([".old", ".next", "data", "logs"]);
+/** Names that must never be touched during a swap. `data` carries the
+ *  portable library and the first-use seed beside the executable;
+ *  ZIP_SETTINGS_FILENAME (DS-4 of the data-directory switch plan) is the ZIP
+ *  channel's selection record — a swap or a rollback that moved it would
+ *  strand the install's confirmed library, so the name is read from the
+ *  policy's own export, never a second copy. The installed channels'
+ *  settings files sit outside the program directory, where no swap reaches
+ *  them. */
+const PROTECTED_NAMES = new Set([".old", ".next", "data", "logs", ZIP_SETTINGS_FILENAME]);
 
 /**
  * Every swap attempt backs up into its OWN `.old-<epoch>/` directory.
@@ -525,10 +534,25 @@ export async function runRollback(): Promise<never> {
 	process.exit(0);
 }
 
-/** Newest-first pre-update database snapshots, or [] if none/unreadable. */
+/** Newest-first pre-update database snapshots, or [] if none/unreadable.
+ *  The data root comes from resolveStandalonePaths — the ONE resolution the
+ *  boot and the update snapshot use (DS-4), so the rollback lists the library
+ *  the install actually works in. A REFUSED resolution (an explicit
+ *  first-use choice owed, or a location record this build refuses) must not
+ *  turn a succeeded rollback into a crash: the listing is informational, so
+ *  the refusal is logged as the fact it is and nothing is listed. */
 async function listDbSnapshots(): Promise<string[]> {
 	const { resolveStandalonePaths } = await import("./standalone-paths.js");
-	const paths = await resolveStandalonePaths();
+	let paths: Awaited<ReturnType<typeof resolveStandalonePaths>>;
+	try {
+		paths = await resolveStandalonePaths();
+	} catch (err) {
+		if (err instanceof DataRootUnresolvedError) {
+			console.warn(`[updater] could not list the pre-update database snapshots: ${err.message}`);
+			return [];
+		}
+		throw err;
+	}
 	const backupsDir = join(paths.dataDir, "backups");
 	const entries = await readdir(backupsDir).catch(() => []);
 	return entries
@@ -1024,74 +1048,8 @@ export type UpdatePhase =
 	| "swapping"
 	| "installing-package";
 
-/** What a completed download produced, so nothing has to re-read the file. */
-export interface DownloadOutcome {
-	/** Lowercase hex SHA-256 of everything written, computed during the download. */
-	readonly sha256: string;
-	readonly bytes: number;
-}
-
-/**
- * Download a URL to a local file path with optional progress reporting,
- * hashing the bytes in the same pass.
- *
- * Each chunk goes straight to a FileSink and into the digest, so peak memory
- * is one chunk regardless of archive size. The previous implementation
- * accumulated every chunk in an array, allocated a second full-size copy to
- * concatenate them for `Bun.write`, and then `verifyChecksum` read the whole
- * file back a third time — roughly 3× a 63–76 MB artifact resident at once.
- *
- * Throws on non-2xx or network error.
- */
-export async function downloadToPathWithProgress(
-	url: string,
-	destPath: string,
-	onProgress?: (receivedBytes: number | undefined, totalBytes: number | undefined) => void,
-): Promise<DownloadOutcome> {
-	const response = await fetch(url, {
-		headers: { "User-Agent": "vibe-tavern-updater" },
-		signal: AbortSignal.timeout(300_000),
-	});
-	if (!response.ok || !response.body) {
-		throw new Error(`Download failed: HTTP ${response.status} ${response.statusText}`);
-	}
-	// Absent on chunked responses, and not guaranteed to be a number when
-	// present — a NaN here would reach the UI's progress bar as a NaN width.
-	const contentLengthHeader = response.headers.get("content-length");
-	const parsedLength = contentLengthHeader === null ? Number.NaN : Number.parseInt(contentLengthHeader, 10);
-	const total = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : undefined;
-
-	const hash = createHash("sha256");
-	const sink = Bun.file(destPath).writer();
-	const reader = response.body.getReader();
-	let received = 0;
-
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			hash.update(value);
-			sink.write(value);
-			// Await the flush so the sink's buffer cannot grow without bound if
-			// the network outruns the disk.
-			await sink.flush();
-			received += value.byteLength;
-			onProgress?.(received, total);
-		}
-		await sink.end();
-	} catch (err) {
-		// Discard whatever landed; the caller nukes the staging dir anyway, but
-		// leaving the sink open would keep the fd around until GC. FileSink.end()
-		// returns number | Promise<number>, so normalize before catching.
-		await Promise.resolve(sink.end()).catch((endErr: unknown) => {
-			console.error(
-				"[updater] closing the partial download failed:",
-				endErr instanceof Error ? endErr.message : String(endErr),
-			);
-		});
-		throw err;
-	}
-
-	return { sha256: hash.digest("hex").toLowerCase(), bytes: received };
-}
+// The streaming download moved to update-download.ts (DS-4: the protected-set
+// wiring and the rollback listing's refusal handling needed room in this
+// file, which sits over the architecture gate's cap on the baseline) —
+// re-exported so importers keep their path.
+export { downloadToPathWithProgress, type DownloadOutcome } from "./update-download.js";

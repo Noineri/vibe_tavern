@@ -41,6 +41,7 @@ import {
 	listBackupDirs,
 	performSwap,
 } from "../src/server/updater.js";
+import { ZIP_SETTINGS_FILENAME } from "../src/server/data-directory/location-policy.js";
 
 /** Mode-bit failure injection is inert here — see the header. */
 const IS_WINDOWS = process.platform === "win32";
@@ -167,6 +168,28 @@ describe("performSwap — protected names", () => {
 		expect(await read(installDir, "vibe-tavern")).toBe("NEW");
 		// The protected staging entries were skipped entirely, not consumed.
 		expect(await read(stagingDir, "data/vibe-tavern.db")).toBe("EVIL");
+	});
+
+	it("never moves the ZIP channel's location record — the install's confirmed library — in a swap or a rollback", async () => {
+		// DS-4: the selector beside the executable says which library the
+		// install works in; a swap that moved it (or a rollback — the same
+		// performSwap in reverse — that replaced it from a backup) would
+		// strand the library. The name is read from the policy's export,
+		// exactly as the updater reads it.
+		await write(installDir, ZIP_SETTINGS_FILENAME, '{"formatVersion":1}');
+		await write(installDir, "vibe-tavern", "OLD");
+		await write(stagingDir, "vibe-tavern", "NEW");
+		// A malformed release that ships the name must not win either.
+		await write(stagingDir, ZIP_SETTINGS_FILENAME, "EVIL");
+
+		const backup = await performSwap(installDir, stagingDir);
+
+		expect(await read(installDir, ZIP_SETTINGS_FILENAME)).toBe('{"formatVersion":1}');
+		// Never backed up: a rollback (performSwap from the backup) has
+		// nothing to restore over it.
+		expect(await exists(join(backup, ZIP_SETTINGS_FILENAME))).toBe(false);
+		// The staging copy was skipped entirely, not consumed.
+		expect(await read(stagingDir, ZIP_SETTINGS_FILENAME)).toBe("EVIL");
 	});
 });
 
