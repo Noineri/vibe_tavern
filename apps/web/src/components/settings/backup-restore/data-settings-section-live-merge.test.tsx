@@ -458,7 +458,12 @@ describe("the section's ended-merge rule (BR-13)", () => {
       // staged notice marks the tab for the return by its own RV-12 law —
       // the replace's flow, unchanged; the merge rule adds no reload here.)
       progressAnswer = PROGRESS_STAGED;
-      expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+      // The staged flip lands on the NEXT one-second poll tick (the
+      // component's real-clock law, RESTART_POLL_INTERVAL_MS), so this wait
+      // takes the file's resolved-state budget like its eleven siblings:
+      // the bare findByText default (1000ms) is shorter than one full tick
+      // plus its settle and lost that race in the full gate (round 1).
+      await waitFor(() => expect(view.getByText("settings_data_restore_staged_title")).toBeTruthy(), { timeout: 3000 });
       expect(reloadSpy).not.toHaveBeenCalled();
     } finally {
       reloadSpy.mockRestore();
