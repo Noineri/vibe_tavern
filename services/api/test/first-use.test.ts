@@ -14,7 +14,13 @@
  * over any seed (the carried library on a new PC), legacy retention
  * without a seed, the explicit first-use choice, the in-flight record the
  * transaction's re-run owns, the rejected record that is never silently
- * replaced, and the installed channels' degenerate row.
+ * replaced, and the installed channels' degenerate row — plus the
+ * library's OWN stable identity (the supervisor's rework of 2026-12-25):
+ * a valid stamp is read and reused, never re-minted (two installs
+ * confirming one library in turn keep one token; a resume keeps the token
+ * the crashed run wrote; an existing stamp survives byte for byte), a mint
+ * lands only where the library has no valid stamp, and a newer format
+ * version's stamp is reused when its shape is valid and never overwritten.
  *
  * mkdtemp `vt-first-use-` roots; no manual rm of the roots (the test:file
  * wrapper's private TEMP root is swept on exit). No env mutations, no
@@ -22,7 +28,7 @@
  * touch the owner's real locations even by accident.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -30,7 +36,12 @@ import {
 	freshInstallSeedPath,
 	writeFreshInstallSeed,
 } from "../src/server/data-directory/fresh-install-seed.js";
-import { readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import {
+	LIBRARY_STAMP_FORMAT_VERSION,
+	libraryStampPath,
+	readLibraryStamp,
+	writeLibraryStamp,
+} from "../src/server/data-directory/library-stamp.js";
 import {
 	mintLibraryIdentity,
 	newSelectionRecord,
@@ -45,6 +56,10 @@ import { DomainError } from "../src/shared/errors.js";
 /** The DB file that marks a directory as an existing VT library — the
  *  legacy-library probe reads exactly this name (first-use.ts). */
 const LIBRARY_DB_FILENAME = "vibe-tavern.db";
+
+/** A token a NEWER Vibe Tavern stamped into a library — the reuse-and-
+ *  never-overwrite carve-out's probe value. */
+const NEWER_BUILD_TOKEN = "21212121-4242-6363-8484-a5a5a5a5a5a5";
 
 /** A ZIP-channel install: the program directory (extraction folder), its
  *  settings file beside the executable, the channel default `<programDir>/
@@ -241,7 +256,7 @@ describe("a legacy ZIP — its library is per-user, not beside the executable", 
 });
 
 describe("an in-flight record — the transaction's re-run owns it", () => {
-	it("resumes the named library, never re-decides, and re-stamps it", async () => {
+	it("resumes the named library, never re-decides, and keeps the token the crashed run wrote", async () => {
 		const channel = await freshChannel();
 		const resumedDir = await mkdtemp(join(tmpdir(), "vt-first-use-resumed-"));
 		// A re-decide would answer first-use-choice-required (legacy library
@@ -249,13 +264,17 @@ describe("an in-flight record — the transaction's re-run owns it", () => {
 		await plantLegacyLibrary(channel.osDefaultDataDir);
 		await writeFreshInstallSeed(channel.programDir);
 		// The crash window between the in-flight write and the completion
-		// write, with a stale stamp from the interrupted run.
-		await writeLibraryStamp(resumedDir, mintLibraryIdentity().libraryToken);
+		// write: the interrupted run's stamp is in the library, its record
+		// still in-flight. The token the crashed run WROTE is the stamp's —
+		// the library's own ID, which the resume keeps, never a fresh mint.
+		const crashedToken = mintLibraryIdentity().libraryToken;
+		await writeLibraryStamp(resumedDir, crashedToken);
+		const interruptedRecordIdentity = mintLibraryIdentity();
 		await writeLocationSelection(
 			channel.settingsFile,
 			newSelectionRecord({
 				activeLocation: resumedDir,
-				activeIdentity: mintLibraryIdentity(),
+				activeIdentity: interruptedRecordIdentity,
 				completedInitialization: false,
 			}),
 		);
@@ -266,8 +285,141 @@ describe("an in-flight record — the transaction's re-run owns it", () => {
 		expect(resolve(initialized.dataDir)).toBe(resolve(resumedDir));
 		expect(initialized.record.completedInitialization).toBe(true);
 
+		// The library's own token, kept: the stamp was never rewritten and
+		// the completed record carries the token the crashed run stamped.
 		const stamp = await readLibraryStamp(resumedDir);
+		expect(stamp?.libraryToken).toBe(crashedToken);
+		expect(initialized.record.activeIdentity.libraryToken).toBe(crashedToken);
+	});
+});
+
+describe("the library's identity is its own — never re-minted by a later confirmation", () => {
+	it("two settings files confirming the same library in turn end with ONE token — in the stamp and in both records", async () => {
+		// Today the installer, npm and a legacy ZIP all resolve the same
+		// per-user default: ONE library, confirmed in turn by two settings
+		// files — npm's per-user record (VibeTavernLocation/<kind>.json,
+		// sibling of the OS default's parent) and the ZIP's beside its
+		// executable. The second confirmation must reuse the first one's
+		// token, or DS-8's identity check would refuse the first install
+		// its own library.
+		const profile = await mkdtemp(join(tmpdir(), "vt-first-use-profile-"));
+		const sharedLibrary = join(profile, "VibeTavern");
+		await mkdir(sharedLibrary, { recursive: true });
+		await plantLegacyLibrary(sharedLibrary);
+		const npmSettingsFile = join(profile, "VibeTavernLocation", "npm.json");
+		const zipProgramDir = await mkdtemp(join(tmpdir(), "vt-first-use-zip-"));
+
+		// Install 1 — npm: the installed channels' channel default IS the
+		// per-user default, so it confirms the shared library first.
+		const first = initializedOf(
+			await resolveFirstUse({
+				settingsFile: npmSettingsFile,
+				channelDefaultDataDir: sharedLibrary,
+				osDefaultDataDir: sharedLibrary,
+			}),
+		);
+		// Install 2 — the ZIP: the same shared per-user library, its own
+		// settings file beside its own executable.
+		const second = initializedOf(
+			await resolveFirstUse({
+				settingsFile: join(zipProgramDir, ZIP_SETTINGS_FILENAME),
+				channelDefaultDataDir: join(zipProgramDir, "data"),
+				osDefaultDataDir: sharedLibrary,
+			}),
+		);
+
+		// One token in the stamp and in both records — each confirmation
+		// records the library's own token; confirmedAt stays each
+		// confirmation's own instant (provenance, never a comparison fact).
+		const stamp = await readLibraryStamp(sharedLibrary);
+		expect(stamp?.libraryToken).toBe(first.record.activeIdentity.libraryToken);
+		expect(stamp?.libraryToken).toBe(second.record.activeIdentity.libraryToken);
+		expect(first.record.activeIdentity.libraryToken).toBe(second.record.activeIdentity.libraryToken);
+	});
+
+	it("an existing valid stamp survives a first-use transaction byte for byte", async () => {
+		const channel = await freshChannel();
+		await plantLegacyLibrary(channel.osDefaultDataDir);
+		// A library another install already confirmed — its stamp is the
+		// library's identity, not this install's state.
+		const confirmedToken = mintLibraryIdentity().libraryToken;
+		await writeLibraryStamp(channel.osDefaultDataDir, confirmedToken);
+		const stampBytes = await Bun.file(libraryStampPath(channel.osDefaultDataDir)).text();
+
+		const initialized = initializedOf(await resolveFirstUse(channel));
+		expect(initialized.via).toBe("retained-legacy");
+
+		// The confirmation never rewrote the library's stamp, and the
+		// record carries the library's OWN token, not a fresh mint.
+		expect(await Bun.file(libraryStampPath(channel.osDefaultDataDir)).text()).toBe(stampBytes);
+		expect(initialized.record.activeIdentity.libraryToken).toBe(confirmedToken);
+	});
+
+	it("bytes that are not a stamp (malformed JSON) are no identity — the library is minted one", async () => {
+		const channel = await freshChannel();
+		await plantLegacyLibrary(channel.osDefaultDataDir);
+		await Bun.write(libraryStampPath(channel.osDefaultDataDir), "{not a stamp");
+
+		const initialized = initializedOf(await resolveFirstUse(channel));
+		expect(initialized.via).toBe("retained-legacy");
+		const stamp = await readLibraryStamp(channel.osDefaultDataDir);
 		expect(stamp?.libraryToken).toBe(initialized.record.activeIdentity.libraryToken);
+	});
+
+	it("a stamp this build does not read (a garbage token in its own version) is replaced by the mint", async () => {
+		const channel = await freshChannel();
+		await plantLegacyLibrary(channel.osDefaultDataDir);
+		await Bun.write(
+			libraryStampPath(channel.osDefaultDataDir),
+			`${JSON.stringify({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken: "zzz-not-a-uuid" })}\n`,
+		);
+
+		const initialized = initializedOf(await resolveFirstUse(channel));
+		expect(initialized.via).toBe("retained-legacy");
+		const stamp = await readLibraryStamp(channel.osDefaultDataDir);
+		expect(stamp?.libraryToken).toBe(initialized.record.activeIdentity.libraryToken);
+	});
+
+	it("a NEWER format version's stamp with a valid token is reused and never overwritten", async () => {
+		const channel = await freshChannel();
+		await plantLegacyLibrary(channel.osDefaultDataDir);
+		const newerBytes = `${JSON.stringify({
+			formatVersion: LIBRARY_STAMP_FORMAT_VERSION + 1,
+			libraryToken: NEWER_BUILD_TOKEN,
+		})}\n`;
+		await Bun.write(libraryStampPath(channel.osDefaultDataDir), newerBytes);
+
+		const initialized = initializedOf(await resolveFirstUse(channel));
+		expect(initialized.via).toBe("retained-legacy");
+		// The token is read and reused — the record carries the newer
+		// build's token; confirmedAt is this confirmation's own instant.
+		expect(initialized.record.activeIdentity.libraryToken).toBe(NEWER_BUILD_TOKEN);
+		// The file is never overwritten — byte for byte — and the strict
+		// comparison reader (DS-8's) still refuses the newer version as
+		// such; only the confirmation path reads its token.
+		expect(await Bun.file(libraryStampPath(channel.osDefaultDataDir)).text()).toBe(newerBytes);
+		expect(await readLibraryStamp(channel.osDefaultDataDir)).toBeNull();
+	});
+
+	it("a NEWER format version whose token shape is invalid is never overwritten — the transaction refuses loudly", async () => {
+		const channel = await freshChannel();
+		await plantLegacyLibrary(channel.osDefaultDataDir);
+		const newerBytes = `${JSON.stringify({
+			formatVersion: LIBRARY_STAMP_FORMAT_VERSION + 1,
+			libraryToken: "zzz",
+		})}\n`;
+		await Bun.write(libraryStampPath(channel.osDefaultDataDir), newerBytes);
+
+		const error = await refusalOf(() => resolveFirstUse(channel));
+		expect(error).toBeInstanceOf(DomainError);
+		if (!(error instanceof DomainError)) throw new Error("the refusal is not a DomainError");
+		expect(error.kind).toBe("Conflict");
+		expect(error.details?.["reason"]).toBe("newer_stamp_unreadable");
+		// Nothing was written: the newer build's stamp untouched, no record
+		// on disk — a boot never lands half-initialized on a library whose
+		// identity it can neither read nor replace.
+		expect(await Bun.file(libraryStampPath(channel.osDefaultDataDir)).text()).toBe(newerBytes);
+		expect(await readLocationSelection(channel.settingsFile)).toEqual({ status: "missing" });
 	});
 });
 

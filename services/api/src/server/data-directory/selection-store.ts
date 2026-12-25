@@ -23,15 +23,23 @@
  * RETURN to it.
  *
  * What "identity" is made of (a code decision of DS-2; paths and identity
- * facts only — never a credential, never a key): a random `libraryToken`
- * (a UUID, minted by `mintLibraryIdentity`) plus the `confirmedAt`
- * instant. The operation that CONFIRMS a location (DS-3's first-use
- * transaction, DS-7's verified copy, DS-8's apply) stamps the same token
- * inside the confirmed library; a later check re-reads the library's stamp
- * and compares — a missing library, or a different volume mounted under the
- * same drive letter, has no matching stamp and is never silently treated as
- * the confirmed library. `confirmedAt` is provenance for display, never a
- * comparison fact.
+ * facts only — never a credential, never a key): the LIBRARY's own stable
+ * token (a UUID) plus the `confirmedAt` instant of the confirmation that
+ * recorded it. The token is minted (`mintLibraryIdentity`) only where the
+ * library has none, and read from the library's stamp and reused
+ * (`identityForLibraryToken`) by every later confirmation — two installs
+ * may open ONE library in turn (today the installer, npm and a legacy ZIP
+ * all resolve the same per-user default, and DS-14 offers connecting in
+ * place to that library from a ZIP), so no confirmation may replace
+ * another install's token, or the later check would refuse the first
+ * install its own library. The operation that CONFIRMS a location (DS-3's
+ * first-use transaction, DS-7's verified copy, DS-8's apply) records the
+ * library's OWN token — library-stamp.ts's header carries the stamp's
+ * contract, including the newer-version carve-out; a later check re-reads
+ * the library's stamp and compares — a missing library, or a different
+ * volume mounted under the same drive letter, has no matching stamp and is
+ * never silently treated as the confirmed library. `confirmedAt` is
+ * provenance for display, never a comparison fact.
  *
  * `completedInitialization` is tracked separately from a first launch (the
  * plan's line): `readLocationSelection` answers `missing` (no record — a
@@ -97,14 +105,16 @@ const SELECTION_FILE_MODE = 0o600;
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** What a confirmed location's identity is made of — see the module header:
- *  a library token stamped into the confirmed library by the confirming
- *  operation, plus the confirmation instant. Paths and identity facts only. */
+ *  the library's own stable token, plus the confirmation instant. Paths
+ *  and identity facts only. */
 export interface LibraryIdentity {
-	/** A random UUID; the confirming operation stamps the same value inside
-	 *  the library, and DS-8 compares the two before any return. */
+	/** The library's own stable token — the UUID its stamp carries (stamped
+	 *  by the mint that first gave the library an identity, read and reused
+	 *  by every later confirmation); DS-8 compares the two before any
+	 *  return. */
 	readonly libraryToken: string;
-	/** ISO-8601 UTC instant of the confirmation — provenance, never a
-	 *  comparison fact. */
+	/** ISO-8601 UTC instant of the confirmation that recorded this identity
+	 *  — provenance, never a comparison fact. */
 	readonly confirmedAt: string;
 }
 
@@ -335,11 +345,29 @@ export function selectionTempPath(settingsFile: string): string {
 	);
 }
 
-/** Mint a fresh confirmed identity — the ONE derivation of the identity
- *  shape, so the confirming operations (DS-3's first-use transaction, DS-7's
- *  verified copy) never hand-roll a token. */
+/** Mint a fresh confirmed identity — the ONE derivation of a FRESH token,
+ *  reached only where the library has no valid stamp of its own (the
+ *  module header's stable-ID contract), so the confirming operations
+ *  (DS-3's first-use transaction, DS-7's verified copy) never hand-roll a
+ *  token. */
 export function mintLibraryIdentity(): LibraryIdentity {
 	return { libraryToken: crypto.randomUUID(), confirmedAt: new Date().toISOString() };
+}
+
+/** The identity a confirmation records for a token the LIBRARY already
+ *  owns — the stable-ID contract's reused path (library-stamp.ts's
+ *  header): the token is the library's, read from its stamp, and only the
+ *  `confirmedAt` instant is this confirmation's own. The ONE constructor
+ *  beside mintLibraryIdentity, so no confirming operation hand-rolls the
+ *  shape for a reused token. */
+export function identityForLibraryToken(libraryToken: string): LibraryIdentity {
+	if (!UUID_PATTERN.test(libraryToken)) {
+		throw validation("a confirmed identity's libraryToken must be a UUID", {
+			reason: "invalid_library_token",
+			libraryToken,
+		});
+	}
+	return { libraryToken, confirmedAt: new Date().toISOString() };
 }
 
 /** A record's constructor for the states a fresh install passes through:

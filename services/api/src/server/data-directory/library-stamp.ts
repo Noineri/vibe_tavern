@@ -1,12 +1,32 @@
 /**
- * The library stamp (DS-3 of the data-directory switch plan) — DS-2's
- * identity contract made durable INSIDE the confirmed library
+ * The library stamp (DS-3 of the data-directory switch plan) — the
+ * LIBRARY's own identity made durable INSIDE the library
  * (selection-store.ts's header names the confirming operations; the
- * first-use transaction is the first writer). The confirming operation
- * stamps the minted libraryToken into the library, and a later check
- * (DS-8, before any return) re-reads it and compares — a missing library,
- * or a different volume mounted under the same drive letter, has no
- * matching stamp and is never silently treated as the confirmed library.
+ * first-use transaction is the first writer). The token is the library's
+ * stable ID, not an install's state: two installs may open ONE library in
+ * turn — today the installer, npm and a legacy ZIP all resolve the same
+ * per-user default, and DS-14 offers connecting in place to that library
+ * from a ZIP — so the confirming operation READS the library's stamp and
+ * reuses its token wherever one is readable (a resume keeps the token the
+ * crashed run wrote; a second install confirming the same library records
+ * the first one's token), and mints-and-stamps a token only where the
+ * library has none — absent, unreadable, or not a stamp this build reads.
+ * A stamp of a NEWER format version is never overwritten by this build,
+ * and its token is read when its shape is valid; where its shape is not,
+ * the confirming operation refuses loudly rather than re-stamp another
+ * build's file. A later check (DS-8, before any return) re-reads the
+ * stamp and compares — a missing library, or a different volume mounted
+ * under the same drive letter, has no matching stamp and is never silently
+ * treated as the confirmed library.
+ *
+ * Two readers, two policies, one file (the reason both parse): the STRICT
+ * reader (parseLibraryStamp / readLibraryStamp — the comparison DS-8
+ * makes) judges the version before the shape and refuses a newer version
+ * as such, never interpreting it; the CONFIRMATION reader
+ * (parseLibraryStampIdentity / readLibraryIdentity) answers what identity
+ * a confirming operation records for this library — it reuses a newer
+ * version's token when the shape is valid (the library's ID outlives the
+ * build that stamped it) and never writes over it.
  *
  * The stamp TRAVELS with the library — a copy or a portable clone carries
  * it, because it is the library's identity, not an install's state. That
@@ -82,13 +102,60 @@ export async function readLibraryStamp(dataDir: string): Promise<LibraryStamp | 
 	}
 }
 
+/** The confirmation path's read — what identity a confirming operation
+ *  records for THIS library (the module header's stable-ID contract):
+ *  `reusable` wherever the stamp's token is readable; `none` where the
+ *  library has no valid stamp — absent, unreadable, or not a stamp this
+ *  build reads — the one case a confirmation mints and stamps;
+ *  `newer-unreadable` for a newer format version whose token shape is
+ *  invalid — never overwritten and never minted over, so the confirming
+ *  operation refuses rather than re-stamp another build's file. */
+export type LibraryIdentityRead =
+	| { readonly status: "reusable"; readonly libraryToken: string }
+	| { readonly status: "none" }
+	| { readonly status: "newer-unreadable" };
+
+/** The confirmation path's parse — the strict parser's judgment for this
+ *  build's own version (ONE place decides what a valid v1 stamp is), plus
+ *  the newer-version carve-out on top: a newer format version's token is
+ *  read when its shape is valid, and its file never overwritten;
+ *  everything else is the mint set. */
+export function parseLibraryStampIdentity(raw: unknown): LibraryIdentityRead {
+	const strict = parseLibraryStamp(raw);
+	if (strict !== null) return { status: "reusable", libraryToken: strict.libraryToken };
+	if (!isJsonObject(raw)) return { status: "none" };
+	const formatVersion = raw["formatVersion"];
+	if (typeof formatVersion !== "number" || !Number.isInteger(formatVersion)) return { status: "none" };
+	if (formatVersion <= LIBRARY_STAMP_FORMAT_VERSION) return { status: "none" };
+	const libraryToken = raw["libraryToken"];
+	if (typeof libraryToken !== "string" || !UUID_PATTERN.test(libraryToken)) {
+		return { status: "newer-unreadable" };
+	}
+	return { status: "reusable", libraryToken };
+}
+
+/** The disk's truth for the CONFIRMATION path — the marker reader's
+ *  discipline again (never a throw for any file content or read error):
+ *  the stamp file's identity answer. */
+export async function readLibraryIdentity(dataDir: string): Promise<LibraryIdentityRead> {
+	const raw = await Bun.file(libraryStampPath(dataDir)).text().catch(() => null);
+	if (raw === null) return { status: "none" };
+	try {
+		return parseLibraryStampIdentity(JSON.parse(raw));
+	} catch {
+		return { status: "none" };
+	}
+}
+
 /**
- * Stamp the token inside the library. The library directory is created when
- * absent (a fresh library's first durable write can be this one), and the
- * write is atomic — a crash mid-write leaves the previous stamp or no
- * stamp, never a torn one. A re-run over the same library overwrites the
- * stamp: the re-run owns the whole transaction that calls this
- * (first-use.ts's re-entry), and its record carries the new token.
+ * Stamp the token inside the library — the MINT path's own write: the
+ * confirming operation calls this only where the library has no valid
+ * identity (the module header's contract), so what it replaces is absent,
+ * unreadable, or not a stamp this build reads — never another install's
+ * valid stamp and never a newer format version's file. The library
+ * directory is created when absent (a fresh library's first durable write
+ * can be this one), and the write is atomic — a crash mid-write leaves the
+ * previous bytes or no stamp, never a torn one.
  */
 export async function writeLibraryStamp(dataDir: string, libraryToken: string): Promise<void> {
 	if (!UUID_PATTERN.test(libraryToken)) {

@@ -48,15 +48,25 @@
  *      contents.
  *
  * The durable first-use transaction (the plan's "consume the seed through
- * the durable first-use transaction") — three atomic writes through DS-2's
- * own store, ordered for the crash that lands between them:
- *   a. the in-flight record — the decision, named, written BEFORE anything
- *      else: a crash after this write leaves a record saying which library
- *      was chosen, and rule 2 resumes it instead of re-deciding;
- *   b. the library stamp — the minted token written INSIDE the library
- *      (library-stamp.ts, DS-2's identity contract), so a later check can
- *      tell this library from a different volume under the same drive
- *      letter;
+ * the durable first-use transaction") — the library's identity is decided
+ * first (read from its stamp and reused wherever one is readable, minted
+ * only where the library has none — library-stamp.ts's stable-ID
+ * contract), then two or three atomic writes, ordered for the crash that
+ * lands between them:
+ *   a. the in-flight record — the decision and its identity, named,
+ *      written BEFORE anything else: a crash after this write leaves a
+ *      record saying which library was chosen, and rule 2 resumes it
+ *      instead of re-deciding;
+ *   b. the mint's stamp write, ONLY where the library had no valid
+ *      identity — the token written INSIDE the library (library-stamp.ts),
+ *      so a later check can tell this library from a different volume under
+ *      the same drive letter. An existing valid stamp is never rewritten:
+ *      a resume keeps the token the crashed run wrote, and a second
+ *      install confirming the same library records the first one's token
+ *      (the stable-ID contract — library-stamp.ts's header carries the
+ *      full reasoning and the newer-version carve-out; a newer version's
+ *      stamp whose token shape is invalid is neither reused nor
+ *      overwritten, and the transaction refuses BEFORE its first write);
  *   c. the completion write — confirmInitialSelection, the store's own
  *      transition (it refuses a rejected record and an established
  *      record's other library).
@@ -72,19 +82,21 @@
 
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { validation } from "../../shared/errors.js";
+import { conflict, validation } from "../../shared/errors.js";
 import {
 	confirmInitialSelection,
+	identityForLibraryToken,
 	mintLibraryIdentity,
 	newSelectionRecord,
 	readLocationSelection,
 	writeLocationSelection,
+	type LibraryIdentity,
 	type LocationSelectionRead,
 	type LocationSelectionRecord,
 	type SelectionRejectionReason,
 } from "./selection-store.js";
 import { freshInstallSeedPath, isFreshInstallSeed } from "./fresh-install-seed.js";
-import { writeLibraryStamp } from "./library-stamp.js";
+import { readLibraryIdentity, writeLibraryStamp } from "./library-stamp.js";
 
 /**
  * The DB file that marks a directory as an existing VT library — created by
@@ -214,15 +226,40 @@ async function legacyLibraryPresentAt(osDefaultDataDir: string): Promise<boolean
 /**
  * The durable first-use transaction — see the module header for the order's
  * crash story. Re-entering is the recovery: every write is atomic, rule 2
- * resumes the in-flight record, and each re-run re-mints the identity and
- * re-stamps, so the completed record's token always matches the library's
- * last-written stamp.
+ * resumes the in-flight record, and the identity is the LIBRARY's own —
+ * read from its stamp and re-recorded (a resume keeps the token the
+ * crashed run wrote), minted and stamped only where the library has none,
+ * so the completed record's token always matches the library's stamp
+ * without ever displacing another install's confirmation.
  */
 async function runFirstUseTransaction(
 	settingsFile: string,
 	dataDir: string,
 ): Promise<LocationSelectionRecord> {
-	const identity = mintLibraryIdentity();
+	// The library's own identity, decided before the first write (the
+	// module header's order): reused wherever its stamp is readable,
+	// minted only where the library has none. A newer version's stamp
+	// with an unreadable token shape is neither — the refusal lands
+	// BEFORE the in-flight record, so a boot never names a library whose
+	// identity it can neither read nor replace.
+	const identityRead = await readLibraryIdentity(dataDir);
+	let identity: LibraryIdentity;
+	let stampDue: boolean;
+	switch (identityRead.status) {
+		case "reusable":
+			identity = identityForLibraryToken(identityRead.libraryToken);
+			stampDue = false;
+			break;
+		case "none":
+			identity = mintLibraryIdentity();
+			stampDue = true;
+			break;
+		case "newer-unreadable":
+			throw conflict(
+				"the library's stamp was written by a newer Vibe Tavern and its token cannot be read; this build never overwrites it",
+				{ reason: "newer_stamp_unreadable", dataDir },
+			);
+	}
 	await writeLocationSelection(
 		settingsFile,
 		newSelectionRecord({
@@ -231,7 +268,11 @@ async function runFirstUseTransaction(
 			completedInitialization: false,
 		}),
 	);
-	await writeLibraryStamp(dataDir, identity.libraryToken);
+	// The mint's stamp write — the only write that touches the library
+	// before the completion; an existing valid stamp is never rewritten.
+	if (stampDue) {
+		await writeLibraryStamp(dataDir, identity.libraryToken);
+	}
 	return confirmInitialSelection(settingsFile, {
 		activeLocation: dataDir,
 		activeIdentity: identity,
