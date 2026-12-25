@@ -25,6 +25,7 @@
 
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { resolveBootDataRoot } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 
 const { values: cli } = parseArgs({
@@ -32,6 +33,18 @@ const { values: cli } = parseArgs({
 	options: { "api-only": { type: "boolean" } },
 	strict: true,
 });
+
+// DS-4 of the data-directory switch plan: this entry point's launch modes —
+// `bun run prod`, Docker, the test instance — are unmanaged (the install-kind
+// classifier answers dev/docker), and the boot resolver's answer says so;
+// today's own resolution below stands untouched, its environment overrides
+// keeping today's meaning. A managed answer would be a classification change:
+// it must be wired here explicitly, never silently defaulted.
+if ((await resolveBootDataRoot()).kind !== "unmanaged") {
+	throw new Error(
+		"prod-server resolved a managed data root — wire it here before changing the install-kind classification",
+	);
+}
 
 const rootDir = resolve(process.env.VIBE_TAVERN_ROOT_DIR ?? process.cwd());
 const staticDir = resolve(rootDir, "out", "apps", "web");

@@ -22,6 +22,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import indexHtml from "./index.html";
 import { failedStartFallbackResponse, logFailedApiStart } from "./dev-server-failure.js";
+import { resolveBootDataRoot } from "@vibe-tavern/api/data-directory/boot-resolution";
 import {
 	createRuntimeApp,
 	createRecoveryApp,
@@ -80,6 +81,15 @@ if (apiEnabled) {
 	// When THIS process began its start (SU-11/B3), ISO UTC — the dev server
 	// captures it where it begins, the same fact the packaged app carries.
 	const bootStartedAt = new Date().toISOString();
+	// DS-4 of the data-directory switch plan: the dev server classifies dev —
+	// an unmanaged launch mode; the boot resolver's answer says so and today's
+	// hardcoded <repo>/data stands. A managed answer would be a classification
+	// change: it must be wired here explicitly, never silently defaulted.
+	if ((await resolveBootDataRoot()).kind !== "unmanaged") {
+		throw new Error(
+			"dev-server resolved a managed data root — wire it here before changing the install-kind classification",
+		);
+	}
 	const dataDir = resolve(ROOT, "data");
 
 	// The ONE start attempt, runnable again by the recovery screen's retry

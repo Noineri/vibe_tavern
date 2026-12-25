@@ -482,4 +482,28 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 		// Never a second copy of the name.
 		expect(source).not.toContain('".vibe-tavern-location.json"');
 	});
+
+	it("prod-server consults the resolver and keeps its own unmanaged root", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "prod-server.ts"));
+		expect(source).toContain("await resolveBootDataRoot()");
+		expect(source).toContain("kind !== \"unmanaged\"");
+		// Today's derivation stands verbatim beside the guard.
+		expect(source).toContain("resolve(process.env.VIBE_TAVERN_DATA_DIR ?? resolve(rootDir, \"data\"))");
+	});
+
+	it("the web dev server consults the resolver and keeps its hardcoded root", async () => {
+		const source = await readSource(DEV_SERVER_SOURCE);
+		expect(source).toContain("resolveBootDataRoot()");
+		expect(source).toContain("kind !== \"unmanaged\"");
+		expect(source).toContain("resolve(ROOT, \"data\")");
+	});
+
+	it("the runtime derives the store paths ONCE per attempt and every consumer reads them", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "server-runtime.ts"));
+		expect(source).toContain("const storePaths = resolveRuntimeStorePaths(config.dataDir);");
+		const consumers = source.match(/dbPath: storePaths\.dbPath,/g) ?? [];
+		expect(consumers.length).toBe(3);
+		// No consumer re-derives the seam inline anymore.
+		expect(source).not.toContain("dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath");
+	});
 });

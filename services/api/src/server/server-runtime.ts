@@ -177,6 +177,9 @@ export interface ServerRuntimeConfig {
 export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> {
 	const tag = `[${config.mode}]`;
 
+	// The ONE store-paths derivation for this start attempt (DS-4 of the data-directory switch plan): the entry point resolved the data root before this process's first mkdir, and every consumer below — the pending-restore swap, the reconcile gate, the store open itself, the automatic backup — reads the same dbPath from this one derivation, so no consumer can re-derive a different database than its siblings.
+	const storePaths = resolveRuntimeStorePaths(config.dataDir);
+
 	await mkdir(config.dataDir, { recursive: true });
 	await mkdir(config.assetsDir, { recursive: true });
 	for (const dir of config.extraDataDirs ?? []) {
@@ -210,7 +213,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// so a refusal after a failed swap never says the data was untouched.
 	await swapPendingRestoreBeforeStore({
 		dataDir: config.dataDir,
-		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		dbPath: storePaths.dbPath,
 		applyPendingRestore,
 		readLiveRestoreMarker,
 		reportProgress: (event) => config.onStartupProgress?.(event),
@@ -244,7 +247,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// reason is on the boot log and in the recovery state.
 	const reconcileGate = await ensureStorageReconcileRestorePoint({
 		dataDir: config.dataDir,
-		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		dbPath: storePaths.dbPath,
 		vtVersion: getCurrentVersion(),
 		log: (message, error) => {
 			if (error !== undefined) console.error(message, error);
@@ -598,7 +601,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	scheduleAutomaticStartupBackup({
 		conversion: traceConversion.completed,
 		dataDir: config.dataDir,
-		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		dbPath: storePaths.dbPath,
 		settings: stores.uiSettings,
 		vtVersion: getCurrentVersion(),
 		runAutomaticBackup,
