@@ -77,17 +77,22 @@ async function readSource(...segments: string[]): Promise<string> {
 }
 
 // The seam-agreement rows mutate the environment; the captured originals are
-// restored in afterAll (R9). Captured BEFORE any test runs.
-const capturedEnv = {
-	dataDir: process.env.VIBE_TAVERN_DATA_DIR,
-	dbPath: process.env.VIBE_TAVERN_DB_PATH,
-	rootDir: process.env.VIBE_TAVERN_ROOT_DIR,
+// restored in afterAll (R9). Captured BEFORE any test runs, keyed by the REAL
+// variable names — the restore writes exactly these keys and no others: a
+// restore keyed by anything else leaks the mutation into the shared suite
+// process, where every createRuntimeStore/resolveRuntimeStorePaths consumer
+// collapses onto ONE database file and every later fixture reads foreign rows
+// (the poisoning the whole-suite gate round 1 caught).
+const CAPTURED_ENV: Record<string, string | undefined> = {
+	VIBE_TAVERN_DATA_DIR: process.env.VIBE_TAVERN_DATA_DIR,
+	VIBE_TAVERN_DB_PATH: process.env.VIBE_TAVERN_DB_PATH,
+	VIBE_TAVERN_ROOT_DIR: process.env.VIBE_TAVERN_ROOT_DIR,
 };
 
 afterAll(() => {
-	for (const [key, value] of Object.entries(capturedEnv)) {
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
+	for (const [key, original] of Object.entries(CAPTURED_ENV)) {
+		if (original === undefined) delete process.env[key];
+		else process.env[key] = original;
 	}
 });
 
@@ -381,8 +386,8 @@ describe("resolveStandalonePaths keeps today's derivation for an unmanaged launc
 			expect(paths.dataDir).toBe(dataDir);
 			expect(paths.dbPath).toBe(join(dataDir, LIBRARY_DB_FILENAME));
 		} finally {
-			if (capturedEnv.dataDir === undefined) delete process.env.VIBE_TAVERN_DATA_DIR;
-			else process.env.VIBE_TAVERN_DATA_DIR = capturedEnv.dataDir;
+			if (CAPTURED_ENV.VIBE_TAVERN_DATA_DIR === undefined) delete process.env.VIBE_TAVERN_DATA_DIR;
+			else process.env.VIBE_TAVERN_DATA_DIR = CAPTURED_ENV.VIBE_TAVERN_DATA_DIR;
 		}
 	});
 });
