@@ -1,11 +1,23 @@
 /**
  * Standalone path resolution for Vibe Tavern.
  *
- * Centralizes all directory resolution for the standalone .exe build.
- * Priority: environment variable → OS convention → throw.
+ * Centralizes all directory resolution for the standalone .exe build — and,
+ * since DS-4 of the data-directory switch plan, the ONE seam the managed
+ * channels' data root resolves through: `resolveStandalonePaths` asks the
+ * boot resolver (`server/data-directory/boot-resolution.ts` — the DS-1
+ * location policy, the DS-2 selection record and the DS-3 first-use
+ * transaction composed once per launch) before anything else, so the boot,
+ * the update orchestrator's pre-update snapshot and the rollback CLI's
+ * listing — this function's callers — cannot disagree about which library
+ * this install works in. Unmanaged launch modes (docker; the dev family;
+ * android) keep today's derivation below, untouched: the resolver answers
+ * the stable reason code and resolves no paths for them.
  *
- * Environment variables:
+ * Environment variables (the overrides keep today's meaning at their seams):
  *   VIBE_TAVERN_DATA_DIR  — all user data (DB, assets, traces, logs)
+ *   VIBE_TAVERN_DB_PATH   — re-points the database alone (honored for a
+ *                           managed resolution through the policy, the same
+ *                           meaning the runtime-store seam applies)
  *   VIBE_TAVERN_WEB_DIR   — built frontend static files
  *   VIBE_TAVERN_PORT      — listen port (default: 8787)
  *
@@ -22,6 +34,11 @@
 
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
+import {
+	DataRootUnresolvedError,
+	describeBootRefusal,
+	resolveBootDataRoot,
+} from "./data-directory/boot-resolution.js";
 
 export interface StandalonePaths {
 	/** Root directory for all user data. */
@@ -42,7 +59,11 @@ export interface StandalonePaths {
 	readonly port: number;
 }
 
-function defaultDataDir(): string {
+/** The OS-convention per-user default data dir — exported since DS-4: the
+ *  ONE copy of this table, read by `resolveStandalonePaths` itself when it
+ *  supplies the boot resolver's `osDefaultDataDir` input (a test injects a
+ *  disposable root instead; never a second copy of the table). */
+export function defaultDataDir(): string {
 	const platform = process.platform;
 
 	if (platform === "win32") {
@@ -92,9 +113,37 @@ export interface StandalonePathOptions {
 export async function resolveStandalonePaths(
 	options: StandalonePathOptions = {},
 ): Promise<StandalonePaths> {
-	const dataDir = process.env.VIBE_TAVERN_DATA_DIR
-		? resolve(process.env.VIBE_TAVERN_DATA_DIR)
-		: defaultDataDir();
+	// DS-4: the ONE data-root resolution, before this process's first mkdir.
+	// The osDefaultDataDir input is this module's own defaultDataDir() value —
+	// the one copy of the OS-convention table; the resolver never derives it.
+	const resolution = await resolveBootDataRoot({
+		baseDir: options.baseDir,
+		osDefaultDataDir: defaultDataDir(),
+	});
+
+	let dataDir: string;
+	let dbPath: string;
+	if (resolution.kind === "unmanaged") {
+		// Today's derivation, untouched, for the launch modes the policy
+		// leaves unmanaged (docker; the dev family; android — its launcher
+		// injects VIBE_TAVERN_DATA_DIR and the kind stays unmanaged).
+		dataDir = process.env.VIBE_TAVERN_DATA_DIR
+			? resolve(process.env.VIBE_TAVERN_DATA_DIR)
+			: defaultDataDir();
+		dbPath = resolve(dataDir, "vibe-tavern.db");
+	} else if (resolution.kind === "resolved") {
+		// A managed channel: the resolver's root and the policy's database
+		// derivation (the same meaning the runtime-store seam applies when
+		// the store opens — agreement pinned in boot-resolution.test.ts).
+		dataDir = resolution.dataDir;
+		dbPath = resolution.dbPath;
+	} else {
+		// The two states a boot must never resolve a root for: the explicit
+		// first-use choice the machine never makes, and a location record
+		// this build refuses. No directory is created, no store opens on a
+		// guessed root — the entry point logs the fact line and refuses.
+		throw new DataRootUnresolvedError(resolution, describeBootRefusal(resolution));
+	}
 
 	const webDir = process.env.VIBE_TAVERN_WEB_DIR
 		? resolve(process.env.VIBE_TAVERN_WEB_DIR)
@@ -104,7 +153,7 @@ export async function resolveStandalonePaths(
 
 	return {
 		dataDir,
-		dbPath: resolve(dataDir, "vibe-tavern.db"),
+		dbPath,
 		assetsDir: resolve(dataDir, "assets"),
 		traceDir: resolve(dataDir, "traces"),
 		logsDir: resolve(dataDir, "logs"),

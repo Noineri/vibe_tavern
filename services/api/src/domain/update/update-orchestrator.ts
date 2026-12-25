@@ -23,6 +23,7 @@ import {
 	type UpdatePhase,
 } from "../../server/updater.js";
 import { resolveStandalonePaths } from "../../server/standalone-paths.js";
+import { DataRootUnresolvedError } from "../../server/data-directory/boot-resolution.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { awaitWithDeadline, StepDeadlineExceeded } from "../../shared/step-deadline.js";
 import { snapshotDatabase } from "./update-db-snapshot.js";
@@ -388,6 +389,15 @@ export class UpdateOrchestrator {
 			this.finishAndExit();
 		} catch (err) {
 			const phase = this.status.phase;
+			if (err instanceof DataRootUnresolvedError) {
+				// DS-4: the pre-update snapshot could not resolve the install's
+				// data root (an explicit first-use choice owed, or a location
+				// record this build refuses). Nothing was touched — soft,
+				// retryable once the location state is repaired; a fatal answer
+				// here would lie about an untouched install.
+				this.fail("soft", err.message, phase, err);
+				return;
+			}
 			if (err instanceof SoftUpdateError) {
 				// Pre-swap failure: install untouched, safe to retry.
 				this.fail(

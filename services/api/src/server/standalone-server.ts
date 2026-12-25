@@ -12,7 +12,8 @@
 
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { resolveStandalonePaths } from "./standalone-paths.js";
+import { resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
+import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import { loadEmbeddedWebFiles } from "./embedded-web-assets.js";
 import {
@@ -72,7 +73,25 @@ if (subcommand === "check-update") {
 }
 
 async function main() {
-	const paths = await resolveStandalonePaths();
+	let paths: StandalonePaths;
+	try {
+		// DS-4: the ONE data-root resolution (through resolveStandalonePaths →
+		// the boot resolver) — before startServerRuntime, so every later
+		// consumer (directories, checks, restore, store open) derives from it.
+		paths = await resolveStandalonePaths();
+	} catch (err) {
+		// A refused data root (an explicit first-use choice owed, or a location
+		// record this build refuses) never starts the runtime: no directory is
+		// created and no store opens on a guessed root. The console carries
+		// the facts (the candidate paths / the rejection reason, the settings
+		// file); the first-use and recovery screens for these states arrive
+		// with wave 4.
+		if (err instanceof DataRootUnresolvedError) {
+			console.error("[standalone] Start refused:", err.message);
+			process.exit(1);
+		}
+		throw err;
+	}
 	// Non-loopback default: mobile access is a shipped feature and it needs a
 	// bind on all interfaces (the same default as the npm channel — see
 	// npm-server.ts; the listen host is the entry point's concern, not

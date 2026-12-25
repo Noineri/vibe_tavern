@@ -21,7 +21,8 @@
  */
 
 import { parseArgs } from "node:util";
-import { resolveStandalonePaths } from "./standalone-paths.js";
+import { resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
+import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import { getCurrentVersion, printVersion } from "./updater.js";
 import { runNpmCheckUpdate, runNpmUpdate } from "../domain/update/npm-update.js";
@@ -65,7 +66,23 @@ if (subcommand === "check-update") {
 }
 
 async function main() {
-	const paths = await resolveStandalonePaths({ baseDir: PACKAGE_ROOT });
+	let paths: StandalonePaths;
+	try {
+		// DS-4: the ONE data-root resolution, anchored on the package root
+		// (this channel's program directory — the web bundle's and the
+		// settings file's anchor), before startServerRuntime.
+		paths = await resolveStandalonePaths({ baseDir: PACKAGE_ROOT });
+	} catch (err) {
+		// The same refusal contract as standalone-server.ts: a data root the
+		// wiring will not resolve silently (an explicit first-use choice owed,
+		// or a rejected location record) never starts the runtime — the
+		// console carries the facts, the screens arrive with wave 4.
+		if (err instanceof DataRootUnresolvedError) {
+			console.error("[npm] Start refused:", err.message);
+			process.exit(1);
+		}
+		throw err;
+	}
 	// Same default as the standalone build: mobile access is a shipped feature
 	// and it needs a non-loopback bind. Deviating here would make "mobile access
 	// doesn't work" depend on which channel the user installed from.

@@ -1,0 +1,471 @@
+/**
+ * DS-4_boot_paths — the boot wiring (`server/data-directory/
+ * boot-resolution.ts` and its wiring through `resolveStandalonePaths`): the
+ * plan's row is "All launch and update paths agree before any data access".
+ * The ONE resolution the standalone/npm entry points, the update
+ * orchestrator's pre-update snapshot and the rollback CLI's listing share,
+ * pinned through the boot states over disposable roots — never a real
+ * profile directory, never a real settings location (every base is an
+ * injected input; the OS-default stand-in is a mkdtemp root).
+ *
+ * The rows mirror first-use.test.ts's channel fixture (the ZIP channel's
+ * program directory, its settings file beside the executable, the channel
+ * default `<programDir>/data`, a per-user OS-default stand-in) because the
+ * wiring composes exactly that resolver with the DS-1 policy; what is NEW
+ * here is the precedence the wiring owns — the explicit override above the
+ * record (the first-use resolver never consulted for it), the dbPath
+ * agreement with the runtime-store seam (the derivation the store open
+ * uses), and the refusal answers the entry points must refuse on.
+ *
+ * The in-process seam pins (resolveStandalonePaths under this bun-test
+ * process) only ever see the unmanaged `dev` kind — the compiled-input
+ * classifier is pinned at module load — so the managed end-to-end rows run
+ * through resolveBootDataRoot's injected inputs, and the ENTRY POINTS are
+ * pinned by source (the recovery-wiring idiom: no test boots the real
+ * runtime).
+ *
+ * mkdtemp `vt-boot-` roots; no manual rm of the roots (the test:file
+ * wrapper's private TEMP root is swept on exit). Env mutations are captured
+ * at module scope and restored in afterAll (R9): the seam-agreement rows
+ * need VIBE_TAVERN_DB_PATH/VIBE_TAVERN_ROOT_DIR pointed at the same
+ * disposable roots the wiring's injected env names.
+ */
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import {
+	mintLibraryIdentity,
+	newSelectionRecord,
+	readLocationSelection,
+	writeLocationSelection,
+} from "../src/server/data-directory/selection-store.js";
+import {
+	ZIP_SETTINGS_FILENAME,
+	type SwitchingUnavailableReason,
+} from "../src/server/data-directory/location-policy.js";
+import { writeFreshInstallSeed } from "../src/server/data-directory/fresh-install-seed.js";
+import type { InstallKind } from "../src/domain/update/install-kind.js";
+import type { SelectionRejectionReason } from "../src/server/data-directory/selection-store.js";
+import {
+	DataRootUnresolvedError,
+	describeBootRefusal,
+	resolveBootDataRoot,
+	type BootDataRootResolution,
+	type BootPathEnv,
+	type BootPathOptions,
+	type ResolvedBootDataRoot,
+} from "../src/server/data-directory/boot-resolution.js";
+import { resolveStandalonePaths } from "../src/server/standalone-paths.js";
+import { resolveRuntimeStorePaths } from "../src/runtime/session/session-runtime-store.js";
+
+/** The DB file that marks a directory as an existing VT library — the
+ *  legacy-library probe reads exactly this name (first-use.ts). */
+const LIBRARY_DB_FILENAME = "vibe-tavern.db";
+
+const SOURCE_ROOT = join(import.meta.dir, "..", "src");
+const DEV_SERVER_SOURCE = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
+
+/** Comment-stripped source for the wiring pins — CRLF-safe (the recovery-
+ *  wiring idiom: a `/gm` line-strip leaves whole comment lines on CRLF). */
+async function readSource(...segments: string[]): Promise<string> {
+	const source = await readFile(join(...segments), "utf8");
+	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
+
+// The seam-agreement rows mutate the environment; the captured originals are
+// restored in afterAll (R9). Captured BEFORE any test runs.
+const capturedEnv = {
+	dataDir: process.env.VIBE_TAVERN_DATA_DIR,
+	dbPath: process.env.VIBE_TAVERN_DB_PATH,
+	rootDir: process.env.VIBE_TAVERN_ROOT_DIR,
+};
+
+afterAll(() => {
+	for (const [key, value] of Object.entries(capturedEnv)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+});
+
+const pathExists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+/** A ZIP-channel install, every base disposable: the program directory (the
+ *  extraction folder), its settings file beside the executable, the channel
+ *  default `<programDir>/data`, a per-user OS-default stand-in, and a shell
+ *  working directory the portable default must ignore. */
+interface ManagedBoot {
+	readonly programDir: string;
+	readonly osDefaultDataDir: string;
+	readonly workingDir: string;
+	readonly settingsFile: string;
+	readonly channelDefaultDataDir: string;
+}
+
+async function freshManagedBoot(): Promise<ManagedBoot> {
+	const programDir = await mkdtemp(join(tmpdir(), "vt-boot-program-"));
+	const osDefaultDataDir = await mkdtemp(join(tmpdir(), "vt-boot-osdefault-"));
+	const workingDir = await mkdtemp(join(tmpdir(), "vt-boot-cwd-"));
+	return {
+		programDir,
+		osDefaultDataDir,
+		workingDir,
+		settingsFile: join(programDir, ZIP_SETTINGS_FILENAME),
+		channelDefaultDataDir: join(programDir, "data"),
+	};
+}
+
+/** The wiring's inputs for a synthetic install — every env value explicit, so
+ *  no row can read the real environment by accident. */
+function bootInput(
+	boot: ManagedBoot,
+	env: BootPathEnv = {},
+	installKind: InstallKind = "standalone",
+): BootPathOptions {
+	return {
+		baseDir: boot.programDir,
+		installKind,
+		osDefaultDataDir: boot.osDefaultDataDir,
+		workingDir: boot.workingDir,
+		env,
+	};
+}
+
+/** An established install's record — the saved choice a later boot opens. */
+async function plantSavedChoice(settingsFile: string, dataDir: string): Promise<void> {
+	await writeLocationSelection(
+		settingsFile,
+		newSelectionRecord({
+			activeLocation: dataDir,
+			activeIdentity: mintLibraryIdentity(),
+			completedInitialization: true,
+		}),
+	);
+}
+
+/** Narrow a resolution to its resolved state — a row that expected paths and
+ *  got a refusal fails HERE, naming the kind it actually received. */
+function resolvedOf(resolution: BootDataRootResolution): ResolvedBootDataRoot {
+	if (resolution.kind !== "resolved") {
+		throw new Error(`expected a resolved data root, got '${resolution.kind}'`);
+	}
+	return resolution;
+}
+
+describe("resolveBootDataRoot — unmanaged launch modes", () => {
+	for (const kind of ["dev", "docker", "android"] as const) {
+		it(`answers the stable reason code alone and resolves no paths (${kind})`, async () => {
+			const boot = await freshManagedBoot();
+			const resolution = await resolveBootDataRoot(bootInput(boot, {}, kind));
+			expect(resolution).toEqual({ kind: "unmanaged", switchingUnavailableReason: kind satisfies SwitchingUnavailableReason });
+		});
+	}
+});
+
+describe("resolveBootDataRoot — the managed precedence", () => {
+	it("a fresh ZIP initializes beside the executable and records the choice", async () => {
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(boot.channelDefaultDataDir);
+		expect(resolution.dbPath).toBe(join(boot.channelDefaultDataDir, LIBRARY_DB_FILENAME));
+		expect(resolution.settingsFile).toBe(boot.settingsFile);
+		expect(resolution.webBundleAnchor).toBe(boot.programDir);
+		expect(resolution.firstUse).toEqual({ status: "initialized", via: "fresh" });
+
+		const read = await readLocationSelection(boot.settingsFile);
+		expect(read.status).toBe("ok");
+		if (read.status === "ok") {
+			expect(read.record.completedInitialization).toBe(true);
+			expect(read.record.activeLocation).toBe(boot.channelDefaultDataDir);
+		}
+		const stamp = await readLibraryStamp(boot.channelDefaultDataDir);
+		expect(stamp).not.toBeNull();
+	});
+
+	it("a completed record opens its location and the transaction never re-runs", async () => {
+		const boot = await freshManagedBoot();
+		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-chosen-"));
+		await plantSavedChoice(boot.settingsFile, chosen);
+		const before = await readFile(boot.settingsFile, "utf8");
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(chosen);
+		expect(resolution.decision).toBe("selected-location");
+		expect(resolution.firstUse).toEqual({ status: "open" });
+		// No re-stamp, no re-write: the record stands byte for byte.
+		expect(await readFile(boot.settingsFile, "utf8")).toBe(before);
+	});
+
+	it("an interrupted first-use resumes at the record's named location and completes", async () => {
+		const boot = await freshManagedBoot();
+		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-resume-"));
+		await writeLocationSelection(
+			boot.settingsFile,
+			newSelectionRecord({
+				activeLocation: chosen,
+				activeIdentity: mintLibraryIdentity(),
+				completedInitialization: false,
+			}),
+		);
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(chosen);
+		expect(resolution.firstUse).toEqual({ status: "initialized", via: "resumed" });
+		const read = await readLocationSelection(boot.settingsFile);
+		expect(read.status).toBe("ok");
+		if (read.status === "ok") expect(read.record.completedInitialization).toBe(true);
+	});
+
+	it("a legacy standalone library is retained, never replaced by an empty portable default", async () => {
+		const boot = await freshManagedBoot();
+		await Bun.write(join(boot.osDefaultDataDir, LIBRARY_DB_FILENAME), "legacy library marker");
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(boot.osDefaultDataDir);
+		expect(resolution.firstUse).toEqual({ status: "initialized", via: "retained-legacy" });
+		expect(await pathExists(boot.channelDefaultDataDir)).toBe(false);
+	});
+
+	it("an explicit data override wins above the record and the first-use resolver is never consulted", async () => {
+		const boot = await freshManagedBoot();
+		// An IN-FLIGHT record: if the wiring (wrongly) consulted the resolver,
+		// the transaction would resume and complete it — the pin is that it
+		// stands untouched.
+		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-inflight-"));
+		await writeLocationSelection(
+			boot.settingsFile,
+			newSelectionRecord({
+				activeLocation: chosen,
+				activeIdentity: mintLibraryIdentity(),
+				completedInitialization: false,
+			}),
+		);
+		const overrideDir = await mkdtemp(join(tmpdir(), "vt-boot-override-"));
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dataDir: overrideDir })));
+
+		expect(resolution.decision).toBe("explicit-data-override");
+		expect(resolution.dataDir).toBe(overrideDir);
+		expect(resolution.dbPath).toBe(join(overrideDir, LIBRARY_DB_FILENAME));
+		expect(resolution.firstUse).toEqual({ status: "overridden" });
+		const read = await readLocationSelection(boot.settingsFile);
+		expect(read.status).toBe("ok");
+		if (read.status === "ok") expect(read.record.completedInitialization).toBe(false);
+		expect(await readLibraryStamp(chosen)).toBeNull();
+	});
+
+	it("a blank data override is unset — a saved choice wins over it", async () => {
+		const boot = await freshManagedBoot();
+		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-blank-"));
+		await plantSavedChoice(boot.settingsFile, chosen);
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dataDir: "" })));
+
+		expect(resolution.decision).toBe("selected-location");
+		expect(resolution.dataDir).toBe(chosen);
+		expect(resolution.firstUse).toEqual({ status: "open" });
+	});
+
+	it("a relative data override resolves against the shell's working directory — today's meaning", async () => {
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dataDir: "picked-data" })));
+
+		expect(resolution.decision).toBe("explicit-data-override");
+		expect(resolution.dataDir).toBe(join(boot.workingDir, "picked-data"));
+	});
+
+	it("a legacy library beside an unconsumed fresh seed answers the explicit-choice facts and decides nothing", async () => {
+		const boot = await freshManagedBoot();
+		await Bun.write(join(boot.osDefaultDataDir, LIBRARY_DB_FILENAME), "legacy library marker");
+		await writeFreshInstallSeed(boot.programDir);
+
+		const resolution = await resolveBootDataRoot(bootInput(boot));
+
+		expect(resolution).toEqual({
+			kind: "first-use-choice-required",
+			legacyDataDir: boot.osDefaultDataDir,
+			portableDataDir: boot.channelDefaultDataDir,
+			settingsFile: boot.settingsFile,
+		});
+		// No record, no stamp, no library created anywhere.
+		expect(await pathExists(boot.settingsFile)).toBe(false);
+		expect(await readLibraryStamp(boot.osDefaultDataDir)).toBeNull();
+		expect(await readLibraryStamp(boot.channelDefaultDataDir)).toBeNull();
+	});
+
+	it("a record this build refuses answers the rejection facts and initializes nothing", async () => {
+		const boot = await freshManagedBoot();
+		await Bun.write(boot.settingsFile, "{ not a selection record");
+
+		const resolution = await resolveBootDataRoot(bootInput(boot));
+
+		expect(resolution.kind).toBe("settings-rejected");
+		if (resolution.kind === "settings-rejected") {
+			const reason: SelectionRejectionReason = resolution.reason;
+			expect(reason).toBe("malformed");
+			expect(resolution.detail.length).toBeGreaterThan(0);
+		}
+		expect(await pathExists(boot.channelDefaultDataDir)).toBe(false);
+		expect(await readLibraryStamp(boot.osDefaultDataDir)).toBeNull();
+	});
+
+	it("the installed channels (inno-setup, npm) keep the per-user default and its channel-scoped settings file", async () => {
+		const boot = await freshManagedBoot();
+		for (const kind of ["inno-setup", "npm"] as const) {
+			const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, {}, kind)));
+			expect(resolution.channelDefaultDataDir).toBe(boot.osDefaultDataDir);
+			expect(resolution.settingsFile).toContain("Location");
+			expect(resolution.settingsFile).toContain(`${kind}.json`);
+		}
+	});
+});
+
+describe("the resolved dbPath agrees with the runtime-store seam", () => {
+	// The seam (session-runtime-store.ts resolveDbPath) reads the real
+	// environment; the wiring's injected env must name the same values for the
+	// two derivations to be compared at all. VIBE_TAVERN_ROOT_DIR names the
+	// disposable base both use for a RELATIVE DB override.
+	const seamRoot = join(tmpdir(), "vt-boot-root-");
+
+	it("without a DB override the database follows the effective data root", async () => {
+		delete process.env.VIBE_TAVERN_DB_PATH;
+		delete process.env.VIBE_TAVERN_ROOT_DIR;
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, {})));
+		expect(resolution.dbPath).toBe(resolveRuntimeStorePaths(resolution.dataDir).dbPath);
+	});
+
+	it("a blank DB override is unset on both sides — the database follows the data root", async () => {
+		process.env.VIBE_TAVERN_DB_PATH = "";
+		delete process.env.VIBE_TAVERN_ROOT_DIR;
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dbPath: "" })));
+		expect(resolution.dbPath).toBe(resolveRuntimeStorePaths(resolution.dataDir).dbPath);
+	});
+
+	it("a relative DB override resolves against rootDir on both sides", async () => {
+		process.env.VIBE_TAVERN_DB_PATH = "custom-vt.db";
+		process.env.VIBE_TAVERN_ROOT_DIR = seamRoot;
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(
+			await resolveBootDataRoot(bootInput(boot, { dbPath: "custom-vt.db", rootDir: seamRoot })),
+		);
+		expect(resolution.dbPath).toBe(resolveRuntimeStorePaths(resolution.dataDir).dbPath);
+		expect(resolution.dbPath).toBe(join(seamRoot, "custom-vt.db"));
+	});
+
+	it("an absolute DB override re-points only the database on both sides", async () => {
+		const elsewhere = join(tmpdir(), "vt-boot-elsewhere-vt.db");
+		process.env.VIBE_TAVERN_DB_PATH = elsewhere;
+		delete process.env.VIBE_TAVERN_ROOT_DIR;
+		const boot = await freshManagedBoot();
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dbPath: elsewhere })));
+		expect(resolution.dbPath).toBe(resolveRuntimeStorePaths(resolution.dataDir).dbPath);
+		expect(resolution.dbPath).toBe(elsewhere);
+	});
+});
+
+describe("resolveStandalonePaths keeps today's derivation for an unmanaged launch", () => {
+	it("this bun-test process classifies dev: the env data dir stands, no record is consulted", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-boot-unmanaged-"));
+		process.env.VIBE_TAVERN_DATA_DIR = dataDir;
+		try {
+			const paths = await resolveStandalonePaths({ baseDir: dataDir });
+			expect(paths.dataDir).toBe(dataDir);
+			expect(paths.dbPath).toBe(join(dataDir, LIBRARY_DB_FILENAME));
+		} finally {
+			if (capturedEnv.dataDir === undefined) delete process.env.VIBE_TAVERN_DATA_DIR;
+			else process.env.VIBE_TAVERN_DATA_DIR = capturedEnv.dataDir;
+		}
+	});
+});
+
+describe("the refusal error and its fact line", () => {
+	it("DataRootUnresolvedError carries the refusal answer whole", () => {
+		const refusal: BootDataRootResolution = {
+			kind: "settings-rejected",
+			reason: "unreadable",
+			detail: "the settings file exists but its bytes cannot be read",
+			settingsFile: join(tmpdir(), "vt-boot-synthetic.json"),
+		};
+		const error = new DataRootUnresolvedError(refusal, "the fact line");
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("DataRootUnresolvedError");
+		expect(error.resolution.kind).toBe("settings-rejected");
+		expect(error.message).toBe("the fact line");
+	});
+
+	it("the explicit-choice refusal names both candidate libraries and the settings file", async () => {
+		const boot = await freshManagedBoot();
+		await Bun.write(join(boot.osDefaultDataDir, LIBRARY_DB_FILENAME), "legacy library marker");
+		await writeFreshInstallSeed(boot.programDir);
+		const resolution = await resolveBootDataRoot(bootInput(boot));
+		if (resolution.kind !== "first-use-choice-required") {
+			throw new Error(`expected the explicit-choice refusal, got '${resolution.kind}'`);
+		}
+		const description = describeBootRefusal(resolution);
+		expect(description).toContain(boot.osDefaultDataDir);
+		expect(description).toContain(boot.channelDefaultDataDir);
+		expect(description).toContain(boot.settingsFile);
+	});
+
+	it("the settings-rejected refusal names the rejection reason and the settings file", async () => {
+		const boot = await freshManagedBoot();
+		await Bun.write(boot.settingsFile, "{ not a selection record");
+		const resolution = await resolveBootDataRoot(bootInput(boot));
+		if (resolution.kind !== "settings-rejected") {
+			throw new Error(`expected a settings rejection, got '${resolution.kind}'`);
+		}
+		const description = describeBootRefusal(resolution);
+		expect(description).toContain("malformed");
+		expect(description).toContain(boot.settingsFile);
+	});
+});
+
+describe("the entry points resolve through the ONE seam — pinned by source", () => {
+	it("resolveStandalonePaths itself resolves through the boot resolver and throws the refusal", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "standalone-paths.ts"));
+		expect(source).toContain("resolveBootDataRoot(");
+		expect(source).toContain("new DataRootUnresolvedError(");
+		// The unmanaged branch keeps today's derivation verbatim.
+		expect(source).toContain("process.env.VIBE_TAVERN_DATA_DIR");
+		expect(source).toContain("defaultDataDir()");
+	});
+
+	it("standalone-server resolves through it and refuses before the runtime starts", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "standalone-server.ts"));
+		expect(source).toContain("await resolveStandalonePaths()");
+		expect(source).toContain("instanceof DataRootUnresolvedError");
+		expect(source).toContain("Start refused");
+		// The health probe still asks the real application's version route —
+		// a recovery-only boot must never be called healthy. The URL is pinned
+		// on the RAW source: it contains "//", which the comment-stripper
+		// would eat as a comment start.
+		const raw = await readFile(join(SOURCE_ROOT, "server", "standalone-server.ts"), "utf8");
+		expect(raw).toContain("api/runtime/version");
+		expect(raw).toContain("response.ok");
+	});
+
+	it("npm-server anchors the resolution on its package root and refuses the same way", async () => {
+		const source = await readSource(join(SOURCE_ROOT, "server", "npm-server.ts"));
+		expect(source).toContain("resolveStandalonePaths({ baseDir: PACKAGE_ROOT })");
+		expect(source).toContain("instanceof DataRootUnresolvedError");
+		expect(source).toContain("Start refused");
+	});
+
+	it("the update orchestrator snapshots through the same seam and a refused root is a SOFT failure", async () => {
+		const source = await readSource(
+			join(SOURCE_ROOT, "domain", "update", "update-orchestrator.ts"),
+		);
+		const snapshotSites = source.match(/await resolveStandalonePaths\(\)/g) ?? [];
+		expect(snapshotSites.length).toBe(2);
+		expect(source).toContain("instanceof DataRootUnresolvedError");
+	});
+});

@@ -17,8 +17,12 @@ afterEach(async () => {
 	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
-async function run(command: readonly string[], cwd: string): Promise<CommandResult> {
-	const child = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" });
+async function run(
+	command: readonly string[],
+	cwd: string,
+	env: Record<string, string> = {},
+): Promise<CommandResult> {
+	const child = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
 	const [exitCode, stdout, stderr] = await Promise.all([
 		child.exited,
 		new Response(child.stdout).text(),
@@ -34,8 +38,21 @@ async function createFixture(): Promise<{ readonly root: string; readonly script
 	const script = join(serverDir, "standalone-server.ts");
 	await mkdir(serverDir, { recursive: true });
 	await copyFile(source, script);
+	// DS-4: the entry point's data-root refusal (an unresolved first-use
+	// choice or a rejected location record) must exit before the runtime
+	// starts — the CLI wiring is pinned through this fixture with the
+	// resolver's error type stubbed beside the path seam, and the path stub
+	// refusing on demand.
+	await mkdir(join(serverDir, "data-directory"), { recursive: true });
+	await Bun.write(join(serverDir, "data-directory", "boot-resolution.ts"), `
+export class DataRootUnresolvedError extends Error {}
+`);
 	await Bun.write(join(serverDir, "standalone-paths.ts"), `
 export async function resolveStandalonePaths() {
+	if (process.env.STUB_REFUSE_DATA_ROOT === "1") {
+		const { DataRootUnresolvedError } = await import("./data-directory/boot-resolution.js");
+		throw new DataRootUnresolvedError("stub:refused-root");
+	}
 	console.log("stub:resolve-paths");
 	return { dataDir: "data", assetsDir: "assets", webDir: "web", webEnabled: false, port: 9999, logsDir: "logs", traceDir: "traces" };
 }
@@ -147,4 +164,22 @@ test("default, help, and unknown arguments all start the standalone runtime", as
 		// Update backups from a previous self-update are swept on every boot.
 		expect(result.stdout).toContain("stub:cleanup-old-install");
 	}
+});
+
+test("a refused data root exits with the refusal line before the runtime starts", async () => {
+	// DS-4: an unresolved first-use choice or a rejected location record
+	// never starts the runtime — no directory is created, no store opens on a
+	// guessed root; the console carries the fact line and the process exits.
+	// Given
+	const fixture = await createFixture();
+
+	// When
+	const result = await run(["bun", fixture.script], fixture.root, { STUB_REFUSE_DATA_ROOT: "1" });
+
+	// Then
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("Start refused:");
+	expect(result.stderr).toContain("stub:refused-root");
+	expect(result.stdout).not.toContain("stub:resolve-paths");
+	expect(result.stdout).not.toContain("stub:runtime");
 });
