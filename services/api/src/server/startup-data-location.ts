@@ -64,6 +64,7 @@ import {
 	type LibraryIdentity,
 } from "./data-directory/selection-store.js";
 import { readLibraryIdentity, readLibraryStamp, writeLibraryStamp } from "./data-directory/library-stamp.js";
+import { isAccessRefusalCode } from "./data-directory/location-refusal.js";
 
 /** The pass's injectable seams — the swap's own (the wrapper forwards them
  *  verbatim). */
@@ -78,11 +79,13 @@ export interface PrepareBootDataLocationDeps {
 	readonly reportProgress: (event: StartupProgressEvent) => void;
 }
 
-/** Whether an errno family is a refused ACCESS (the probe's classification)
- *  — the store-open family the classifier already knows (EACCES, EPERM,
- *  EROFS), distinct from ENOENT, which is absence. */
+/** Whether an errno family is a refused ACCESS — the ONE derivation
+ *  (location-refusal.ts's isAccessRefusalCode: the startup pass's probes,
+ *  the first-use transaction's write classification and the typed
+ *  refusals all read the same three codes), distinct from ENOENT, which
+ *  is absence. */
 function isAccessRefusal(code: string | undefined): boolean {
-	return code === "EACCES" || code === "EPERM" || code === "EROFS";
+	return isAccessRefusalCode(code);
 }
 
 /** The availability probe: the library's database file must stand at the

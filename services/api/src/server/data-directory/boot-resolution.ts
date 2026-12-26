@@ -61,6 +61,12 @@ import {
 import { resolveFirstUse } from "./first-use.js";
 import type { LibraryIdentity, SelectionRejectionReason } from "./selection-store.js";
 import { applyPendingBootSwitch, type PendingSwitchApply } from "./switch-activation.js";
+// The boot's typed location refusals (DS-8) — minted by first-use's
+// transaction and resume gate, caught by the entry points and the rollback
+// CLI. Re-exported from here so the refusal vocabulary has one assembled
+// home beside DataRootUnresolvedError (the leaf exists to keep first-use
+// out of a cycle with this module).
+export { DataLocationRefusedError, type LocationRefusalCode, type LocationRefusalFacts } from "./location-refusal.js";
 
 /** The two environment overrides the wiring reads, by their production
  *  names — injectable so a test never mutates the real environment. The

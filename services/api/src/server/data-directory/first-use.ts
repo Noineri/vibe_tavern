@@ -24,6 +24,10 @@
  *      transaction's re-run owns it: resume and complete at THAT location,
  *      never re-decide (a per-user library that disappeared between crashes
  *      must not silently turn the install into a fresh one elsewhere).
+ *      DS-8's carve-out: a resume whose library is GONE (no stamp AND no
+ *      database marker at the named location) refuses with the typed
+ *      `location_missing` state instead of re-creating it — never an empty
+ *      library opened as if it were the confirmed one.
  *   3. a REJECTED record is never overwritten (selection-store.ts's
  *      confirmInitialSelection refuses; the recovery UI of wave 4 owns the
  *      repair) — the resolver reports the rejection and initializes
@@ -97,6 +101,7 @@ import {
 } from "./selection-store.js";
 import { freshInstallSeedPath, isFreshInstallSeed } from "./fresh-install-seed.js";
 import { readLibraryIdentity, writeLibraryStamp } from "./library-stamp.js";
+import { DataLocationRefusedError, libraryWriteRefusal, settingsWriteRefusal } from "./location-refusal.js";
 
 /**
  * The DB file that marks a directory as an existing VT library — created by
@@ -231,6 +236,14 @@ async function legacyLibraryPresentAt(osDefaultDataDir: string): Promise<boolean
  * crashed run wrote), minted and stamped only where the library has none,
  * so the completed record's token always matches the library's stamp
  * without ever displacing another install's confirmation.
+ *
+ * DS-8: a write the environment REFUSES is a typed location refusal, never
+ * a raw crash — the record writes at the settings location answer
+ * `settings_unwritable` (the ZIP's read-only program folder is the
+ * per-user fallback's to answer in the wiring; every other channel is a
+ * named state), the stamp write at the library's own location answers
+ * `library_unwritable` (a write-locked drive). Only access-class errnos
+ * re-type — the store's own typed conflicts pass through untouched.
  */
 async function runFirstUseTransaction(
 	settingsFile: string,
@@ -260,23 +273,35 @@ async function runFirstUseTransaction(
 				{ reason: "newer_stamp_unreadable", dataDir },
 			);
 	}
-	await writeLocationSelection(
-		settingsFile,
-		newSelectionRecord({
-			activeLocation: dataDir,
-			activeIdentity: identity,
-			completedInitialization: false,
-		}),
-	);
+	try {
+		await writeLocationSelection(
+			settingsFile,
+			newSelectionRecord({
+				activeLocation: dataDir,
+				activeIdentity: identity,
+				completedInitialization: false,
+			}),
+		);
+	} catch (error) {
+		throw settingsWriteRefusal(error, { settingsFile, dataDir });
+	}
 	// The mint's stamp write — the only write that touches the library
 	// before the completion; an existing valid stamp is never rewritten.
 	if (stampDue) {
-		await writeLibraryStamp(dataDir, identity.libraryToken);
+		try {
+			await writeLibraryStamp(dataDir, identity.libraryToken);
+		} catch (error) {
+			throw libraryWriteRefusal(error, { settingsFile, dataDir });
+		}
 	}
-	return confirmInitialSelection(settingsFile, {
-		activeLocation: dataDir,
-		activeIdentity: identity,
-	});
+	try {
+		return await confirmInitialSelection(settingsFile, {
+			activeLocation: dataDir,
+			activeIdentity: identity,
+		});
+	} catch (error) {
+		throw settingsWriteRefusal(error, { settingsFile, dataDir });
+	}
 }
 
 /**
@@ -312,6 +337,28 @@ export async function resolveFirstUse(input: FirstUseInput): Promise<FirstUseRes
 		case "open-saved-selection":
 			return { status: "open", dataDir: decision.dataDir, record: decision.record };
 		case "resume-initialization": {
+			// DS-8 (the corrections' line): the resume re-creates an absent
+			// library, because writeLibraryStamp creates the directory — the
+			// resume whose library is GONE is the missing-location state's to
+			// name, never an empty library opened as if it were the confirmed
+			// one. The gate fires only where the re-creation WOULD run: the
+			// library has no valid stamp (the transaction would mint and
+			// stamp) AND its database marker does not stand — nothing of the
+			// library is there. A resume over a readable stamp completes as
+			// always (the crashed run's stamp write landed); a resume beside a
+			// standing database (a legacy library the crashed run never
+			// stamped) mints and stamps INTO the standing library, exactly as
+			// before. The fresh and retain rows keep creating — they are the
+			// creation rows, and the retain row only fires over a standing
+			// legacy marker.
+			const identityRead = await readLibraryIdentity(decision.dataDir);
+			if (identityRead.status === "none" && !(await pathExists(join(decision.dataDir, LIBRARY_DB_FILENAME)))) {
+				throw new DataLocationRefusedError(
+					"location_missing",
+					{ settingsFile: input.settingsFile, dataDir: decision.dataDir },
+					`the data location is not available — the first-use record names ${decision.dataDir} and no library stands there now; nothing was created`,
+				);
+			}
 			const record = await runFirstUseTransaction(input.settingsFile, decision.dataDir);
 			return { status: "initialized", via: "resumed", dataDir: decision.dataDir, record };
 		}

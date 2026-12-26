@@ -28,7 +28,7 @@
  * touch the owner's real locations even by accident.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -51,7 +51,11 @@ import {
 import { ZIP_SETTINGS_FILENAME } from "../src/server/data-directory/location-policy.js";
 import { performSwap } from "../src/server/updater.js";
 import { resolveFirstUse, type FirstUseResolution } from "../src/server/data-directory/first-use.js";
+import { DataLocationRefusedError } from "../src/server/data-directory/location-refusal.js";
+import { classifyStartupCause } from "../src/server/startup-failure.js";
 import { DomainError } from "../src/shared/errors.js";
+
+const IS_WINDOWS = process.platform === "win32";
 
 /** The DB file that marks a directory as an existing VT library — the
  *  legacy-library probe reads exactly this name (first-use.ts). */
@@ -290,6 +294,146 @@ describe("an in-flight record — the transaction's re-run owns it", () => {
 		const stamp = await readLibraryStamp(resumedDir);
 		expect(stamp?.libraryToken).toBe(crashedToken);
 		expect(initialized.record.activeIdentity.libraryToken).toBe(crashedToken);
+	});
+});
+
+describe("the resume whose library is gone — DS-8's missing-location gate", () => {
+	it("an in-flight record whose named location holds neither a stamp nor the database marker refuses with the typed location_missing state — nothing is created", async () => {
+		const channel = await freshChannel();
+		// A drive letter that left, or a folder deleted between crashes: the
+		// in-flight record still names the location, and nothing of the
+		// library stands there. Before the gate, the resume's stamp write
+		// would have re-created the directory and the boot would have opened
+		// an empty library as if it were the confirmed one.
+		const goneDir = join(channel.programDir, "gone-with-the-drive");
+		await writeLocationSelection(
+			channel.settingsFile,
+			newSelectionRecord({
+				activeLocation: goneDir,
+				activeIdentity: mintLibraryIdentity(),
+				completedInitialization: false,
+			}),
+		);
+
+		const error = await refusalOf(() => resolveFirstUse(channel));
+
+		expect(error).toBeInstanceOf(DataLocationRefusedError);
+		const refusal = error as DataLocationRefusedError;
+		expect(refusal.code).toBe("location_missing");
+		expect(refusal.facts.dataDir).toBe(goneDir);
+		expect(classifyStartupCause({ reason: refusal.message, errorName: refusal.name })).toBe("location_missing");
+		// Nothing was created at the missing location — never an empty
+		// library opened as if it were the confirmed one.
+		expect(await Bun.file(goneDir).stat().catch(() => null)).toBeNull();
+		expect(await readLibraryStamp(goneDir)).toBeNull();
+	});
+
+	it("a resume beside a standing database with no stamp (a legacy library the crashed run never stamped) still mints and stamps INTO it — the gate does not fire", async () => {
+		const channel = await freshChannel();
+		const resumedDir = await mkdtemp(join(tmpdir(), "vt-first-use-unstamped-"));
+		await plantLegacyLibrary(resumedDir);
+		await writeLocationSelection(
+			channel.settingsFile,
+			newSelectionRecord({
+				activeLocation: resumedDir,
+				activeIdentity: mintLibraryIdentity(),
+				completedInitialization: false,
+			}),
+		);
+
+		const resolution = await resolveFirstUse(channel);
+		const initialized = initializedOf(resolution);
+		expect(initialized.via).toBe("resumed");
+		expect(initialized.record.completedInitialization).toBe(true);
+		const stamp = await readLibraryStamp(resumedDir);
+		expect(stamp).not.toBeNull();
+	});
+});
+
+describe("the transaction's refused writes — DS-8's typed location refusals", () => {
+	it.skipIf(IS_WINDOWS)(
+		"POSIX: the settings location cannot be written — the typed settings_unwritable refusal, classified access_denied, and the library is not touched",
+		async () => {
+			const channel = await freshChannel();
+			// The ZIP's program folder, read-only: the record's atomic temp
+			// write is refused before anything else runs.
+			await chmod(channel.programDir, 0o555);
+			try {
+				const error = await refusalOf(() => resolveFirstUse(channel));
+
+				expect(error).toBeInstanceOf(DataLocationRefusedError);
+				const refusal = error as DataLocationRefusedError;
+				expect(refusal.code).toBe("settings_unwritable");
+				expect(refusal.facts.settingsFile).toBe(channel.settingsFile);
+				// The message quotes the OS refusal — the existing
+				// access-denied family classifies it.
+				expect(classifyStartupCause({ reason: refusal.message, errorName: refusal.name })).toBe("access_denied");
+				// No record landed and no library was created.
+				expect(await readLocationSelection(channel.settingsFile)).toEqual({ status: "missing" });
+				expect(await readLibraryStamp(channel.channelDefaultDataDir)).toBeNull();
+			} finally {
+				// Restore before the sweep — an unwritable root would break
+				// the wrapper's cleanup.
+				await chmod(channel.programDir, 0o755);
+			}
+		},
+	);
+
+	it.skipIf(IS_WINDOWS)(
+		"POSIX: the library's own location cannot be written (a write-locked drive) — the typed library_unwritable refusal, classified location_unwritable",
+		async () => {
+			const channel = await freshChannel();
+			// The retained legacy library's location, write-locked: the
+			// record write at the (writable) settings location succeeds, and
+			// the mint's stamp write into the standing library is refused.
+			await plantLegacyLibrary(channel.osDefaultDataDir);
+			await chmod(channel.osDefaultDataDir, 0o555);
+			try {
+				const error = await refusalOf(() => resolveFirstUse(channel));
+
+				expect(error).toBeInstanceOf(DataLocationRefusedError);
+				const refusal = error as DataLocationRefusedError;
+				expect(refusal.code).toBe("library_unwritable");
+				expect(refusal.facts.dataDir).toBe(channel.osDefaultDataDir);
+				expect(classifyStartupCause({ reason: refusal.message, errorName: refusal.name })).toBe("location_unwritable");
+				// The in-flight record landed (the transaction's own crash
+				// story); no stamp was forced into the locked location.
+				const read = await readLocationSelection(channel.settingsFile);
+				expect(read.status).toBe("ok");
+				if (read.status === "ok") expect(read.record.completedInitialization).toBe(false);
+				expect(await readLibraryStamp(channel.osDefaultDataDir)).toBeNull();
+			} finally {
+				await chmod(channel.osDefaultDataDir, 0o755);
+			}
+		},
+	);
+
+	// The classification helpers are pure — pinned cross-platform with
+	// synthetic errors, so the typed-refusal CONTRACT is exercised on every
+	// OS even where the real refusal rows above are POSIX-only (the
+	// suite's own skipIf precedent for permission surfaces).
+	it("an access-class errno re-types through the helpers; anything else passes through untouched", async () => {
+		const { libraryWriteRefusal, settingsWriteRefusal } = await import("../src/server/data-directory/location-refusal.js");
+		const facts = { settingsFile: "settings/selection.json", dataDir: "data-root" };
+		const access = Object.assign(new Error("permission denied, open 'x'"), { code: "EACCES" });
+
+		const typedSettings = settingsWriteRefusal(access, facts) as DataLocationRefusedError;
+		expect(typedSettings).toBeInstanceOf(DataLocationRefusedError);
+		expect(typedSettings.code).toBe("settings_unwritable");
+		expect(classifyStartupCause({ reason: typedSettings.message, errorName: typedSettings.name })).toBe("access_denied");
+
+		const typedLibrary = libraryWriteRefusal(Object.assign(new Error("read-only file system"), { code: "EROFS" }), facts) as DataLocationRefusedError;
+		expect(typedLibrary.code).toBe("library_unwritable");
+		expect(classifyStartupCause({ reason: typedLibrary.message, errorName: typedLibrary.name })).toBe("location_unwritable");
+
+		// The store's own typed conflicts are not environment failures —
+		// they pass through untouched, and so does any error without an
+		// access-class errno.
+		const domain = new DomainError({ kind: "Conflict", message: "the record exists but was rejected" });
+		expect(settingsWriteRefusal(domain, facts)).toBe(domain);
+		const notAccess = libraryWriteRefusal(new Error("ENOENT: no such file"), facts);
+		expect(notAccess).toBeInstanceOf(Error);
+		expect((notAccess as DataLocationRefusedError).code).toBeUndefined();
 	});
 });
 
