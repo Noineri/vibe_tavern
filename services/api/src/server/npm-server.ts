@@ -108,6 +108,7 @@ async function main() {
 		shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 		missingFrontendMessage:
 			"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
+		activeLocation: paths.location,
 	}).catch((err) => {
 		console.error("[npm] Fatal error:", err);
 		process.exit(1);

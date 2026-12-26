@@ -135,6 +135,7 @@ async function main() {
 		extraDataDirs: [paths.traceDir],
 		shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 		missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
+		activeLocation: paths.location,
 	}).catch((err) => {
 		console.error("[standalone] Fatal error:", err);
 		process.exit(1);

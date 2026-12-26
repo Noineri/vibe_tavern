@@ -42,6 +42,7 @@ import {
 	DataRootUnresolvedError,
 	describeBootRefusal,
 	resolveBootDataRoot,
+	type BootActiveLocation,
 } from "./data-directory/boot-resolution.js";
 
 export interface StandalonePaths {
@@ -61,6 +62,11 @@ export interface StandalonePaths {
 	readonly webEnabled: boolean;
 	/** Listen port. */
 	readonly port: number;
+	/** DS-8's identity-pass input: the established record's facts when a
+	 *  completed selection governs this boot (the entry point threads it
+	 *  into the runtime config); undefined for an overridden, freshly
+	 *  initialized or unmanaged boot. */
+	readonly location: BootActiveLocation | undefined;
 }
 
 /** The OS-convention per-user default data dir — exported since DS-4: the
@@ -174,6 +180,11 @@ export async function resolveStandalonePaths(
 
 	let dataDir: string;
 	let dbPath: string;
+	// DS-8's identity-pass input — the established record's facts for a
+	// resolved `open` boot; undefined for every other answer (an unmanaged
+	// launch resolves nothing, an override outranks the record, a
+	// first-use initialization just created it).
+	let location: BootActiveLocation | undefined;
 	// The web bundle's anchor — ONE derivation, the policy's answer: a
 	// resolved boot reads the anchor the policy carried (webBundleAnchor —
 	// the web bundle is independent of the selected root, so whatever
@@ -184,6 +195,7 @@ export async function resolveStandalonePaths(
 	// caller passes no baseDir.
 	let webBundleAnchor: string | undefined;
 	if (resolution.kind === "unmanaged") {
+		location = undefined;
 		// Today's derivation, untouched, for the launch modes the policy
 		// leaves unmanaged (docker; the dev family; android — its launcher
 		// injects VIBE_TAVERN_DATA_DIR and the kind stays unmanaged).
@@ -200,6 +212,7 @@ export async function resolveStandalonePaths(
 		dataDir = resolution.dataDir;
 		dbPath = resolution.dbPath;
 		webBundleAnchor = resolution.webBundleAnchor;
+		location = resolution.activeLocation;
 	} else {
 		// The two states a boot must never resolve a root for: the explicit
 		// first-use choice the machine never makes, and a location record
@@ -227,5 +240,6 @@ export async function resolveStandalonePaths(
 		webDir,
 		webEnabled,
 		port: Number(process.env.VIBE_TAVERN_PORT ?? "8787"),
+		location,
 	};
 }
