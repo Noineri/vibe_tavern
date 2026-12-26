@@ -123,6 +123,53 @@ describe("retry wiring — the start can run again (SU-11/B3)", () => {
 	});
 });
 
+// DS-8: the retryable resolution — the re-resolve pin the CLI fixture's
+// header names (server-cli-fixture.ts stubs the entry points and models the
+// retry's call; the REAL wiring is pinned HERE, against server-runtime.ts).
+// The contract is the one server-runtime-config.ts states for
+// `resolveBoot`: when the boot resolves through the seam, EVERY attempt —
+// the first and every recovery retry — calls it and continues from its
+// answer, so the retry genuinely re-resolves (reconnect the drive, press
+// Retry) and a second failure's recovery app serves the location the
+// re-resolved attempt used, never the first attempt's stale paths.
+describe("the retryable resolution (DS-8)", () => {
+	test("each attempt re-resolves through the threaded resolveBoot and runs on the answer it got — the app AND the recovery actions", async () => {
+		const source = stripComments(await readFile(join(SOURCE_ROOT, "server", "server-runtime.ts"), "utf8"));
+		const attemptStart = source.indexOf("async function runStartAttempt");
+		expect(attemptStart).toBeGreaterThanOrEqual(0);
+		const attemptEnd = source.indexOf("await runStartAttempt();", attemptStart);
+		expect(attemptEnd).toBeGreaterThan(attemptStart);
+		const attempt = source.slice(attemptStart, attemptEnd);
+		// The re-resolve sits INSIDE the attempt — after the loading page and
+		// the events reset (SU-11/B3's pins above), before the app is built —
+		// so the FIRST attempt re-resolves too, not only the retry.
+		const eventsClear = attempt.indexOf("startupEvents.length = 0;");
+		const guard = attempt.indexOf("if (config.resolveBoot !== undefined) {");
+		const appCall = attempt.indexOf("await createRuntimeApp(");
+		expect(guard).toBeGreaterThan(eventsClear);
+		expect(appCall).toBeGreaterThan(guard);
+		// Without a resolver (prod-server, the unmanaged modes) the passed
+		// config stands as given — today's behaviour.
+		expect(attempt).toContain("let attemptConfig: ServerRuntimeConfig = config;");
+		// The fresh answer spreads OVER the passed config: the entry point's
+		// ONE mapping decides what the attempt runs on — the boot adds
+		// nothing beside it.
+		expect(attempt).toContain("attemptConfig = { ...config, ...(await config.resolveBoot()) };");
+		// The recovery actions are rebuilt per attempt from the config THAT
+		// attempt used (attemptConfig, never the stale first-attempt
+		// `config`): a failed re-resolved attempt serves its recovery app —
+		// restore button, journal readers, db path — over the location it
+		// actually tried; the catch below hands `recoveryActions` to
+		// startRecoveryMode (pinned by the SU-11/B3 test above).
+		expect(attempt).toContain("recoveryActions = { ...runtimeRecoveryActions(attemptConfig), retry: runStartAttempt };");
+		// And the app itself is created from the answer's fields — the
+		// identity pass reads the re-resolved location, not the passed one.
+		const callSite = attempt.slice(appCall, attempt.indexOf("});", appCall));
+		expect(callSite).toContain("dataDir: attemptConfig.dataDir");
+		expect(callSite).toContain("activeLocation: attemptConfig.activeLocation");
+	});
+});
+
 // SU-12/A1 (the owner's decision of 2026-12-08): the schema comparison's
 // fallback is wired beside the file reader — the recovery wiring and the dev
 // server both supply it.
