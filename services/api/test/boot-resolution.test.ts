@@ -677,9 +677,18 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 	});
 
 	it("the rollback CLI lists snapshots through the same seam and survives a refused root", async () => {
-		const source = await readSource(join(SOURCE_ROOT, "server", "updater.ts"));
+		// The listing moved to its own module at DS-8 (the oversized
+		// updater's ratchet: extract the part being changed) — the boundary
+		// is the same one this row has pinned since DS-4, read at the
+		// listing's new home.
+		const source = await readSource(join(SOURCE_ROOT, "server", "rollback-db-snapshot-listing.ts"));
 		expect(source).toContain("paths = await resolveStandalonePaths();");
 		expect(source).toContain("instanceof DataRootUnresolvedError");
+		// DS-8: the typed location refusals are the same soft answer.
+		expect(source).toContain("instanceof DataLocationRefusedError");
+		// And the CLI's output still calls it.
+		const updater = await readSource(join(SOURCE_ROOT, "server", "updater.ts"));
+		expect(updater).toContain("await listDbSnapshots()");
 	});
 
 	it("the updater's protected set reads every protected name from its ONE home — the policy's and the rollback leaf's exports", async () => {

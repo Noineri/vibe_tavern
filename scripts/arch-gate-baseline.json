@@ -51,7 +51,7 @@
     "services/api/src/domain/interactive/experience-service.ts": 1437,
     "services/api/src/domain/prompt/lore-activation-engine.ts": 1282,
     "services/api/src/runtime/session/session-runtime.ts": 831,
-    "services/api/src/server/updater.ts": 1039,
+    "services/api/src/server/updater.ts": 1013,
     "services/api/src/shared/st-directory-scanner.ts": 1441
   }
 }

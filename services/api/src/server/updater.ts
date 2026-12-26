@@ -30,7 +30,7 @@ import { extractArchive } from "./archive-extract.js";
 import { checkFreeSpace } from "./update-preflight.js";
 import { detectInstallKind, IS_COMPILED } from "../domain/update/install-kind.js";
 import { OLD_BACKUP_PREFIX, ROLLBACK_DIR_NAMES, UPDATE_PENDING_MARKER } from "../domain/update/update-rollback-names.js";
-import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
+import { listDbSnapshots } from "./rollback-db-snapshot-listing.js";
 import { ZIP_SETTINGS_FILENAME } from "./data-directory/location-policy.js";
 import { downloadToPathWithProgress } from "./update-download.js";
 
@@ -509,6 +509,8 @@ export async function runRollback(): Promise<never> {
 
 	// The database is never rolled back automatically — a newer schema may have
 	// migrated it, and silently reverting a user's data is not ours to decide.
+	// The listing itself lives in rollback-db-snapshot-listing.ts (extracted
+	// at DS-8 when its refusal handling grew this file past its baseline).
 	const snapshots = await listDbSnapshots();
 	if (snapshots.length > 0) {
 		console.log("");
@@ -516,34 +518,6 @@ export async function runRollback(): Promise<never> {
 		for (const s of snapshots) console.log(`  ${s}`);
 	}
 	process.exit(0);
-}
-
-/** Newest-first pre-update database snapshots, or [] if none/unreadable.
- *  The data root comes from resolveStandalonePaths — the ONE resolution the
- *  boot and the update snapshot use (DS-4), so the rollback lists the library
- *  the install actually works in. A REFUSED resolution (an explicit
- *  first-use choice owed, or a location record this build refuses) must not
- *  turn a succeeded rollback into a crash: the listing is informational, so
- *  the refusal is logged as the fact it is and nothing is listed. */
-async function listDbSnapshots(): Promise<string[]> {
-	const { resolveStandalonePaths } = await import("./standalone-paths.js");
-	let paths: Awaited<ReturnType<typeof resolveStandalonePaths>>;
-	try {
-		paths = await resolveStandalonePaths();
-	} catch (err) {
-		if (err instanceof DataRootUnresolvedError) {
-			console.warn(`[updater] could not list the pre-update database snapshots: ${err.message}`);
-			return [];
-		}
-		throw err;
-	}
-	const backupsDir = join(paths.dataDir, "backups");
-	const entries = await readdir(backupsDir).catch(() => []);
-	return entries
-		.filter((n) => n.startsWith("pre-update-") && n.endsWith(".db"))
-		.sort()
-		.reverse()
-		.map((n) => join(backupsDir, n));
 }
 
 // ─── Internals ──────────────────────────────────────────────────────────────
