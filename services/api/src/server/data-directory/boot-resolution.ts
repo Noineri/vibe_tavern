@@ -50,17 +50,19 @@
  * settings location.
  */
 
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { detectInstallKind, type InstallKind } from "../../domain/update/install-kind.js";
 import { validation } from "../../shared/errors.js";
 import {
+	locationSettingsDirName,
 	resolveLocationPolicy,
 	type LocationDecision,
 	type SwitchingUnavailableReason,
 } from "./location-policy.js";
-import { resolveFirstUse } from "./first-use.js";
-import type { LibraryIdentity, SelectionRejectionReason } from "./selection-store.js";
+import { resolveFirstUse, type FirstUseResolution } from "./first-use.js";
+import { readLocationSelection, type LibraryIdentity, type SelectionRejectionReason } from "./selection-store.js";
 import { applyPendingBootSwitch, type PendingSwitchApply } from "./switch-activation.js";
+import { DataLocationRefusedError } from "./location-refusal.js";
 // The boot's typed location refusals (DS-8) — minted by first-use's
 // transaction and resume gate, caught by the entry points and the rollback
 // CLI. Re-exported from here so the refusal vocabulary has one assembled
@@ -147,6 +149,11 @@ export interface ResolvedBootDataRoot {
 	 *  re-confirm's write target) and the identity the active location was
 	 *  last confirmed under (the token the comparison reads). */
 	readonly activeLocation: BootActiveLocation | undefined;
+	/** DS-8's read-only-program-folder fallback fact — which settings
+	 *  location the record took, and why; null when the record lives at the
+	 *  policy's own answer. The owner's decision of 2026-12-25, carried as a
+	 *  stable code for wave 4's agreed notice. */
+	readonly settingsFallback: SettingsLocationFallback | null;
 }
 
 /** A resolved boot's established record facts — DS-8's identity-pass input
@@ -159,6 +166,38 @@ export interface BootActiveLocation {
 	/** The identity the active location was last confirmed under — the token
 	 *  the comparison reads against the library's stamp. */
 	readonly activeIdentity: LibraryIdentity;
+}
+
+/** DS-8's read-only-program-folder fallback fact (the owner's decision of
+ *  2026-12-25): which settings location the record took, and why. Facts and
+ *  a stable code — the interface's notice is agreed with the owner
+ *  (`notice_program_readonly_*`, ui-texts.json) and wave 4 shows it; no
+ *  sentence is written here. */
+export interface SettingsLocationFallback {
+	/** The per-user settings file the record took — the installed channels'
+	 *  directory under a PER-COPY key (the program directory's digest: two
+	 *  read-only ZIP copies on one PC never share one record). */
+	readonly file: string;
+	/** The one reason this build falls back: the settings file beside the
+	 *  executable could not be written — the program folder is read-only
+	 *  (a ZIP under Program Files, a Linux standalone in /opt). */
+	readonly reason: "program_dir_unwritable";
+}
+
+/** The ZIP channel's fallback record path — the installed channels' own
+ *  rule (the per-user settings directory beside the OS default,
+ *  location-policy.ts's ONE naming) with a per-copy key: the program
+ *  directory's SHA-256 digest, so two read-only ZIP copies on one PC never
+ *  share one record (the installed channels' files are per channel; the
+ *  fallback needs its own key). Exported as the ONE derivation — the
+ *  fallback rows and the later status surfaces read the same spelling. */
+export function zipFallbackSettingsFile(input: {
+	readonly platform: string;
+	readonly osDefaultDataDir: string;
+	readonly programDir: string;
+}): string {
+	const copyKey = new Bun.CryptoHasher("sha256").update(input.programDir).digest("hex").slice(0, 12);
+	return join(dirname(input.osDefaultDataDir), locationSettingsDirName(input.platform), `standalone-${copyKey}.json`);
 }
 
 /** The explicit first-use choice the machine never makes: an existing local
@@ -277,24 +316,64 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 			firstUse: { status: "overridden" },
 			switchApplied: null,
 			activeLocation: undefined,
+			settingsFallback: null,
 		};
 	}
 
 	// 2. The record decides. The first-use resolver owns the whole decision
 	//    table and the durable transaction; the policy supplies its answers
 	//    as inputs (first-use.ts's wiring contract).
-	const firstUse = await resolveFirstUse({
-		settingsFile: policy.settingsFile,
-		channelDefaultDataDir: policy.channelDefaultDataDir,
-		osDefaultDataDir: osDefault,
-	});
+	//
+	//    DS-8's read-only-program-folder fallback (the owner's decision of
+	//    2026-12-25): for the ZIP channel, a settings location beside the
+	//    executable that cannot be written — a ZIP extracted under Program
+	//    Files, a Linux standalone in /opt — falls back to the per-user
+	//    locations instead of refusing: the record takes the installed
+	//    channels' per-user settings directory under a PER-COPY key (two
+	//    read-only ZIP copies on one PC never share one record), and a
+	//    fresh library initializes at the per-user OS default — the install
+	//    works as it did before this plan and is not portable; a legacy
+	//    library is retained exactly as everywhere else. A boot never
+	//    guesses: the record beside the executable is read first, and the
+	//    fallback is consulted only when that location cannot be written AND
+	//    still holds no record. The fact rides as a stable code — wave 4
+	//    shows the owner-agreed notice (`notice_program_readonly_*`); no
+	//    sentence is written here.
+	let settingsFallback: SettingsLocationFallback | null = null;
+	let firstUse: FirstUseResolution;
+	try {
+		firstUse = await resolveFirstUse({
+			settingsFile: policy.settingsFile,
+			channelDefaultDataDir: policy.channelDefaultDataDir,
+			osDefaultDataDir: osDefault,
+		});
+	} catch (error) {
+		const refusedWrite = error instanceof DataLocationRefusedError && error.code === "settings_unwritable";
+		const primaryStillMissing = (await readLocationSelection(policy.settingsFile)).status === "missing";
+		if (!refusedWrite || installKind !== "standalone" || !primaryStillMissing) throw error;
+		const fallbackFile = zipFallbackSettingsFile({
+			platform: process.platform,
+			osDefaultDataDir: osDefault,
+			programDir: policy.webBundleAnchor,
+		});
+		firstUse = await resolveFirstUse({
+			settingsFile: fallbackFile,
+			channelDefaultDataDir: osDefault,
+			osDefaultDataDir: osDefault,
+		});
+		settingsFallback = { file: fallbackFile, reason: "program_dir_unwritable" };
+	}
+	// The settings file the operative record lives in — the primary, or the
+	// fallback's when the record took it; every later consumer (the boot
+	// apply, the identity pass's input, the answer) reads this ONE answer.
+	const operativeSettingsFile = settingsFallback !== null ? settingsFallback.file : policy.settingsFile;
 
 	if (firstUse.status === "first-use-choice-required") {
 		return {
 			kind: "first-use-choice-required",
 			legacyDataDir: firstUse.legacyDataDir,
 			portableDataDir: firstUse.portableDataDir,
-			settingsFile: policy.settingsFile,
+			settingsFile: operativeSettingsFile,
 		};
 	}
 	if (firstUse.status === "settings-rejected") {
@@ -302,7 +381,7 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 			kind: "settings-rejected",
 			reason: firstUse.reason,
 			detail: firstUse.detail,
-			settingsFile: policy.settingsFile,
+			settingsFile: operativeSettingsFile,
 		};
 	}
 
@@ -317,7 +396,7 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 	let openDataDir = firstUse.dataDir;
 	let openIdentity: LibraryIdentity | undefined;
 	if (firstUse.status === "open") {
-		const activation = await applyPendingBootSwitch(policy.settingsFile, firstUse.record);
+		const activation = await applyPendingBootSwitch(operativeSettingsFile, firstUse.record);
 		switchApplied = activation.apply;
 		openDataDir = activation.record.activeLocation;
 		openIdentity = activation.record.activeIdentity;
@@ -348,8 +427,12 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 		decision: final.decision,
 		dataDir: final.dataDir,
 		dbPath: final.dbPath,
-		settingsFile: policy.settingsFile,
-		channelDefaultDataDir: policy.channelDefaultDataDir,
+		// The OPERATIVE record's home — the fallback's file when the record
+		// took it — and the install's effective default, which the fallback
+		// moved to the per-user OS default (a fresh library initializes
+		// there; the wave-4 start-over text names this same default).
+		settingsFile: operativeSettingsFile,
+		channelDefaultDataDir: settingsFallback !== null ? osDefault : policy.channelDefaultDataDir,
 		webBundleAnchor: policy.webBundleAnchor,
 		firstUse:
 			firstUse.status === "initialized"
@@ -359,6 +442,9 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 		activeLocation:
 			openIdentity === undefined
 				? undefined
-				: { settingsFile: policy.settingsFile, activeIdentity: openIdentity },
+				: { settingsFile: operativeSettingsFile, activeIdentity: openIdentity },
+		// The fallback's stable fact — which location the record took, and
+		// why; wave 4 shows the owner-agreed notice from it.
+		settingsFallback,
 	};
 }

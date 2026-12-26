@@ -154,8 +154,11 @@ export interface UnmanagedLocationPolicy {
 export type LocationPolicyResult = ManagedLocationPolicy | UnmanagedLocationPolicy;
 
 /** The per-user settings dir's name, mirroring the OS default's own casing
- *  convention (VibeTavern on Windows/macOS, vibe-tavern on Linux). */
-function locationSettingsDirName(platform: string): string {
+ *  convention (VibeTavern on Windows/macOS, vibe-tavern on Linux). Exported
+ *  since DS-8: the read-only-program-folder fallback derives its per-user
+ *  record's path under the SAME rule — the installed channels' directory
+ *  with a per-copy key — so no second spelling of the name can drift. */
+export function locationSettingsDirName(platform: string): string {
 	return platform === "linux" ? "vibe-tavern-location" : "VibeTavernLocation";
 }
 

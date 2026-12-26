@@ -35,6 +35,7 @@
  * deletes VIBE_TAVERN_WEB_DIR so the default anchor derivation runs.
  */
 import { afterAll, describe, expect, it } from "bun:test";
+import { chmod } from "node:fs/promises";
 import { mkdir } from "node:fs/promises";
 import { mkdtemp } from "node:fs/promises";
 import { stat } from "node:fs/promises";
@@ -61,6 +62,7 @@ import {
 	DataRootUnresolvedError,
 	describeBootRefusal,
 	resolveBootDataRoot,
+	zipFallbackSettingsFile,
 	type BootDataRootResolution,
 	type BootPathEnv,
 	type BootPathOptions,
@@ -72,6 +74,11 @@ import { resolveRuntimeStorePaths } from "../src/runtime/session/session-runtime
 /** The DB file that marks a directory as an existing VT library — the
  *  legacy-library probe reads exactly this name (first-use.ts). */
 const LIBRARY_DB_FILENAME = "vibe-tavern.db";
+
+/** The permission-surface rows are POSIX-only — the suite family's own
+ *  precedent (selection-store.test.ts): Windows' directory permissions do
+ *  not refuse writes the way a read-only program folder does. */
+const IS_WINDOWS = process.platform === "win32";
 
 const SOURCE_ROOT = join(import.meta.dir, "..", "src");
 const DEV_SERVER_SOURCE = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
@@ -419,6 +426,119 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 		expect(resolution.decision).toBe("explicit-data-override");
 		expect(resolution.dataDir).toBe(join(boot.workingDir, "picked-data"));
 	});
+
+	it("the fallback settings file is per copy — two program directories never share one record, and the installed channels' naming rule is the one home", () => {
+		const osDefault = join("profile", "VibeTavern");
+		const copyA = zipFallbackSettingsFile({ platform: "win32", osDefaultDataDir: osDefault, programDir: "program-copy-a" });
+		const copyB = zipFallbackSettingsFile({ platform: "win32", osDefaultDataDir: osDefault, programDir: "program-copy-b" });
+		expect(copyA).not.toBe(copyB);
+		expect(copyA).toBe(zipFallbackSettingsFile({ platform: "win32", osDefaultDataDir: osDefault, programDir: "program-copy-a" }));
+		expect(copyA).toContain(join("profile", "VibeTavernLocation", "standalone-"));
+		const linux = zipFallbackSettingsFile({ platform: "linux", osDefaultDataDir: osDefault, programDir: "program-copy-a" });
+		expect(linux).toContain("vibe-tavern-location");
+	});
+
+	it.skipIf(IS_WINDOWS)(
+		"POSIX: a read-only program folder falls back — the record takes the per-user settings file and a fresh library initializes at the per-user OS default (DS-8, the owner's decision of 2026-12-25)",
+		async () => {
+			const boot = await freshManagedBoot();
+			await chmod(boot.programDir, 0o555);
+			try {
+				const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+				const fallbackFile = zipFallbackSettingsFile({
+					platform: process.platform,
+					osDefaultDataDir: boot.osDefaultDataDir,
+					programDir: boot.programDir,
+				});
+				expect(resolution.dataDir).toBe(boot.osDefaultDataDir);
+				expect(resolution.channelDefaultDataDir).toBe(boot.osDefaultDataDir);
+				expect(resolution.settingsFile).toBe(fallbackFile);
+				expect(resolution.settingsFallback).toEqual({ file: fallbackFile, reason: "program_dir_unwritable" });
+				expect(resolution.firstUse).toEqual({ status: "initialized", via: "fresh" });
+				// The record stands at the fallback file, the library is stamped
+				// at the OS default, and nothing landed at the primary or beside
+				// the executable.
+				const record = await readLocationSelection(fallbackFile);
+				expect(record.status).toBe("ok");
+				expect(await readLibraryStamp(boot.osDefaultDataDir)).not.toBeNull();
+				expect(await readLocationSelection(boot.settingsFile)).toEqual({ status: "missing" });
+				expect(await readLibraryStamp(boot.channelDefaultDataDir)).toBeNull();
+
+				// The second boot coherently reads the SAME fallback record —
+				// the primary is still unwritable and still missing, so the
+				// fallback is consulted again and answers `open`.
+				const second = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+				expect(second.dataDir).toBe(boot.osDefaultDataDir);
+				expect(second.firstUse).toEqual({ status: "open" });
+				expect(second.settingsFile).toBe(fallbackFile);
+				expect(second.settingsFallback?.file).toBe(fallbackFile);
+			} finally {
+				await chmod(boot.programDir, 0o755);
+			}
+		},
+	);
+
+	it.skipIf(IS_WINDOWS)(
+		"POSIX: a legacy library is retained under the fallback exactly as everywhere else — never an empty portable default",
+		async () => {
+			const boot = await freshManagedBoot();
+			await Bun.write(join(boot.osDefaultDataDir, LIBRARY_DB_FILENAME), "legacy library marker");
+			await chmod(boot.programDir, 0o555);
+			try {
+				const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+				expect(resolution.dataDir).toBe(boot.osDefaultDataDir);
+				expect(resolution.firstUse).toEqual({ status: "initialized", via: "retained-legacy" });
+				expect(resolution.settingsFallback?.reason).toBe("program_dir_unwritable");
+				expect(await readLibraryStamp(boot.channelDefaultDataDir)).toBeNull();
+			} finally {
+				await chmod(boot.programDir, 0o755);
+			}
+		},
+	);
+
+	it.skipIf(IS_WINDOWS)(
+		"POSIX: a record standing at the primary is never guessed past — the unwritable refusal propagates and no fallback record is written",
+		async () => {
+			const boot = await freshManagedBoot();
+			// An in-flight record whose library stands (the crashed run's stamp
+			// write landed): the resume runs the transaction, its record write
+			// is refused by the read-only program folder — and because a record
+			// STANDS at the primary, the fallback is never consulted.
+			const chosen = await mkdtemp(join(tmpdir(), "vt-boot-resumed-"));
+			await writeLibraryStamp(chosen, mintLibraryIdentity().libraryToken);
+			await writeLocationSelection(
+				boot.settingsFile,
+				newSelectionRecord({
+					activeLocation: chosen,
+					activeIdentity: mintLibraryIdentity(),
+					completedInitialization: false,
+				}),
+			);
+			await chmod(boot.programDir, 0o555);
+			try {
+				let thrown: unknown = null;
+				try {
+					await resolveBootDataRoot(bootInput(boot));
+				} catch (error) {
+					thrown = error;
+				}
+
+				expect(thrown).toBeInstanceOf(DataLocationRefusedError);
+				const refusal = thrown as DataLocationRefusedError;
+				expect(refusal.code).toBe("settings_unwritable");
+				const fallbackFile = zipFallbackSettingsFile({
+					platform: process.platform,
+					osDefaultDataDir: boot.osDefaultDataDir,
+					programDir: boot.programDir,
+				});
+				expect(await readLocationSelection(fallbackFile)).toEqual({ status: "missing" });
+			} finally {
+				await chmod(boot.programDir, 0o755);
+			}
+		},
+	);
 
 	it("a legacy library beside an unconsumed fresh seed answers the explicit-choice facts and decides nothing", async () => {
 		const boot = await freshManagedBoot();
