@@ -135,6 +135,23 @@ export function __resetPortableCompositionForTests(): void {
 	activeComposition = null;
 }
 
+/** The frame's later movements (portable-package-data.ts, then the
+ *  publication) claim the SAME process slot through this pair — ONE
+ *  composition at a time in the process across every movement, never a
+ *  second guard beside this module's own. The admission check and the
+ *  claim are the caller's own same-tick block (no await between them),
+ *  exactly the way this module's movement does it. */
+export function beginPortableCompositionMovement(operationId: string, target: string): void {
+	activeComposition = { operationId, target };
+}
+
+/** Release the slot — the movement's finally tail, refusal and answer
+ *  alike; the composition's durable state is the held journal, never the
+ *  process. */
+export function endPortableCompositionMovement(): void {
+	activeComposition = null;
+}
+
 // ─── The input and the result ────────────────────────────────────────────────
 
 export interface PortableProgramInput {

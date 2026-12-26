@@ -81,9 +81,8 @@
  * same material, only before publication.
  */
 
-import { mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
+import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { Database } from "bun:sqlite";
 import { conflict, DomainError, validation } from "../../shared/errors.js";
 import { renameWithRetry } from "@vibe-tavern/db";
 import { getRestoreHold, type RestoreHoldState } from "../backup/restore-hold.js";
@@ -91,6 +90,7 @@ import { FILESYSTEM_IS_CASE_INSENSITIVE, liveDbDataDirRelative } from "../backup
 import { assertStagingRoom, storageErrorOrOriginal, STAGING_SPACE_MARGIN_BYTES, type StatFreeBytes } from "../backup/storage-errors.js";
 import { readLiveDbStamp, liveDbStampEquals } from "../backup/live-db-stamp.js";
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
+import { checkStagedDatabase } from "./copy-db-check.js";
 import { disconnectPortableSnapshotBindings, type PortableDisconnectCounts } from "./copy-credential-policy.js";
 import { digestFile, streamFileToFile, type FileDigest } from "./copy-stream.js";
 import { walkCopyTree, type CopyMode, type WalkedCopyFile } from "./copy-walk.js";
@@ -665,8 +665,8 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			pendingChoice,
 		};
 	} finally {
-		// The cleanup tail — cancellation, refusal and throw alike: only
-		// the material this run claimed (positively identified by the
+		// The cleanup tail — cancellation, refusal and throw alike: only the
+		// material this run claimed (positively identified by the
 		// journal that names this operation) is removed, and never past
 		// the publication boundary (a published journal is the recovery's
 		// record, not litter).
@@ -682,40 +682,6 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 	}
 }
 
-// ─── The staged database's checks ────────────────────────────────────────────
-
-/** The staged snapshot's health checks — integrity, relationships and VT
- *  identity, all on the COPY's own file in the operation's staging (its
- *  sidecars land beside it, in staging). A named check failure is a
- *  typed fact, never a raw throw. */
-async function checkStagedDatabase(stagedDbPath: string): Promise<{ detail: string } | null> {
-	let db: Database;
-	try {
-		db = new Database(stagedDbPath);
-	} catch (error) {
-		return { detail: `the staged snapshot cannot be opened (${error instanceof Error ? error.message : String(error)})` };
-	}
-	try {
-		const integrityRow = db.query("PRAGMA integrity_check").get() as Record<string, unknown> | null;
-		if (integrityRow === null || integrityRow["integrity_check"] !== "ok") {
-			return { detail: `integrity_check answered ${integrityRow === null ? "no result" : String(integrityRow["integrity_check"])}` };
-		}
-		const foreignKeyRows = db.query("PRAGMA foreign_key_check").all();
-		if (foreignKeyRows.length > 0) {
-			return { detail: `foreign_key_check reported ${foreignKeyRows.length} violation(s)` };
-		}
-		const journalRow = db.query("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'").get() as { count: number };
-		if (journalRow.count !== 1) {
-			return { detail: "the staged snapshot carries no migration journal — not a Vibe Tavern database" };
-		}
-		return null;
-	} catch (error) {
-		return { detail: `the staged snapshot failed its checks (${error instanceof Error ? error.message : String(error)})` };
-	} finally {
-		db.close();
-		// The checks' own sidecars, in staging only — the staged snapshot
-		// travels as the single self-contained file VACUUM INTO wrote.
-		await rm(`${stagedDbPath}-wal`, { force: true });
-		await rm(`${stagedDbPath}-shm`, { force: true });
-	}
-}
+// The staged snapshot's health checks live in their own module since DS-10
+// part 2 (copy-db-check.ts): the portable package composition stages and
+// verifies a snapshot through the SAME checks this operation publishes by.

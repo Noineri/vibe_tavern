@@ -49,7 +49,9 @@
  * on: `claimed` (the reservation holds, nothing copied), `program-staged`
  * (a portable composition's first movement answered — the verified
  * program is in staging, DS-10's boundary, never the copy operation's
- * own), `rechecked`
+ * own), `data-staged` (the composition's second movement answered — the
+ * copied library and the package's own selection record stand in the same
+ * staging, DS-10 part 2's boundary), `rechecked`
  * (the identities and the room answered), `snapshotted` (the DB snapshot
  * is in staging), `streamed` (every walked file is in staging),
  * `verified` (counts, sizes and digests answered), `publishing` (the
@@ -82,14 +84,16 @@ export const COPY_STAGING_DIR_NAME = "staging";
 export const COPY_JOURNAL_FILENAME = "journal.json";
 
 /** The boundaries a copy operation persists — see the module header for
- *  what each phase says has become durable. `program-staged` is the
- *  portable composition's own boundary (DS-10 part 1,
- *  portable-package.ts): its staging holds the verified program; the
- *  copy operation itself never records it, and it is not a published
- *  phase. */
+ *  what each phase says has become durable. `program-staged` and
+ *  `data-staged` are the portable composition's own boundaries (DS-10,
+ *  portable-package.ts and portable-package-data.ts): its staging holds
+ *  the verified program, then the copied library with the package's own
+ *  selection record; the copy operation itself never records them, and
+ *  neither is a published phase. */
 export type CopyOperationPhase =
 	| "claimed"
 	| "program-staged"
+	| "data-staged"
 	| "rechecked"
 	| "snapshotted"
 	| "streamed"
@@ -162,11 +166,12 @@ export type CopyJournalRead =
 
 const PHASES: readonly CopyOperationPhase[] = [
 	"claimed",
-	// The portable composition's boundary (DS-10): the copy operation's
-	// own sequence never crosses it; the parse list owns every phase this
+	// The portable composition's boundaries (DS-10): the copy operation's
+	// own sequence never crosses them; the parse list owns every phase this
 	// build can read, so the composition's journals validate like the
 	// copy's.
 	"program-staged",
+	"data-staged",
 	"rechecked",
 	"snapshotted",
 	"streamed",
