@@ -753,6 +753,8 @@ export {
   dataDirectoryConfirmRequestSchema,
   dataDirectoryConfirmAnswerSchema,
 } from "./data-directory-schema.js";
+export { DATA_DIRECTORY_OPERATION_PHASES, DATA_DIRECTORY_RECOVERY_ACTIONS, DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS, dataDirectoryOperationPhaseSchema, dataDirectoryOperationRequestSchema, dataDirectoryOperationStatusAnswerSchema, dataDirectoryCancelAnswerSchema, dataDirectorySwitchCancelAnswerSchema, dataDirectoryRecoveryActionSchema, dataDirectoryRecoveryStatusSchema, dataDirectoryRecoveryActionRequestSchema, dataDirectoryRecoveryActionAnswerSchema } from "./data-directory-schema.js";
+export type { DataDirectoryOperationPhase, DataDirectoryOperationRequest, DataDirectoryOperationStatusAnswer, DataDirectoryCancelAnswer, DataDirectorySwitchCancelAnswer, DataDirectoryRecoveryAction, DataDirectoryRecoveryStatus, DataDirectoryRecoveryActionRequest, DataDirectoryRecoveryActionAnswer } from "./data-directory-schema.js";
 export type {
   DataDirectoryInspectAction,
   DataDirectorySafeTargetKind,

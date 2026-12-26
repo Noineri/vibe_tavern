@@ -1,10 +1,17 @@
 import type {
+	DataDirectoryCancelAnswer,
 	DataDirectoryCapability,
 	DataDirectoryConfirmAnswer,
 	DataDirectoryConfirmRequest,
 	DataDirectoryInspectAnswer,
 	DataDirectoryInspectRequest,
+	DataDirectoryOperationRequest,
+	DataDirectoryOperationStatusAnswer,
+	DataDirectoryRecoveryActionAnswer,
+	DataDirectoryRecoveryActionRequest,
+	DataDirectoryRecoveryStatus,
 	DataDirectoryRefusal,
+	DataDirectorySwitchCancelAnswer,
 } from "@vibe-tavern/api-contracts";
 
 /**
@@ -32,6 +39,13 @@ export type {
 	DataDirectoryInspectAnswer,
 	DataDirectoryConfirmRequest,
 	DataDirectoryConfirmAnswer,
+	DataDirectoryOperationRequest,
+	DataDirectoryOperationStatusAnswer,
+	DataDirectoryCancelAnswer,
+	DataDirectorySwitchCancelAnswer,
+	DataDirectoryRecoveryStatus,
+	DataDirectoryRecoveryActionRequest,
+	DataDirectoryRecoveryActionAnswer,
 	DataDirectoryRefusal,
 };
 
@@ -66,4 +80,53 @@ export interface DataDirectoryRuntimeApi {
 	 * held stage is `busy`.
 	 */
 	confirmDataDirectory: (request: DataDirectoryConfirmRequest) => Promise<DataDirectoryConfirmAnswer>;
+	/**
+	 * The operation lifecycle (DS-11 part 2), keyed by the confirmation's
+	 * operationId and nothing else. The status answer carries the phase
+	 * (the ui-texts step keys' vocabulary, mapped from the copy journal's
+	 * phases), the file and byte counters, the active/pending locations
+	 * and the restart requirement; the terminal arms are completed
+	 * (restartRequired explicit, the staged choice's own refusal when the
+	 * copy stands but the switch's staging was refused), stopped (both
+	 * folders unchanged), failed (the {cause} refusal plus the
+	 * partial-copy path) and unknown (the id binds nothing here — the
+	 * operations are process-scoped).
+	 */
+	readOperationStatus: (request: DataDirectoryOperationRequest) => Promise<DataDirectoryOperationStatusAnswer>;
+	/**
+	 * Cancel a running operation by its id: `cancel_requested` — the
+	 * operation stops at the next phase boundary or file stream and
+	 * nothing changes until it does; honored only BEFORE publication (a
+	 * published library is never un-published, DS-7's rule) — past it the
+	 * answer refuses `operation_not_cancellable`.
+	 */
+	cancelOperation: (request: DataDirectoryOperationRequest) => Promise<DataDirectoryCancelAnswer>;
+	/**
+	 * Cancel the staged switch, keyed by the capability arm's
+	 * pendingSwitch.operationId (the waiting switch's button,
+	 * settings_data_switch_cancel): `cancelled` clears the pending choice,
+	 * the active location untouched; an id that binds no pending choice
+	 * refuses `switch_unknown`.
+	 */
+	cancelPendingSwitch: (request: DataDirectoryOperationRequest) => Promise<DataDirectorySwitchCancelAnswer>;
+	/**
+	 * The pre-store location recovery status (DS-11 part 2; DS-14 renders
+	 * it, DS-12 wires it with process-scoped authorization): the named
+	 * state the boot refused with (missing / changed / unwritable /
+	 * settings damaged / settings newer) with the facts its sentences'
+	 * placeholders need, or the first-use choice with the detected
+	 * library's facts and the sizes. NOT the backup recovery's own surface
+	 * (recovery-schema.ts) — the data-directory one beside it.
+	 */
+	readRecoveryStatus: () => Promise<DataDirectoryRecoveryStatus>;
+	/**
+	 * Run one recovery action by name: the two-step actions (start_over,
+	 * open_this_folder) demand `confirm: true` — a false value refuses
+	 * `confirmation_required`; a cancelled chooser answers `no_selection`
+	 * (no work was done); `accepted` carries the operationId when the
+	 * action starts one (`copy_here`) and the explicit restart fact
+	 * (true — a fresh boot takes over; false for `retry`, which re-runs
+	 * the boot in this process).
+	 */
+	runRecoveryAction: (request: DataDirectoryRecoveryActionRequest) => Promise<DataDirectoryRecoveryActionAnswer>;
 }

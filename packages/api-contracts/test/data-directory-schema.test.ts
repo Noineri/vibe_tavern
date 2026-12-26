@@ -3,14 +3,25 @@ import { describe, expect, test } from "bun:test";
 import {
 	DATA_DIRECTORY_INSPECT_ACTIONS,
 	DATA_DIRECTORY_INSTALL_KINDS,
+	DATA_DIRECTORY_OPERATION_PHASES,
+	DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS,
+	dataDirectoryCancelAnswerSchema,
 	dataDirectoryCapabilitySchema,
 	dataDirectoryConfirmAnswerSchema,
 	dataDirectoryConfirmRequestSchema,
 	dataDirectoryInspectAnswerSchema,
 	dataDirectoryInspectRequestSchema,
+	dataDirectoryOperationRequestSchema,
+	dataDirectoryOperationStatusAnswerSchema,
+	dataDirectoryRecoveryActionAnswerSchema,
+	dataDirectoryRecoveryActionRequestSchema,
+	dataDirectoryRecoveryStatusSchema,
 	dataDirectoryRefusalSchema,
+	dataDirectorySwitchCancelAnswerSchema,
 	type DataDirectoryCapability,
 	type DataDirectoryInstallKind,
+	type DataDirectoryOperationPhase,
+	type DataDirectoryRecoveryStatus,
 	type DataDirectoryRefusal,
 } from "../src/index.js";
 
@@ -19,6 +30,10 @@ import {
 // boundary: capability validation, the stale-preview refusal, the malformed
 // confirmation (the confirm body takes the preview id and NOTHING else — a
 // path key is refused on the wire, the plan's line 122).
+//
+// DS-11 part 2 appends the operation lifecycle (progress, cancel, the
+// staged-switch cancel) and the pre-store recovery surface, riding the same
+// operation id in the same files.
 //
 // Fixture paths are synthetic string data (nothing is read from disk), built
 // from an interpolated drive constant so no drive-letter literal is quoted:
@@ -302,5 +317,247 @@ describe("confirm answer schema", () => {
 		expect(dataDirectoryConfirmAnswerSchema.safeParse({ status: "accepted", action: "borrow", operationId: "op-1", restartRequired: true }).success).toBe(false);
 		expect(dataDirectoryConfirmAnswerSchema.safeParse({ status: "accepted", action: "move", operationId: "op-1", restartRequired: "yes" }).success).toBe(false);
 		expect(dataDirectoryConfirmAnswerSchema.safeParse({ status: "accepted", action: "move", operationId: "op-1", restartRequired: true, extra: 1 }).success).toBe(false);
+	});
+});
+
+// ─── Part 2 — the operation lifecycle: progress, cancel ─────────────────────
+
+const OPERATION_ID = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+
+describe("operation request schema", () => {
+	test("parses the bare operation id and refuses anything else on the wire", () => {
+		expect(dataDirectoryOperationRequestSchema.parse({ operationId: OPERATION_ID })).toEqual({ operationId: OPERATION_ID });
+		expect(dataDirectoryOperationRequestSchema.safeParse({ operationId: OPERATION_ID, path: CHOSEN }).success).toBe(false);
+		expect(dataDirectoryOperationRequestSchema.safeParse({}).success).toBe(false);
+		expect(dataDirectoryOperationRequestSchema.safeParse({ operationId: "" }).success).toBe(false);
+	});
+});
+
+describe("operation status answer schema", () => {
+	test("pins the exact phase vocabulary — the ui-texts step keys' facts", () => {
+		const sortedPhases: readonly DataDirectoryOperationPhase[] = [...DATA_DIRECTORY_OPERATION_PHASES].sort();
+		expect(sortedPhases).toEqual(["copying", "data", "preparing", "program", "snapshot", "switching", "verify", "verifying"]);
+	});
+
+	test("parses the running arm with bytes, files and both locations", () => {
+		const running = {
+			status: "running",
+			action: "move",
+			phase: "copying",
+			filesDone: 12,
+			filesTotal: 214,
+			bytesDone: 5_000_000,
+			bytesTotal: 80_000_000,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			restartRequired: true,
+		} as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(running)).toEqual(running);
+	});
+
+	test("totals are nullable until the walk's boundary fixes them; counts refuse negatives and an unknown phase", () => {
+		const base = {
+			status: "running",
+			action: "move",
+			phase: "preparing",
+			filesDone: 0,
+			filesTotal: null,
+			bytesDone: 0,
+			bytesTotal: null,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			restartRequired: true,
+		} as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(base)).toEqual(base);
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse({ ...base, filesDone: -1 }).success).toBe(false);
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse({ ...base, phase: "renaming" }).success).toBe(false);
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse({ ...base, extra: 1 }).success).toBe(false);
+	});
+
+	test("parses completed both ways — the staged switch (restart required) and the portable assembly (none)", () => {
+		const completedMove = {
+			status: "completed",
+			action: "move",
+			filesCopied: 214,
+			bytesCopied: 80_000_000,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: CHOSEN,
+			pendingChoiceRefusal: null,
+			restartRequired: true,
+		} as const;
+		const completedPortable = {
+			status: "completed",
+			action: "portable",
+			filesCopied: 900,
+			bytesCopied: 400_000_000,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			pendingChoiceRefusal: null,
+			restartRequired: false,
+		} as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedMove)).toEqual(completedMove);
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedPortable)).toEqual(completedPortable);
+	});
+
+	test("a completed move whose staged choice was refused carries the named refusal", () => {
+		const answer = {
+			status: "completed",
+			action: "move",
+			filesCopied: 214,
+			bytesCopied: 80_000_000,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			pendingChoiceRefusal: { code: "target_occupied" },
+			restartRequired: false,
+		} as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(answer)).toEqual(answer);
+	});
+
+	test("parses stopped, failed (the cause refusal plus the partial-copy fact) and unknown", () => {
+		const stopped = { status: "stopped", action: "move" } as const;
+		const failed = {
+			status: "failed",
+			action: "portable",
+			refusal: { code: "disk_full", requiredBytes: 400_000_000, freeBytes: 100_000 },
+			partialCopyPath: `${DRIVE}/vt-partial`,
+		} as const;
+		const failedUntouched = { status: "failed", action: "move", refusal: { code: "checksum" }, partialCopyPath: null } as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(stopped)).toEqual(stopped);
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(failed)).toEqual(failed);
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(failedUntouched)).toEqual(failedUntouched);
+		expect(dataDirectoryOperationStatusAnswerSchema.parse({ status: "unknown" })).toEqual({ status: "unknown" });
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse({ ...failed, partialCopyPath: "" }).success).toBe(false);
+	});
+});
+
+describe("cancel and staged-switch cancel answers", () => {
+	test("cancel_requested is the stop button's quiet acceptance", () => {
+		expect(dataDirectoryCancelAnswerSchema.parse({ status: "cancel_requested" })).toEqual({ status: "cancel_requested" });
+	});
+
+	test("a cancelled id refuses by name — the vocabulary's operation_not_cancellable", () => {
+		const answer = { status: "refused", refusal: { code: "operation_not_cancellable" } } as const;
+		expect(dataDirectoryCancelAnswerSchema.parse(answer)).toEqual(answer);
+	});
+
+	test("the staged switch cancels quietly or refuses switch_unknown", () => {
+		expect(dataDirectorySwitchCancelAnswerSchema.parse({ status: "cancelled" })).toEqual({ status: "cancelled" });
+		const refused = { status: "refused", refusal: { code: "switch_unknown" } } as const;
+		expect(dataDirectorySwitchCancelAnswerSchema.parse(refused)).toEqual(refused);
+	});
+});
+
+// ─── Part 2 — the pre-store recovery surface ─────────────────────────────────
+
+describe("recovery status schema", () => {
+	test("location_missing carries the boot's facts, the previous location and the channel default", () => {
+		const missing: DataDirectoryRecoveryStatus = {
+			state: "location_missing",
+			dataDir: ACTIVE_ROOT,
+			settingsFile: `${DRIVE}/settings/location-selection.json`,
+			previousLocation: `${DRIVE}/vibe-previous`,
+			defaultLocation: `${DRIVE}/vibe-default`,
+			actions: ["retry", "find_folder", "return_previous", "start_over"],
+		};
+		expect(dataDirectoryRecoveryStatusSchema.parse(missing)).toEqual(missing);
+		expect(dataDirectoryRecoveryStatusSchema.safeParse({ ...missing, previousLocation: null }).success).toBe(true);
+	});
+
+	test("pins the exact per-state action lists — the ui-texts steps are the mapping", () => {
+		const parsed = {
+			missing: ["retry", "find_folder", "return_previous", "start_over"],
+			changed: ["find_folder", "return_previous", "open_this_folder"],
+			unwritable: ["retry", "find_folder"],
+			damaged: ["find_folder"],
+			newer: ["find_folder"],
+			firstUse: ["copy_here", "connect_in_place", "start_fresh"],
+		};
+		const statusFor = (state: string, actions: readonly string[]): Record<string, unknown> => {
+			switch (state) {
+				case "missing":
+					return { state: "location_missing", dataDir: ACTIVE_ROOT, settingsFile: `${DRIVE}/s.json`, previousLocation: null, defaultLocation: `${DRIVE}/d`, actions };
+				case "changed":
+					return { state: "location_changed", dataDir: ACTIVE_ROOT, settingsFile: `${DRIVE}/s.json`, previousLocation: null, actions };
+				case "unwritable":
+					return { state: "location_unwritable", dataDir: ACTIVE_ROOT, settingsFile: `${DRIVE}/s.json`, previousLocation: null, actions };
+				case "damaged":
+					return { state: "settings_damaged", settingsFile: `${DRIVE}/s.json`, actions };
+				case "newer":
+					return { state: "settings_newer", settingsFile: `${DRIVE}/s.json`, actions };
+				default:
+					return {
+						state: "first_use",
+						legacyDataDir: ACTIVE_ROOT,
+						portableDataDir: `${DRIVE}/portable/data`,
+						settingsFile: `${DRIVE}/s.json`,
+						library: null,
+						requiredBytes: null,
+						actions,
+					};
+			}
+		};
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("missing", parsed.missing))).toMatchObject({ actions: parsed.missing });
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("changed", parsed.changed))).toMatchObject({ actions: parsed.changed });
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("unwritable", parsed.unwritable))).toMatchObject({ actions: parsed.unwritable });
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("damaged", parsed.damaged))).toMatchObject({ actions: parsed.damaged });
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("newer", parsed.newer))).toMatchObject({ actions: parsed.newer });
+		expect(dataDirectoryRecoveryStatusSchema.parse(statusFor("first_use", parsed.firstUse))).toMatchObject({ actions: parsed.firstUse });
+		for (const [state, actions] of Object.entries(parsed)) {
+			expect(dataDirectoryRecoveryStatusSchema.safeParse({ ...statusFor(state, [...actions, "start_fresh"]) }).success).toBe(false);
+		}
+	});
+
+	test("the damaged and newer states carry only the settings file — the boot never resolved a root", () => {
+		const damaged: DataDirectoryRecoveryStatus = { state: "settings_damaged", settingsFile: `${DRIVE}/s.json`, actions: ["find_folder"] };
+		expect(dataDirectoryRecoveryStatusSchema.parse(damaged)).toEqual(damaged);
+		expect(dataDirectoryRecoveryStatusSchema.safeParse({ ...damaged, dataDir: ACTIVE_ROOT }).success).toBe(false);
+	});
+
+	test("first_use carries the choice's facts — the detected library, the portable target, the sizes", () => {
+		const firstUse: DataDirectoryRecoveryStatus = {
+			state: "first_use",
+			legacyDataDir: ACTIVE_ROOT,
+			portableDataDir: `${DRIVE}/portable/data`,
+			settingsFile: `${DRIVE}/s.json`,
+			library: {
+				chatCount: 214,
+				characterCount: 38,
+				lastActivityAt: "2026-12-20T00:00:00.000Z",
+				version: null,
+				schemaOlder: false,
+				libraryToken: null,
+			},
+			requiredBytes: 80_000_000,
+			actions: ["copy_here", "connect_in_place", "start_fresh"],
+		};
+		expect(dataDirectoryRecoveryStatusSchema.parse(firstUse)).toEqual(firstUse);
+		expect(dataDirectoryRecoveryStatusSchema.safeParse({ ...firstUse, requiredBytes: -1 }).success).toBe(false);
+	});
+});
+
+describe("recovery action request and answer", () => {
+	test("the request names the action and the confirmation flag, nothing else", () => {
+		expect(dataDirectoryRecoveryActionRequestSchema.parse({ action: "retry", confirm: false })).toEqual({ action: "retry", confirm: false });
+		expect(dataDirectoryRecoveryActionRequestSchema.safeParse({ action: "start_over", confirm: false, path: CHOSEN }).success).toBe(false);
+		expect(dataDirectoryRecoveryActionRequestSchema.safeParse({ action: "borrow", confirm: true }).success).toBe(false);
+	});
+
+	test("the two-step actions are exactly start_over and open_this_folder — the corrections' confirmations", () => {
+		expect([...DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS].sort()).toEqual(["open_this_folder", "start_over"]);
+	});
+
+	test("accepted answers carry the operation id when an operation starts, and the restart fact", () => {
+		const copyHere = { status: "accepted", action: "copy_here", operationId: OPERATION_ID, restartRequired: true } as const;
+		const retry = { status: "accepted", action: "retry", operationId: null, restartRequired: false } as const;
+		expect(dataDirectoryRecoveryActionAnswerSchema.parse(copyHere)).toEqual(copyHere);
+		expect(dataDirectoryRecoveryActionAnswerSchema.parse(retry)).toEqual(retry);
+	});
+
+	test("a cancelled chooser answers no_selection — no work was done; a refused answer uses the shared vocabulary", () => {
+		expect(dataDirectoryRecoveryActionAnswerSchema.parse({ status: "no_selection" })).toEqual({ status: "no_selection" });
+		const refused = { status: "refused", refusal: { code: "insufficient_space", requiredBytes: 80_000_000 } } as const;
+		expect(dataDirectoryRecoveryActionAnswerSchema.parse(refused)).toEqual(refused);
+		const confirmedRequired = { status: "refused", refusal: { code: "confirmation_required" } } as const;
+		expect(dataDirectoryRecoveryActionAnswerSchema.parse(confirmedRequired)).toEqual(confirmedRequired);
 	});
 });
