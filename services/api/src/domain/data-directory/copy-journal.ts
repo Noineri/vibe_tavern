@@ -46,7 +46,10 @@
  * The phases are the operation's own boundaries — each records what has
  * already become durable, so an interruption at ANY boundary leaves a
  * journal the recovery (DS-8's resume; a manual retry) can read and act
- * on: `claimed` (the reservation holds, nothing copied), `rechecked`
+ * on: `claimed` (the reservation holds, nothing copied), `program-staged`
+ * (a portable composition's first movement answered — the verified
+ * program is in staging, DS-10's boundary, never the copy operation's
+ * own), `rechecked`
  * (the identities and the room answered), `snapshotted` (the DB snapshot
  * is in staging), `streamed` (every walked file is in staging),
  * `verified` (counts, sizes and digests answered), `publishing` (the
@@ -79,9 +82,14 @@ export const COPY_STAGING_DIR_NAME = "staging";
 export const COPY_JOURNAL_FILENAME = "journal.json";
 
 /** The boundaries a copy operation persists — see the module header for
- *  what each phase says has become durable. */
+ *  what each phase says has become durable. `program-staged` is the
+ *  portable composition's own boundary (DS-10 part 1,
+ *  portable-package.ts): its staging holds the verified program; the
+ *  copy operation itself never records it, and it is not a published
+ *  phase. */
 export type CopyOperationPhase =
 	| "claimed"
+	| "program-staged"
 	| "rechecked"
 	| "snapshotted"
 	| "streamed"
@@ -154,6 +162,11 @@ export type CopyJournalRead =
 
 const PHASES: readonly CopyOperationPhase[] = [
 	"claimed",
+	// The portable composition's boundary (DS-10): the copy operation's
+	// own sequence never crosses it; the parse list owns every phase this
+	// build can read, so the composition's journals validate like the
+	// copy's.
+	"program-staged",
 	"rechecked",
 	"snapshotted",
 	"streamed",

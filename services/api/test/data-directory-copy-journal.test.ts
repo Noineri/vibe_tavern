@@ -18,6 +18,7 @@ import {
 	copyOperationDir,
 	copyOperationPaths,
 	COPY_OPERATION_DIR_PREFIX,
+	isPublishedCopyPhase,
 	parseCopyJournal,
 	readCopyJournal,
 	recordCopyPhase,
@@ -234,6 +235,24 @@ describe("the read's discipline — the disk's truth, never a throw", () => {
 			if (parsed.ok) throw new Error(`${name}: expected a rejection`);
 			expect(parsed.reason, name).toBe("malformed");
 		}
+	});
+
+	it("parses the portable composition's own phase — and it is not a published one", () => {
+		// `program-staged` is DS-10 part 1's boundary (portable-package.ts
+		// records it after the staged program verifies); the parse list owns
+		// every phase this build can read, and the publication boundary
+		// does not move for it.
+		const parsed = parseCopyJournal({
+			formatVersion: 1,
+			operationId: OPERATION_A,
+			target: join(tmpdir(), "vt-ds7-journal-phase-anchor"),
+			claimedAt: "2026-12-26T00:00:00Z",
+			pid: 1,
+			phase: "program-staged",
+		});
+		if (!parsed.ok) throw new Error(`expected a parse; got ${JSON.stringify(parsed)}`);
+		expect(parsed.journal.phase).toBe("program-staged");
+		expect(isPublishedCopyPhase("program-staged")).toBe(false);
 	});
 
 	it("reads back every optional boundary fact it wrote", async () => {
