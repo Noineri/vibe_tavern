@@ -19,7 +19,10 @@
  *     verification and the rename into the target — the composition's
  *     completion, with the source's invariants (the source stays on its
  *     current library with no pending switch, whatever channel created the
- *     copy).
+ *     copy) and the published answer's own facts: the launch location and
+ *     the independent-copy explanation's stable codes (the plan's line
+ *     117), each standing for one owner-agreed sentence in wave 4's
+ *     ui-texts.json.
  * The claim and the journal therefore STAY HELD between movements: a
  * movement that answers `staged` has released nothing — the operation
  * directory beside the target is the composition's durable state, and the
@@ -462,6 +465,25 @@ export interface PortablePublicationRefused {
 	readonly path?: string;
 }
 
+/** The independent-copy explanation's stable fact codes — the plan's line
+ *  117 ("finish with the launch location and independent-copy
+ *  explanation") over its constraint ("explain that the copy contains
+ *  private chats and API keys and that subsequent edits are independent").
+ *  Each code stands for ONE sentence the owner agreed — wave 4's
+ *  ui-texts.json composes them; the answer carries the codes, never the
+ *  sentences (the family's discipline: facts and stable codes, wave 4 owns
+ *  every text). */
+export const PORTABLE_COPY_EXPLANATION_FACTS = [
+	/** The package holds the library's private chats and API keys in plain
+	 *  form — ui-texts.json's settings_data_portable_private sentence. */
+	"contains_private_chats_and_api_keys",
+	/** Subsequent edits diverge: the package's library and the source's
+	 *  never sync, and the source's own record never moved —
+	 *  settings_data_portable_independent. */
+	"subsequent_edits_independent",
+] as const;
+export type PortableCopyExplanationFact = (typeof PORTABLE_COPY_EXPLANATION_FACTS)[number];
+
 export interface PortablePackagePublished {
 	readonly status: "published";
 	/** The launch location — the package directory the copy stands at (the
@@ -479,6 +501,11 @@ export interface PortablePackagePublished {
 	readonly identity: LibraryIdentity;
 	/** ISO-8601 UTC instant of the publication. */
 	readonly publishedAt: string;
+	/** The independent-copy explanation's fact codes — the plan's line 117:
+	 *  the finish explains the copy beside the launch location above. Each
+	 *  code stands for one owner-agreed sentence (wave 4's ui-texts.json);
+	 *  the answer never carries the sentence itself. */
+	readonly explanation: ReadonlyArray<PortableCopyExplanationFact>;
 }
 
 export type PortablePublicationResult = PortablePackagePublished | PortablePublicationRefused;
@@ -539,7 +566,10 @@ function requireDataStaged(read: CopyJournalRead, operationId: string): { readon
  * `data-staged` boundary (the composition's durable state — the retry
  * re-enters cleanly, the family's discipline), so the durable `publishing`
  * intent is recorded only when the rename is genuinely about to run; the
- * `published` answer releases the operation directory whole. The source is
+ * `published` answer releases the operation directory whole and finishes
+ * with the launch location and the independent-copy explanation's fact
+ * codes (the plan's line 117) — every code stands for one owner-agreed
+ * sentence in wave 4's ui-texts.json, never a sentence here. The source is
  * never touched — the composition is not a switch, and the source's record
  * and library stand exactly as the earlier movements left them.
  */
@@ -660,7 +690,7 @@ export async function publishPortablePackage(input: PortablePublicationInput): P
 		});
 		log(`[portable] published the package to ${target}`);
 
-		return { status: "published", target, dataDir: join(target, "data"), programName: WINDOWS_EXECUTABLE_NAME, identity, publishedAt };
+		return { status: "published", target, dataDir: join(target, "data"), programName: WINDOWS_EXECUTABLE_NAME, identity, publishedAt, explanation: PORTABLE_COPY_EXPLANATION_FACTS };
 	} finally {
 		// The slot is the process's, never the composition's durable state:
 		// refusal and answer alike release it; the journal stands exactly as

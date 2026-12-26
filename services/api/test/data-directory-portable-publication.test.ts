@@ -15,16 +15,21 @@
  * Pins the plan's line and the ask's two: WHAT LANDS (the whole staged
  * tree renamed into the target — the distribution, the package's own data
  * and its own selection record; the answer finishes with the launch
- * location's facts — the target path, the program name — for wave 4's
- * agreed sentences; the operation directory released behind the published
- * package), A FAILED VERIFICATION LEAVES NOTHING PUBLISHED (each half's
+ * location's facts — the target path, the program name — and the
+ * independent-copy explanation's stable fact codes, each standing for one
+ * owner-agreed sentence in wave 4's ui-texts.json, never the sentence
+ * itself; the operation directory released behind the published package),
+ * A FAILED VERIFICATION LEAVES NOTHING PUBLISHED (each half's
  * failure — the program against the staging's own manifest, the snapshot
  * against the journal's recorded digest, the selection read back — refuses
  * with the target path absent and the journal kept at its `data-staged`
- * boundary for the retry), and WHAT IS REFUSED (the occupied target —
+ * boundary for the retry), WHAT IS REFUSED (the occupied target —
  * foreign contents never replaced, the retry after it is cleared
  * publishes; the entry guard's every state; the coordination's
- * boundaries).
+ * boundaries), and THE SOURCE STAYS (its own record byte-unchanged
+ * through the whole composition — the plan's line 116: the source stays
+ * on its current library with no pending switch, also when the new copy
+ * is created by a ZIP installation already using an external path).
  *
  * The program fixture is the part-1 test's own shape, verbatim, and the
  * source library is the data movement test's plantSource shape, verbatim
@@ -60,7 +65,7 @@ import {
 	writeWindowsPayloadManifest,
 } from "../src/domain/data-directory/windows-payload-manifest.js";
 import { beginRestorePreparation, __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
-import { readLocationSelection } from "../src/server/data-directory/selection-store.js";
+import { confirmInitialSelection, identityForLibraryToken, readLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
 import { ZIP_SETTINGS_FILENAME } from "../src/server/data-directory/location-policy.js";
 
@@ -231,6 +236,13 @@ describe("the publication — the composed package verified whole, then renamed"
 		expect(published.programName).toBe(WINDOWS_EXECUTABLE_NAME);
 		expect(published.identity.libraryToken).toBe(SOURCE_TOKEN);
 		expect(Number.isNaN(Date.parse(published.publishedAt))).toBe(false);
+		// The answer finishes with the independent-copy explanation's fact
+		// codes (the plan's line 117) — each code stands for one sentence the
+		// owner agreed, wave 4's ui-texts.json: the private material
+		// (settings_data_portable_private) and the independence of
+		// subsequent edits (settings_data_portable_independent). The answer
+		// carries the codes, never the sentences.
+		expect([...published.explanation]).toEqual(["contains_private_chats_and_api_keys", "subsequent_edits_independent"]);
 		// The target holds the whole composed package: the distribution, the
 		// package's own data and its own selection record.
 		expect((await readdir(world.target)).sort()).toEqual(
@@ -331,6 +343,34 @@ describe("the publication — the composed package verified whole, then renamed"
 
 		expect(published.status).toBe("published");
 		expect(await pathExists(join(world.target, WINDOWS_EXECUTABLE_NAME))).toBe(true);
+	});
+
+	it("the source's own record is byte-unchanged through the whole composition — also when it names an external path", async () => {
+		const world = await freshCompositionWorld();
+		// A ZIP installation already using an EXTERNAL path: its record
+		// lives at its own settings location and names a library outside
+		// the program folder (the data movement's pin, verbatim — here the
+		// composition runs past it, through the publication, to the copy's
+		// completion).
+		const sourceSettings = join(world.root, "source-settings", "location.json");
+		const externalLibrary = join(world.root, "external-library");
+		await confirmInitialSelection(sourceSettings, {
+			activeLocation: externalLibrary,
+			activeIdentity: identityForLibraryToken(SOURCE_TOKEN),
+		});
+		const before = await Bun.file(sourceSettings).text();
+
+		await stageProgramThenData(world);
+		await publishPortablePackage(publishInputFor(world.target));
+
+		// The source stays on its current library with no pending switch
+		// (the plan's line 116): the record still names the external path,
+		// byte-unchanged, and no pending choice was staged into it.
+		expect(await Bun.file(sourceSettings).text()).toBe(before);
+		const read = await readLocationSelection(sourceSettings);
+		if (read.status !== "ok") throw new Error(`expected the source's record to read ok; got ${JSON.stringify(read)}`);
+		expect(read.record.activeLocation).toBe(externalLibrary);
+		expect(read.record.pendingChoice).toBeNull();
 	});
 });
 
