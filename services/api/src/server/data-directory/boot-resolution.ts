@@ -140,7 +140,19 @@ export interface ResolvedBootDataRoot {
 	 *  applies. Carries the settings file the record lives in (the
 	 *  re-confirm's write target) and the identity the active location was
 	 *  last confirmed under (the token the comparison reads). */
-	readonly activeLocation: { readonly settingsFile: string; readonly activeIdentity: LibraryIdentity } | undefined;
+	readonly activeLocation: BootActiveLocation | undefined;
+}
+
+/** A resolved boot's established record facts — DS-8's identity-pass input
+ *  (startup-data-location.ts reads it; the entry points thread it from the
+ *  resolution into the runtime config). */
+export interface BootActiveLocation {
+	/** The settings file the operative record lives in — the re-confirm's
+	 *  write target after a restore. */
+	readonly settingsFile: string;
+	/** The identity the active location was last confirmed under — the token
+	 *  the comparison reads against the library's stamp. */
+	readonly activeIdentity: LibraryIdentity;
 }
 
 /** The explicit first-use choice the machine never makes: an existing local

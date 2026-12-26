@@ -36,6 +36,7 @@ import {
 	newSelectionRecord,
 	parseLocationSelection,
 	readLocationSelection,
+	reconfirmActiveIdentity,
 	selectionTempPath,
 	stagePendingChoice,
 	writeLocationSelection,
@@ -577,5 +578,68 @@ describe("cancelPendingChoice — removing a pending is also operation-scoped", 
 		const { root, settingsFile } = await freshSettings();
 		await writeLocationSelection(settingsFile, anInitializedRecord(root));
 		expectRefusal(await refusalOf(() => cancelPendingChoice(settingsFile, OPERATION_1)), "Conflict", "no_pending_choice");
+	});
+});
+
+describe("reconfirmActiveIdentity — the restore path's re-confirmation (DS-8)", () => {
+	it("re-confirms the record's OWN active location with the caller's verified identity — everything else in the record untouched", async () => {
+		const { root, settingsFile } = await freshSettings();
+		await writeLocationSelection(settingsFile, anInitializedRecord(root));
+		await stagePendingChoice(settingsFile, { location: join(root, "elsewhere"), operationId: OPERATION_1 });
+		const before = recordOf(await readLocationSelection(settingsFile));
+
+		const reconfirmed = await reconfirmActiveIdentity(settingsFile, {
+			activeLocation: join(root, "library"),
+			activeIdentity: { libraryToken: TOKEN_B, confirmedAt: CONFIRMED_AT },
+		});
+
+		expect(reconfirmed.activeLocation).toBe(join(root, "library"));
+		expect(reconfirmed.activeIdentity.libraryToken).toBe(TOKEN_B);
+		expect(reconfirmed.pendingChoice?.operationId).toBe(OPERATION_1);
+		expect(reconfirmed.previousWorkingLocation).toBe(before.previousWorkingLocation);
+		expect(reconfirmed.completedInitialization).toBe(true);
+	});
+
+	it("the location must be the record's own active one — a mismatch is a named refusal, the record keeps its bytes", async () => {
+		const { root, settingsFile } = await freshSettings();
+		await writeLocationSelection(settingsFile, anInitializedRecord(root));
+		const before = await Bun.file(settingsFile).text();
+
+		const error = await refusalOf(() =>
+			reconfirmActiveIdentity(settingsFile, {
+				activeLocation: join(root, "another-library"),
+				activeIdentity: { libraryToken: TOKEN_B, confirmedAt: CONFIRMED_AT },
+			}),
+		);
+
+		expectRefusal(error, "Conflict", "active_location_mismatch");
+		expect(await Bun.file(settingsFile).text()).toBe(before);
+	});
+
+	it("requires a readable record — missing and rejected both refuse, never overwritten", async () => {
+		const missing = await freshSettings();
+		expectRefusal(
+			await refusalOf(() =>
+				reconfirmActiveIdentity(missing.settingsFile, {
+					activeLocation: join(missing.root, "library"),
+					activeIdentity: { libraryToken: TOKEN_A, confirmedAt: CONFIRMED_AT },
+				}),
+			),
+			"Conflict",
+			"missing_record",
+		);
+
+		const rejected = await freshSettings();
+		await writeRawSettings(rejected.settingsFile, "{ corrupt");
+		expectRefusal(
+			await refusalOf(() =>
+				reconfirmActiveIdentity(rejected.settingsFile, {
+					activeLocation: join(rejected.root, "library"),
+					activeIdentity: { libraryToken: TOKEN_A, confirmedAt: CONFIRMED_AT },
+				}),
+			),
+			"Conflict",
+			"record_rejected",
+		);
 	});
 });

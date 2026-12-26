@@ -81,7 +81,12 @@ import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
-import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestoreLeftoverSweep, scheduleStagingSweep, scheduleStartupBackfills, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
+import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestoreLeftoverSweep, scheduleStagingSweep, scheduleStartupBackfills } from "./startup-maintenance.js";
+// The data location's preparation — the availability probe, the data-dir
+// creation, the pending-restore swap and DS-8's boot identity pass,
+// extracted when the pass joined the start sequence (the 800-line cap's
+// one remedy: extraction, never compression).
+import { prepareBootDataLocation } from "./startup-data-location.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
 import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
@@ -119,68 +124,55 @@ import { runStartupFileChecks } from "./startup-checks.js";
 // The awaited one-time data migrations and seeds — extracted at SU-12/A1
 // (see startup-data-migrations.ts).
 import { runOneTimeDataMigrations } from "./startup-data-migrations.js";
-
-/** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
-export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
-/** Owner ruling 2026-12-18: a manual warm takes its route from the local catalogue within its validity
- * period — no catalogue request before every click; the term is the one the local model catalogue already has. */
-export const OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS = 24 * 60 * 60 * 1000;
-/** Same keepalive cadence as the source agent-run events transport. */
-export const MODEL_ORACLE_HEARTBEAT_MS = 15_000;
-
-/**
- * Everything needed to build the live Hono application: data dirs, startup
- * file checks, stores, seed, tokenizers, domain services, feature registry.
- * Shared by the network-facing servers (prod/standalone, which wrap it in
- * `startServerRuntime`'s bind-first bootstrap) and the web dev server, which
- * mounts the returned app in-process next to the HMR frontend.
- */
-export interface RuntimeAppConfig {
-	readonly mode: "prod" | "standalone" | "dev";
-	readonly siwcHeadlessPort?: number;
-	readonly rootDir?: string;
-	readonly dataDir: string;
-	readonly assetsDir: string;
-	/** Built frontend directory to serve. Omit for API-only mode (dev server,
-	 *  `prod-server --api-only`) — the web-bundle startup checks are skipped. */
-	readonly staticDir?: string;
-	readonly logsDir?: string;
-	readonly extraDataDirs?: readonly string[];
-	/** Frontend files baked into the standalone binary, keyed by the URL
-	 *  pathname each answers. When non-empty, the SPA is served from the binary
-	 *  itself; no on-disk web/ folder is required. Sourced from
-	 *  embedded-web-assets.ts. */
-	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
-	/** Progress reporter for a start that goes wrong: how far the attempt got
-	 *  (storage update state, store opened). The catch in startServerRuntime
-	 *  and the dev server turn the collected events into the recovery state. */
-	readonly onStartupProgress?: StartupProgress;
-}
-
-export interface ServerRuntimeConfig {
-	readonly mode: "prod" | "standalone";
-	readonly rootDir?: string;
-	readonly dataDir: string;
-	readonly assetsDir: string;
-	readonly staticDir: string;
-	readonly staticEnabled: boolean;
-	readonly host: string;
-	readonly port: number;
-	readonly logsDir?: string;
-	readonly extraDataDirs?: readonly string[];
-	readonly checkPortBeforeListen?: boolean;
-	readonly shutdownSignals?: readonly NodeJS.Signals[];
-	readonly missingFrontendMessage: string;
-	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
-}
+// The configuration surface — extracted at DS-8 when the identity pass's
+// wiring pushed this file past its 800-line cap (see
+// server-runtime-config.ts). Re-exported so every importer keeps its path.
+import {
+	MODEL_CATALOG_FRESHNESS_MS,
+	MODEL_ORACLE_HEARTBEAT_MS,
+	OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
+	type RuntimeAppConfig,
+	type ServerRuntimeConfig,
+} from "./server-runtime-config.js";
+export {
+	MODEL_CATALOG_FRESHNESS_MS,
+	MODEL_ORACLE_HEARTBEAT_MS,
+	OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
+	type RuntimeAppConfig,
+	type ServerRuntimeConfig,
+} from "./server-runtime-config.js";
 
 export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> {
 	const tag = `[${config.mode}]`;
 
-	// The ONE store-paths derivation for this start attempt (DS-4 of the data-directory switch plan): the entry point resolved the data root before this process's first mkdir, and every consumer below — the pending-restore swap, the reconcile gate, the store open itself, the automatic backup — reads the same dbPath from this one derivation, so no consumer can re-derive a different database than its siblings.
+	// The ONE store-paths derivation for this start attempt (DS-4 of the data-directory switch plan): the entry point resolved the data root before this process's first mkdir, and every consumer below — the location preparation, the reconcile gate, the store open itself, the automatic backup — reads the same dbPath from this one derivation, so no consumer can re-derive a different database than its siblings.
 	const storePaths = resolveRuntimeStorePaths(config.dataDir);
 
-	await mkdir(config.dataDir, { recursive: true });
+	// DS-8: the data location's preparation — the availability probe, the
+	// data-dir creation, the pending-restore swap and the identity pass /
+	// restore re-confirm, ONE awaited call before anything else of the data
+	// location is made (startup-data-location.ts, extracted with the swap
+	// when the identity pass joined). BR-6's contract stands verbatim inside
+	// it: the swap completes (or rolls back) before the store opens, every
+	// outcome is recorded, an outcome leaving a LIVE marker refuses the start
+	// (RV-3, AD-033), and the `pending-restore` event reaches the recovery
+	// screen through the collected events — including on the refusal path.
+	// A confirmed location that is not available, holds a different library
+	// or cannot be written refuses HERE, through the named StartupRefusedError
+	// the catch turns into the recovery app — no directory is re-created, no
+	// blank database is opened.
+	await prepareBootDataLocation({
+		dataDir: config.dataDir,
+		dbPath: storePaths.dbPath,
+		activeLocation: config.activeLocation,
+		applyPendingRestore,
+		readLiveRestoreMarker,
+		reportProgress: (event) => config.onStartupProgress?.(event),
+	});
+
+	// The derived directories and the static file checks run after the
+	// preparation: a restore that just swapped the data dir in replaces them
+	// wholesale, so their mkdirs and probes describe the post-swap state.
 	await mkdir(config.assetsDir, { recursive: true });
 	for (const dir of config.extraDataDirs ?? []) {
 		await mkdir(dir, { recursive: true });
@@ -196,27 +188,6 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		dataDir: config.dataDir,
 		staticDir: config.staticDir,
 		embeddedWebFiles: config.embeddedWebFiles,
-	});
-
-	// DATA_BACKUP_RESTORE_PLAN BR-6: a pending replace restore swaps the DB and
-	// the included data paths BEFORE any connection to the old database exists
-	// — and before the readiness-gated staging sweep, which spares what a live
-	// marker names (RV-3), runs after readiness. Unlike the fire-and-forget
-	// passes after readiness, this call
-	// is AWAITED: the swap must complete (or roll back to the restore point)
-	// before the store opens, or the boot could open the old database mid-swap.
-	// The hook never throws into the boot sequence — every outcome is recorded
-	// and logged inside it; the wrapper's belt catches whatever could remain, and an outcome leaving a LIVE marker refuses the start (RV-3, AD-033).
-	// SU-12/A1: the WRAPPER reports the `pending-restore` progress event (the
-	// `pending-restore` event reaches the recovery screen through the
-	// collected events) — including on the refusal path, before the throw,
-	// so a refusal after a failed swap never says the data was untouched.
-	await swapPendingRestoreBeforeStore({
-		dataDir: config.dataDir,
-		dbPath: storePaths.dbPath,
-		applyPendingRestore,
-		readLiveRestoreMarker,
-		reportProgress: (event) => config.onStartupProgress?.(event),
 	});
 
 	// DATA_BACKUP_RESTORE_PLAN CF-2: the restore extraction's leftovers — the
@@ -755,6 +726,7 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 				logsDir: config.logsDir,
 				extraDataDirs: config.extraDataDirs,
 				embeddedWebFiles: config.embeddedWebFiles,
+				activeLocation: config.activeLocation,
 				onStartupProgress: collectStartupProgress,
 			});
 

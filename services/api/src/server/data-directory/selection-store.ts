@@ -622,3 +622,34 @@ export async function cancelPendingChoice(
 	await writeLocationSelection(settingsFile, cancelled);
 	return cancelled;
 }
+
+/**
+ * Re-confirm the ACTIVE location's identity from the library that stands
+ * there now (DS-8's restore path): a restore applied at this boot lands the
+ * archive's stamp, and the record's identity is re-confirmed from the
+ * restored library instead of refusing it as a changed volume at the next
+ * check. The identity is the CALLER's verified fact (read from the restored
+ * library's stamp by the confirming contract — reused where readable,
+ * minted and stamped only where the library has none); the location must be
+ * the record's own active one (the boot re-confirms the location it opens,
+ * never a wiring mismatch silently), and a rejected record is never
+ * overwritten (the recovery UI owns the repair).
+ */
+export async function reconfirmActiveIdentity(
+	settingsFile: string,
+	input: { activeLocation: string; activeIdentity: LibraryIdentity },
+): Promise<LocationSelectionRecord> {
+	assertSettingsFile(settingsFile);
+	const location = normalizedLocation(input.activeLocation, "activeLocation");
+	const current = await readForTransition(settingsFile, "re-confirming the active location's identity");
+	if (current.activeLocation !== location) {
+		throw conflict("the record's active location is not the location being re-confirmed", {
+			reason: "active_location_mismatch",
+			recordedActiveLocation: current.activeLocation,
+			reconfirmingLocation: location,
+		});
+	}
+	const reconfirmed: LocationSelectionRecord = { ...current, activeIdentity: input.activeIdentity };
+	await writeLocationSelection(settingsFile, reconfirmed);
+	return reconfirmed;
+}

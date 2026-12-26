@@ -680,6 +680,10 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 		const source = await readSource(join(SOURCE_ROOT, "server", "server-runtime.ts"));
 		expect(source).toContain("const storePaths = resolveRuntimeStorePaths(config.dataDir);");
 		const consumers = source.match(/dbPath: storePaths\.dbPath,/g) ?? [];
+		// Still three since DS-8: the location preparation
+		// (startup-data-location's call site) REPLACED the pending-restore
+		// swap's slot as a reader when the swap moved into it — the census
+		// did not grow, and no consumer re-derives the seam.
 		expect(consumers.length).toBe(3);
 		// No consumer re-derives the seam inline anymore.
 		expect(source).not.toContain("dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath");
