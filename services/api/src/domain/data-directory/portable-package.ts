@@ -74,9 +74,10 @@
  * the source's writers and never holds the write-refusing middleware: its
  * library half is a consistent snapshot (part 2), not a drained moment.
  * The reverse direction — a library copy operation refusing to start
- * beside an active composition — is the composition frame's completion
- * (parts 2–3 wire the frame whole, when the drain the data half needs
- * joins the same admission); the process guard here is this module's own
+ * beside an active composition — is wired with the frame whole: the
+ * process slot lives in its own leaf (portable-composition-guard.ts) that
+ * both directions read, so no module cycle closes (the copy operation
+ * imports this module); the process guard here is this module's own
  * movements' one-at-a-time, plus the journal that holds the target
  * against every other holder.
  *
@@ -96,6 +97,7 @@ import { assertStagingRoom, STAGING_SPACE_MARGIN_BYTES, type StatFreeBytes } fro
 import { COPY_IN_PROGRESS, getActiveCopyOperation } from "./copy-operation.js";
 import { checkStagedDatabase } from "./copy-db-check.js";
 import { digestFile, streamFileToFile } from "./copy-stream.js";
+import { beginPortableCompositionMovement, endPortableCompositionMovement, getActivePortableComposition } from "./portable-composition-guard.js";
 import {
 	claimCopyOperation,
 	copyOperationPaths,
@@ -126,44 +128,16 @@ import {
 
 // ─── The process's one composition movement at a time ────────────────────────
 
-interface ActivePortableComposition {
-	readonly operationId: string;
-	readonly target: string;
-}
-
-let activeComposition: ActivePortableComposition | null = null;
-
-/** What the frame's later movements read: the running movement's operation
- *  and target, or null when none is active. The composition frame's
- *  completion (parts 2–3) is what makes this answer visible to the copy
- *  operation's own admission — see the module header's coordination note. */
-export function getActivePortableComposition(): { readonly operationId: string; readonly target: string } | null {
-	return activeComposition === null ? null : { operationId: activeComposition.operationId, target: activeComposition.target };
-}
-
-/** Test seam — the guard is process-global on purpose, so every test file
- *  that runs a movement resets it in `afterAll` (the copy operation's own
- *  discipline). */
-export function __resetPortableCompositionForTests(): void {
-	activeComposition = null;
-}
-
-/** The frame's later movements (portable-package-data.ts, then the
- *  publication) claim the SAME process slot through this pair — ONE
- *  composition at a time in the process across every movement, never a
- *  second guard beside this module's own. The admission check and the
- *  claim are the caller's own same-tick block (no await between them),
- *  exactly the way this module's movement does it. */
-export function beginPortableCompositionMovement(operationId: string, target: string): void {
-	activeComposition = { operationId, target };
-}
-
-/** Release the slot — the movement's finally tail, refusal and answer
- *  alike; the composition's durable state is the held journal, never the
- *  process. */
-export function endPortableCompositionMovement(): void {
-	activeComposition = null;
-}
+// The slot itself lives in its own leaf (portable-composition-guard.ts)
+// since the reverse direction joined: copy-operation.ts reads it without a
+// module cycle. Re-exported here so the family's consumers keep their one
+// import site — the leaf is the ONE home, never a second derivation.
+export {
+	beginPortableCompositionMovement,
+	endPortableCompositionMovement,
+	getActivePortableComposition,
+	__resetPortableCompositionForTests,
+} from "./portable-composition-guard.js";
 
 // ─── The input and the result ────────────────────────────────────────────────
 
@@ -295,8 +269,9 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 	// ── 1. The admission — one synchronous block, the copy operation's own
 	// discipline: no await between the check and the set, so a second
 	// movement in the same tick deterministically finds the first.
-	if (activeComposition !== null) {
-		return refused(COPY_IN_PROGRESS, `a portable composition movement is already running in this process (operation ${activeComposition.operationId})`);
+	const runningComposition = getActivePortableComposition();
+	if (runningComposition !== null) {
+		return refused(COPY_IN_PROGRESS, `a portable composition movement is already running in this process (operation ${runningComposition.operationId})`);
 	}
 	const runningCopy = getActiveCopyOperation();
 	if (runningCopy !== null) {
@@ -309,8 +284,8 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 	if (input.updateInFlight?.() === true) {
 		return refused("update_in_progress", "a self-update is in flight — the executable this movement stages is the updater's swap target");
 	}
-	activeComposition = { operationId: input.operationId, target };
 	const operationId = input.operationId;
+	beginPortableCompositionMovement(operationId, target);
 	const log = input.log ?? (() => {});
 
 	/** Set only by a FRESH claim — the cleanup tail releases this run's own
@@ -431,7 +406,7 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 				});
 			}
 		}
-		activeComposition = null;
+		endPortableCompositionMovement();
 	}
 }
 

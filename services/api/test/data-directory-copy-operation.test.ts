@@ -35,6 +35,7 @@ import {
 	type CopyOperationResult,
 } from "../src/domain/data-directory/copy-operation.js";
 import { copyOperationPaths, claimCopyOperation, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
+import { beginPortableCompositionMovement, endPortableCompositionMovement } from "../src/domain/data-directory/portable-composition-guard.js";
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
 import { confirmInitialSelection, identityForLibraryToken, mintLibraryIdentity, newSelectionRecord, readLocationSelection, writeLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
@@ -393,6 +394,28 @@ describe("the coordination — nothing starts beside the exclusive boundary", ()
 		const firstResult = await first;
 		expect(firstResult.status).toBe("published");
 		expect(getActiveCopyOperation()).toBeNull();
+	});
+
+	it("refuses while a portable composition movement runs — the reverse direction, the composition's half", async () => {
+		const world = await freshWorld();
+		await confirmSourceRecord(world);
+		// The composition's process slot, held the way its own movements hold
+		// it (the exported pair every movement claims through, same-tick):
+		// the copy never starts beside an active composition — the frame's
+		// other direction, the composition's movements refusing beside a
+		// running copy being their own family's pins.
+		beginPortableCompositionMovement(OPERATION, join(world.root, "AnotherPackage"));
+		try {
+			const refused = refusedOf(await runCopyOperation(inputFor(world)));
+			expect(refused.reason).toBe(COPY_IN_PROGRESS);
+			expect(refused.detail).toContain("portable composition");
+		} finally {
+			endPortableCompositionMovement();
+		}
+		// The boundary is the slot alone: with it clear the same copy
+		// proceeds, nothing durable was touched by the refusal.
+		const result = publishedOf(await runCopyOperation(inputFor(world)));
+		expect(result.status).toBe("published");
 	});
 
 	it("the restore staging gate refuses while a copy runs — the same boundary, the restore's half", async () => {

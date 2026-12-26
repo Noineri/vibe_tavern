@@ -9,8 +9,13 @@
  * operation refuses to start beside the backup plan's exclusive boundary
  * (the restore hold — a staging, a live merge, or a staged restore about
  * to replace the data dir wholesale never races a copy), beside a running
- * self-update (the reader the wiring hands over), and beside ITSELF (the
- * process's one copy at a time); it drains the existing writers (the
+ * self-update (the reader the wiring hands over), beside ITSELF (the
+ * process's one copy at a time), and beside a portable composition
+ * movement (the reverse direction of DS-10's frame — the composition's
+ * own movements refuse beside a running copy through this module's
+ * `getActiveCopyOperation`; the guard's leaf,
+ * portable-composition-guard.ts, is the one slot both directions read, so
+ * no module cycle closes); it drains the existing writers (the
  * server's busy answer, the same registries the live merge waits on) and
  * then HOLDS the consistent view until publication — from the moment the
  * copy is active, the restore-hold middleware refuses every data-changing
@@ -103,6 +108,7 @@ import {
 	releaseCopyOperation,
 	type CopyClaim,
 } from "./copy-journal.js";
+import { getActivePortableComposition } from "./portable-composition-guard.js";
 import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "./target-inspection.js";
 import {
 	identityForLibraryToken,
@@ -365,6 +371,15 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 	// update trigger refuses updates for the operation's whole life.
 	if (active !== null) {
 		return refused(COPY_IN_PROGRESS, `a copy operation is already running in this process (operation ${active.operationId})`);
+	}
+	// The reverse direction of the composition frame (DS-10): a portable
+	// composition's movement — staging or publication — holds the process's
+	// composition slot for its whole life, and a copy beside it would race
+	// the same journals and the same targets. The composition's own
+	// movements refuse beside a running copy symmetrically.
+	const runningComposition = getActivePortableComposition();
+	if (runningComposition !== null) {
+		return refused(COPY_IN_PROGRESS, `a portable composition movement is already running in this process (operation ${runningComposition.operationId})`);
 	}
 	const hold = getRestoreHold();
 	if (hold !== "idle") {
