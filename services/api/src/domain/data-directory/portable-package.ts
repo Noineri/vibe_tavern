@@ -13,10 +13,13 @@
  *   - part 1 (here): reserve the target, verify the local program, stage
  *     the program, verify the staged program.
  *   - part 2: stage the relative portable selection and the initialized
- *     `data/` (the portable copy's library half) into the same staging.
- *   - part 3: the combined verification and the publication, with the
- *     source's invariants (the source stays on its current library with no
- *     pending switch, whatever channel created the copy).
+ *     `data/` (the portable copy's library half) into the same staging
+ *     (portable-package-data.ts).
+ *   - part 3 (the publication, the movement below): the combined
+ *     verification and the rename into the target — the composition's
+ *     completion, with the source's invariants (the source stays on its
+ *     current library with no pending switch, whatever channel created the
+ *     copy).
  * The claim and the journal therefore STAY HELD between movements: a
  * movement that answers `staged` has released nothing — the operation
  * directory beside the target is the composition's durable state, and the
@@ -84,13 +87,15 @@
  * discipline, thrown for the caller to map).
  */
 
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { validation } from "../../shared/errors.js";
+import { renameWithRetry } from "@vibe-tavern/db";
 import { getRestoreHold, type RestoreHoldState } from "../backup/restore-hold.js";
 import { assertStagingRoom, STAGING_SPACE_MARGIN_BYTES, type StatFreeBytes } from "../backup/storage-errors.js";
 import { COPY_IN_PROGRESS, getActiveCopyOperation } from "./copy-operation.js";
-import { streamFileToFile } from "./copy-stream.js";
+import { checkStagedDatabase } from "./copy-db-check.js";
+import { digestFile, streamFileToFile } from "./copy-stream.js";
 import {
 	claimCopyOperation,
 	copyOperationPaths,
@@ -99,12 +104,20 @@ import {
 	recordCopyPhase,
 	releaseCopyOperation,
 	type CopyClaim,
+	type CopyJournal,
+	type CopyJournalRead,
 } from "./copy-journal.js";
 import {
 	verifyWindowsPayloadInventory,
+	WINDOWS_EXECUTABLE_NAME,
 	type WindowsPayloadInventory,
 	type WindowsPayloadRefusal,
 } from "./windows-payload-inventory.js";
+import {
+	readLocationSelection,
+	type LibraryIdentity,
+} from "../../server/data-directory/selection-store.js";
+import { ZIP_SETTINGS_FILENAME } from "../../server/data-directory/location-policy.js";
 import {
 	verifyShippedWindowsPayload,
 	writeWindowsPayloadManifest,
@@ -419,5 +432,265 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 			}
 		}
 		activeComposition = null;
+	}
+}
+
+// ─── The publication (part 3 — the composition's completion) ─────────────────
+
+/** The library database's channel-default name inside the staged tree — the
+ *  same probe literal the data movement and the copy operation hold (a
+ *  literal, not a second path derivation). */
+const LIBRARY_DB_FILENAME = "vibe-tavern.db";
+
+export interface PortablePublicationInput {
+	/** The package directory the composition stages into — the same target
+	 *  the journal names, absolute. */
+	readonly target: string;
+	/** The composition's UUID — part 1 minted it; the journal names it. */
+	readonly operationId: string;
+	/** An update in flight (the orchestrator's status, read the same way the
+	 *  earlier movements read it). Absent = none. */
+	readonly updateInFlight?: () => boolean;
+	readonly log?: (line: string) => void;
+}
+
+/** Why the publication refused — facts and stable reason codes, never a
+ *  sentence (the family's precedent; wave 4 owns every text). */
+export type PortablePublicationRefusalReason =
+	| typeof COPY_IN_PROGRESS
+	| "restore_hold_active"
+	| "update_in_progress"
+	| "target_reserved"
+	| "data_not_staged"
+	| "staged_program_mismatch"
+	| "staged_content_mismatch"
+	| "db_check_failed"
+	| "staged_selection_mismatch"
+	| "target_occupied";
+
+export interface PortablePublicationRefused {
+	readonly status: "refused";
+	readonly reason: PortablePublicationRefusalReason;
+	/** Developer-facing fact line, never interface copy. */
+	readonly detail: string;
+	/** `restore_hold_active` — the hold's state. */
+	readonly holdState?: RestoreHoldState;
+	/** `target_reserved` — the holder's facts. */
+	readonly holderOperationId?: string;
+	readonly holderClaimedAt?: string;
+	readonly holderPid?: number;
+	/** `staged_program_mismatch` — the shipped check's own answer over the
+	 *  staging, manifest and inventory families alike, its codes and
+	 *  offenders exactly as it gave them. */
+	readonly verification?: ShippedProgramRefusal;
+	/** The file-level refusals' offender. */
+	readonly path?: string;
+}
+
+export interface PortablePackagePublished {
+	readonly status: "published";
+	/** The launch location — the package directory the copy stands at (the
+	 *  plan's line: the answer finishes with the launch location; wave 4's
+	 *  agreed sentence composes it with the program name). */
+	readonly target: string;
+	/** The package's own data directory — the record's active location. */
+	readonly dataDir: string;
+	/** The program the user launches — the executable the staged manifest
+	 *  vouched for (the combined verification's own answer ground it). */
+	readonly programName: string;
+	/** The carried library's identity — the staged record's own, read back
+	 *  at the combined verification; the journal's `published` phase records
+	 *  its token. */
+	readonly identity: LibraryIdentity;
+	/** ISO-8601 UTC instant of the publication. */
+	readonly publishedAt: string;
+}
+
+export type PortablePublicationResult = PortablePackagePublished | PortablePublicationRefused;
+
+function refusedPublication(
+	reason: PortablePublicationRefusalReason,
+	detail: string,
+	facts: Omit<PortablePublicationRefused, "status" | "reason" | "detail"> = {},
+): PortablePublicationRefused {
+	return { status: "refused", reason, detail, ...facts };
+}
+
+/** The movement's entry guard: the journal must stand at THIS operation's
+ *  `data-staged` boundary — both staging movements answered, the claim still
+ *  held for the publication. Anything else is named, never guessed: a foreign
+ *  journal is another operation's target; every other state (missing,
+ *  unidentifiable, an earlier or later phase — including a published package
+ *  and the `publishing` window a crash left) is the recovery's, never a
+ *  second publication over material that answered. Carries the journal back
+ *  on success — the recorded digest is the data half's own reference below. */
+function requireDataStaged(read: CopyJournalRead, operationId: string): { readonly journal: CopyJournal } | { readonly refusal: PortablePublicationRefused } {
+	if (read.status === "missing") {
+		return { refusal: refusedPublication("data_not_staged", "the target's journal does not stand — the composition's data movement has not answered for this target") };
+	}
+	if (read.status === "rejected") {
+		return { refusal: refusedPublication("data_not_staged", `a journal exists beside the target but cannot be identified (${read.reason}: ${read.detail}) — the publication never runs over it`) };
+	}
+	if (read.journal.operationId !== operationId) {
+		return {
+			refusal: refusedPublication("target_reserved", `the target is reserved by operation ${read.journal.operationId} (claimed ${read.journal.claimedAt}, pid ${read.journal.pid})`, {
+				holderOperationId: read.journal.operationId,
+				holderClaimedAt: read.journal.claimedAt,
+				holderPid: read.journal.pid,
+			}),
+		};
+	}
+	if (read.journal.phase !== "data-staged") {
+		return {
+			refusal: refusedPublication(
+				"data_not_staged",
+				`the target's journal already stands at phase ${read.journal.phase} for this operation — the resume is the recovery's, never a second publication over material that answered`,
+			),
+		};
+	}
+	return { journal: read.journal };
+}
+
+/**
+ * Publish the composed package — the frame's completion (the plan's line:
+ * "publish the package only after the combined verification succeeds").
+ * The combined verification re-reads the WHOLE staged tree through its own
+ * ground truths, one gate before the rename: the program against the
+ * staging's shipped manifest (the same check another PC runs the package
+ * through), the snapshot against the journal's recorded digest and the DB
+ * health checks, and the selection record read back as the package's own
+ * completed choice. Only then the rename — same volume by construction,
+ * never over foreign contents. Every refusal keeps the journal at its
+ * `data-staged` boundary (the composition's durable state — the retry
+ * re-enters cleanly, the family's discipline), so the durable `publishing`
+ * intent is recorded only when the rename is genuinely about to run; the
+ * `published` answer releases the operation directory whole. The source is
+ * never touched — the composition is not a switch, and the source's record
+ * and library stand exactly as the earlier movements left them.
+ */
+export async function publishPortablePackage(input: PortablePublicationInput): Promise<PortablePublicationResult> {
+	assertAbsolute("target", input.target);
+	const target = resolve(input.target);
+	const operationId = input.operationId;
+
+	// ── 1. The admission — one synchronous block, the family's discipline:
+	// no await between the check and the set, so a second movement in the
+	// same tick deterministically finds the first.
+	const running = getActivePortableComposition();
+	if (running !== null) {
+		return refusedPublication(COPY_IN_PROGRESS, `a portable composition movement is already running in this process (operation ${running.operationId})`);
+	}
+	const runningCopy = getActiveCopyOperation();
+	if (runningCopy !== null) {
+		return refusedPublication(COPY_IN_PROGRESS, `a copy operation is already running in this process (operation ${runningCopy.operationId})`);
+	}
+	const hold = getRestoreHold();
+	if (hold !== "idle") {
+		return refusedPublication("restore_hold_active", `the backup plan's exclusive boundary is active (${hold}) — a publication never starts beside it`, { holdState: hold });
+	}
+	if (input.updateInFlight?.() === true) {
+		return refusedPublication("update_in_progress", "a self-update is in flight — the publication never races the updater's swap");
+	}
+	beginPortableCompositionMovement(operationId, target);
+	const log = input.log ?? (() => {});
+
+	try {
+		// ── 2. The entry guard — the data movement's answered boundary, the
+		// claim part 1 holds for this publication.
+		const journalRead = await readCopyJournal(target);
+		const guard = requireDataStaged(journalRead, operationId);
+		if ("refusal" in guard) return guard.refusal;
+		const journal = guard.journal;
+		const paths = copyOperationPaths(target);
+
+		// ── 3. The combined verification — both halves and the record, one
+		// gate. The program answers the package's own shipped manifest: the
+		// copy checks itself exactly the way another PC will check it, so a
+		// staged file torn after its movement answered never ships.
+		const shippedCheck = await verifyShippedWindowsPayload(paths.staging);
+		if (shippedCheck.kind === "refused") {
+			return refusedPublication("staged_program_mismatch", `the staged program refused its own shipped manifest (${shippedCheck.reason}) — never published`, { verification: shippedCheck });
+		}
+		// The data half: the snapshot answers the journal's recorded digest
+		// (the data movement's own reference), then the same health checks
+		// the family publishes by — the one file the package's boot opens.
+		const stagedDbPath = join(paths.staging, "data", LIBRARY_DB_FILENAME);
+		const snapshotDigest = await digestFile(stagedDbPath).catch(() => null);
+		if (snapshotDigest === null) {
+			return refusedPublication("staged_content_mismatch", "the staged snapshot cannot be read at its staged path", { path: LIBRARY_DB_FILENAME });
+		}
+		if (journal.snapshotSha256 === undefined || snapshotDigest.sha256 !== journal.snapshotSha256) {
+			return refusedPublication("staged_content_mismatch", `the staged snapshot's digest disagrees with the data movement's recorded reference (${snapshotDigest.sha256} staged, ${journal.snapshotSha256 ?? "none"} recorded)`, { path: LIBRARY_DB_FILENAME });
+		}
+		const dbCheck = await checkStagedDatabase(stagedDbPath);
+		if (dbCheck !== null) {
+			return refusedPublication("db_check_failed", dbCheck.detail, { path: LIBRARY_DB_FILENAME });
+		}
+		// The selection half: the package's own record, read back as the
+		// completed choice naming the PUBLISHED package's data directory —
+		// the launch location the carried library opens on.
+		const selectionRead = await readLocationSelection(join(paths.staging, ZIP_SETTINGS_FILENAME));
+		if (selectionRead.status !== "ok" || !selectionRead.record.completedInitialization || selectionRead.record.activeLocation !== join(target, "data") || selectionRead.record.pendingChoice !== null) {
+			return refusedPublication("staged_selection_mismatch", `the staged selection record does not read back as the package's own completed choice naming ${join(target, "data")} (read answered ${selectionRead.status})`);
+		}
+		const identity = selectionRead.record.activeIdentity;
+
+		// ── 4. The occupied guard — BEFORE the durable intent: an occupied
+		// target is the user's to clear, and the retry must re-enter at this
+		// movement's own boundary (the named deviation from the copy
+		// operation's one-shot tail, which records `publishing` first — there
+		// a refusal releases the whole claim, here the journal at
+		// `data-staged` is the composition's standing state). A foreign file
+		// that lands in the window after this check answers the rename's own
+		// EEXIST/ENOTEMPTY below: the same typed refusal, nothing replaced.
+		const occupied = await stat(target).then(
+			() => true,
+			(error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return false;
+				throw error;
+			},
+		);
+		if (occupied) {
+			const entries = await readdir(target);
+			if (entries.length > 0) {
+				return refusedPublication("target_occupied", `the target holds ${entries.length} entr${entries.length === 1 ? "y" : "ies"} that are not this operation's — never replaced`);
+			}
+			// An empty target directory is the preview's ordinary answer —
+			// cleared, and the rename below is the atomic publication.
+			await rmdir(target);
+		}
+
+		// ── 5. The publication — the durable intent, then the rename.
+		// Same volume by construction: the staging is the destination
+		// volume's own tree, and the original installation is never renamed
+		// at all.
+		await recordCopyPhase(target, operationId, { phase: "publishing" });
+		try {
+			await renameWithRetry(paths.staging, target);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") {
+				return refusedPublication("target_occupied", `the publication rename refused to replace the target (${code}) — foreign contents are never overwritten`);
+			}
+			throw error;
+		}
+		const publishedAt = new Date().toISOString();
+		await recordCopyPhase(target, operationId, { phase: "published", publishedAt, libraryToken: identity.libraryToken });
+
+		// ── 6. The release — the published package is its own record; the
+		// operation directory beside the target is litter the journal names.
+		// A removal that cannot run now never fails the published package.
+		await releaseCopyOperation(target, operationId).catch((error: unknown) => {
+			log(`[portable] the operation directory could not be released (${error instanceof Error ? error.message : String(error)}) — the journal names it`);
+		});
+		log(`[portable] published the package to ${target}`);
+
+		return { status: "published", target, dataDir: join(target, "data"), programName: WINDOWS_EXECUTABLE_NAME, identity, publishedAt };
+	} finally {
+		// The slot is the process's, never the composition's durable state:
+		// refusal and answer alike release it; the journal stands exactly as
+		// this movement left it (held at `data-staged` by every refusal,
+		// released by the published answer).
+		endPortableCompositionMovement();
 	}
 }
