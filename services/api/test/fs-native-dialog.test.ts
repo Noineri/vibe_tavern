@@ -25,7 +25,8 @@
  *     (zenity/kdialog) dialog invocations are blocking UI calls that require a
  *     human to click — they are verified manually, not here.
  */
-import { test, expect, describe, afterEach } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { Hono } from "hono";
 import {
 	mapDialogResult,
 	runDialog,
@@ -35,6 +36,8 @@ import {
 	_resetLinuxDialogCacheForTests,
 } from "../src/api/routes/fs.js";
 import { SystemAdapter, openDirCommand, type SpawnFn } from "../src/api/adapters/system-adapter.js";
+import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
+import type { SystemRuntimeApi } from "../src/api/contract/system-api.js";
 
 /** A subprocess that exited normally: no signal, zero exit, `stdout` as given. */
 function ok(stdout: string): { stdout: string; exitCode: number; signalCode: null } {
@@ -236,6 +239,19 @@ describe("linuxCmd", () => {
 	});
 });
 
+/**
+ * The fs routes under the composition the app factory really mounts
+ * (app-factory.ts: the remote-address middleware first, then the routes):
+ * the peer address is injected through the middleware's resolver seam, so a
+ * LAN peer and a local peer play without a real socket or a real device.
+ */
+function fsAppWithPeer(peerIp: string, system?: SystemRuntimeApi) {
+	const app = new Hono<{ Variables: { remoteIp: string } }>();
+	app.use("*", createRemoteAddressMiddleware(() => peerIp));
+	app.route("/", createFsRoutes(system));
+	return app;
+}
+
 describe("createFsRoutes — Linux + unknown-platform integration", () => {
 	const originalPlatform = process.platform;
 	const origDisplay = process.env.DISPLAY;
@@ -262,7 +278,7 @@ describe("createFsRoutes — Linux + unknown-platform integration", () => {
 		delete process.env.WAYLAND_DISPLAY;
 		_resetLinuxDialogCacheForTests();
 
-		const app = createFsRoutes();
+		const app = fsAppWithPeer("127.0.0.1");
 		const res = await app.request("/api/fs/native-dialog", { method: "POST" });
 		expect(res.status).toBe(200);
 		expect(await res.json()).toEqual({ available: false });
@@ -274,7 +290,7 @@ describe("createFsRoutes — Linux + unknown-platform integration", () => {
 			configurable: true,
 		});
 
-		const app = createFsRoutes();
+		const app = fsAppWithPeer("127.0.0.1");
 		const res = await app.request("/api/fs/native-dialog", { method: "POST" });
 		const body = await res.json();
 		// Must round-trip through JSON with no undefined fields leaking.
@@ -344,13 +360,105 @@ describe("createFsRoutes — open-data-dir integration", () => {
 	test("delegates to the system adapter; a missing adapter stays available:false", async () => {
 		const spawn: SpawnFn = async () => ({ exitCode: 0, stderr: "" });
 		const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
-		const app = createFsRoutes(system);
+		const app = fsAppWithPeer("127.0.0.1", system);
 		const res = await app.request("/api/fs/open-data-dir", { method: "POST" });
 		expect(res.status).toBe(200);
 		expect(await res.json()).toEqual({ opened: true });
 
-		const bare = createFsRoutes();
+		const bare = fsAppWithPeer("127.0.0.1");
 		const bareRes = await bare.request("/api/fs/open-data-dir", { method: "POST" });
 		expect(await bareRes.json()).toEqual({ available: false });
+	});
+});
+
+// ── DS-12: the direct-local gate on both host routes ─────────────────────────
+//
+// A host side effect — opening a native OS dialog, launching the file
+// manager — answers only to a direct local session. The refusal sentence is
+// the OWNER'S DECISION of 2026-12-27, pinned VERBATIM for both routes: the
+// ST-import modal renders the route's `error` field directly, so the wording
+// is not a free text. "Before any work" is pinned through open-data-dir's
+// counting spawn stub; every test runs under linux + no display so a gate
+// leak answers { available: false } instead of spawning a real OS picker.
+
+const OWNER_REFUSAL_SENTENCE =
+	"Filesystem actions on the host run only on the machine running Vibe Tavern.";
+
+describe("createFsRoutes — the direct-local gate (DS-12)", () => {
+	const originalPlatform = process.platform;
+	const origDisplay = process.env.DISPLAY;
+	const origWayland = process.env.WAYLAND_DISPLAY;
+
+	beforeEach(() => {
+		Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+		delete process.env.DISPLAY;
+		delete process.env.WAYLAND_DISPLAY;
+		_resetLinuxDialogCacheForTests();
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", {
+			value: originalPlatform,
+			configurable: true,
+		});
+		if (origDisplay !== undefined) process.env.DISPLAY = origDisplay;
+		else delete process.env.DISPLAY;
+		if (origWayland !== undefined) process.env.WAYLAND_DISPLAY = origWayland;
+		else delete process.env.WAYLAND_DISPLAY;
+		_resetLinuxDialogCacheForTests();
+	});
+
+	test("a direct local session passes: native-dialog answers in-band, no picker spawned", async () => {
+		const app = fsAppWithPeer("127.0.0.1");
+		const res = await app.request("/api/fs/native-dialog", { method: "POST" });
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ available: false });
+	});
+
+	test("a LAN token holder is refused by name on native-dialog: 403, the owner's sentence verbatim", async () => {
+		const app = fsAppWithPeer("192.168.1.50");
+		const res = await app.request("/api/fs/native-dialog", {
+			method: "POST",
+			headers: { Authorization: "Bearer valid-remote-token" },
+		});
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({ error: OWNER_REFUSAL_SENTENCE });
+		// The same URL answers differently for a local and a remote peer —
+		// no shared cache may hand a 403 to the local session.
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+	});
+
+	test("a LAN token holder is refused BEFORE any work on open-data-dir: the file manager never launches", async () => {
+		const seen: string[][] = [];
+		const spawn: SpawnFn = async (cmd) => {
+			seen.push(cmd);
+			return { exitCode: 0, stderr: "" };
+		};
+		const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
+		const app = fsAppWithPeer("192.168.1.50", system);
+		const res = await app.request("/api/fs/open-data-dir", {
+			method: "POST",
+			headers: { Authorization: "Bearer valid-remote-token" },
+		});
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({ error: OWNER_REFUSAL_SENTENCE });
+		expect(seen).toEqual([]);
+	});
+
+	test("a loopback socket carrying a forwarding header is refused too — a proxied local request is not direct-local", async () => {
+		const seen: string[][] = [];
+		const spawn: SpawnFn = async (cmd) => {
+			seen.push(cmd);
+			return { exitCode: 0, stderr: "" };
+		};
+		const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
+		const app = fsAppWithPeer("127.0.0.1", system);
+		const res = await app.request("/api/fs/open-data-dir", {
+			method: "POST",
+			headers: { "X-Forwarded-For": "203.0.113.7" },
+		});
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({ error: OWNER_REFUSAL_SENTENCE });
+		expect(seen).toEqual([]);
 	});
 });

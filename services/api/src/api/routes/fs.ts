@@ -1,17 +1,22 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unlink } from "node:fs/promises";
 import type { SystemRuntimeApi } from "../contract/system-api.js";
+import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 
 /**
  * Native OS filesystem dialog routes.
  *
- * Currently a single endpoint: `POST /api/fs/native-dialog` opens the OS's
+ * Two endpoints, both behind the direct-local gate below (DS-12 — host side
+ * effects answer only to the machine the server runs on):
+ * `POST /api/fs/native-dialog` opens the OS's
  * native folder picker and returns the selected path. Used by the SillyTavern
  * folder import flow (`StFolderImport`) to obtain a filesystem path without a
  * browser-side `webkitdirectory` picker — the backend then reads the folder
- * directly via `scanSillyTavernDirectory` / `importSillyTavernDirectory`.
+ * directly via `scanSillyTavernDirectory` / `importSillyTavernDirectory`;
+ * `POST /api/fs/open-data-dir` (SM-6) opens the data directory in the OS file
+ * manager — documented at its route.
  *
  * Platform coverage:
  *   - win32   → PowerShell `System.Windows.Forms.FolderBrowserDialog` (real).
@@ -305,8 +310,53 @@ export function mapDialogResult(run: DialogRunResult, fileContent?: string): Nat
 	return { path };
 }
 
+/**
+ * The direct-local refusal of both host routes below — the owner's sentence,
+ * her decision of 2026-12-27, used verbatim. It reaches the user verbatim
+ * (the ST-import modal renders this route's `error` field), so it follows the
+ * two precedents of its class rather than being a free text:
+ * provider-oauth.ts's LOCAL_ADMIN_MESSAGE and recovery-app.ts's
+ * RECOVERY_LOCAL_MESSAGE.
+ */
+const HOST_ACTIONS_LOCAL_MESSAGE =
+  "Filesystem actions on the host run only on the machine running Vibe Tavern.";
+
+/**
+ * The ONE direct-local derivation (direct-local.ts) as a route gate — the
+ * same authorization the recovery app and provider-oauth put before their
+ * host actions. DS-12: these two routes carried no gate, so a remote token
+ * holder over the LAN could open a host dialog or the data folder; a valid
+ * mobile token does not make a session local — the loopback socket, the
+ * loopback URL host and the absence of forwarding headers do (the app
+ * factory's remote-address middleware supplies `remoteIp`; an in-process
+ * `app.request` reads "unknown", never local).
+ *
+ * The refusal is 403 in this module's established in-band `{ error }`
+ * vocabulary — NOT the shared `{ error: { kind, message } }` envelope the
+ * recovery app uses: the frontend consumers of these routes read `error` as
+ * a string (ImportModals.tsx renders it; system-api.ts throws on the non-OK
+ * status), and the native-dialog route already answers `{ error: string }`
+ * in-band for a failed dialog subprocess. `no-store` because the same URL
+ * answers differently for a local and a remote peer.
+ */
+const requireDirectLocal: MiddlewareHandler = async (c, next) => {
+  const directLocal = isDirectLocalRequest({
+    remoteIp: c.get("remoteIp"),
+    url: new URL(c.req.url),
+    headers: c.req.raw.headers,
+  });
+  if (!directLocal) {
+    return c.json({ error: HOST_ACTIONS_LOCAL_MESSAGE }, 403, { "Cache-Control": "no-store" });
+  }
+  await next();
+};
+
 export function createFsRoutes(system?: SystemRuntimeApi) {
   return new Hono()
+    // Both routes below trigger host-side side effects (a native OS dialog,
+    // the file manager): the gate answers a remote peer by name BEFORE any
+    // of that work runs — no dialog is spawned, no file manager is launched.
+    .use("*", requireDirectLocal)
     .post("/api/fs/native-dialog", async (c) => {
       const result = await openNativeFolderDialog();
       return c.json(result);
