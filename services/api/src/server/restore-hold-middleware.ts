@@ -27,7 +27,7 @@
  *   Tavern or from trying to repair an install.
  *
  * Everything else with a write method (POST, PUT, PATCH, DELETE — anything
- * that is not a read) is refused while the hold is `staged`. BR-13: the
+ *  that is not a read) is refused while the hold is `staged`. BR-13: the
  * same refusal — under the reason of its own, `restore_merge_in_progress`
  * — covers the hold's `applying` state: a live merge is writing into the
  * database RIGHT NOW, and a write accepted beside it would land in a
@@ -36,10 +36,22 @@
  * routes). During `preparing` the middleware does nothing: a staging runs
  * within one request, and blocking writes while it prepares would refuse
  * the very generation finish the staging then retakes its copy for.
+ *
+ * DS-7 of the data-directory switch plan: the SAME refusal, under the
+ * coordinator's own reason `copy_in_progress`, covers a running
+ * data-directory copy operation (copy-operation.ts
+ * `getActiveCopyOperation`) — the copy drained the writers and HOLDS the
+ * consistent view until its publication, so a write accepted beside it
+ * would land in a library the operation's publication guard must then
+ * refuse as a late write. The pass list is the restore's own (reads, the
+ * backup staging and upload routes — the owner's rule: the user is
+ * never blocked from repairing); the copy's own progress routes gain
+ * their pass entries when DS-12 wires them.
  */
 
 import type { Context, Next } from "hono";
 import { getRestoreHold } from "../domain/backup/restore-hold.js";
+import { COPY_IN_PROGRESS, getActiveCopyOperation } from "../domain/data-directory/copy-operation.js";
 import { unavailable } from "../shared/errors.js";
 
 /** The methods that can change data. Everything else — GET, HEAD, OPTIONS
@@ -70,10 +82,19 @@ function isBackupUploadRoute(pathname: string): boolean {
 export function createRestoreHoldMiddleware() {
 	return async (c: Context, next: Next): Promise<Response | void> => {
 		const hold = getRestoreHold();
-		if (hold !== "staged" && hold !== "applying") return next();
+		if (hold !== "staged" && hold !== "applying" && getActiveCopyOperation() === null) return next();
 		if (!WRITE_METHODS.has(c.req.method)) return next();
 		const pathname = new URL(c.req.url).pathname;
 		if (isBackupStagingRoute(pathname) || isBackupUploadRoute(pathname)) return next();
+		if (getActiveCopyOperation() !== null) {
+			// A wire FACT LINE, not interface copy: the client maps the
+			// reason code to its own sentence (backup-refusal-key.ts's
+			// discipline), and the copy's sentence belongs to the owner's
+			// agreed texts (DS-13 registers them).
+			throw unavailable("A data-directory copy operation is running; data-changing requests are held until its publication.", {
+				reason: COPY_IN_PROGRESS,
+			});
+		}
 		if (hold === "applying") {
 			throw unavailable("Vibe Tavern is merging a backup and does not accept changes right now.", {
 				reason: RESTORE_MERGE_IN_PROGRESS,

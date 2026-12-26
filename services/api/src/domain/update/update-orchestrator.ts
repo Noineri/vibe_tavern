@@ -24,6 +24,7 @@ import {
 } from "../../server/updater.js";
 import { resolveStandalonePaths } from "../../server/standalone-paths.js";
 import { DataRootUnresolvedError } from "../../server/data-directory/boot-resolution.js";
+import { COPY_IN_PROGRESS, getActiveCopyOperation } from "../data-directory/copy-operation.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { awaitWithDeadline, StepDeadlineExceeded } from "../../shared/step-deadline.js";
 import { snapshotDatabase } from "./update-db-snapshot.js";
@@ -202,6 +203,17 @@ export class UpdateOrchestrator {
 	triggerUpdate(): { accepted: boolean; reason?: string } {
 		if (this.running) {
 			return { accepted: false, reason: "An update is already in progress." };
+		}
+
+		// DS-7 of the data-directory switch plan: a running copy operation
+		// holds the library's consistent view until its publication — an
+		// update started beside it would swap the program (and exit the
+		// process) mid-copy. The coordinator's own gate answers the mirror
+		// refusal (a copy never starts beside a running update); this is
+		// the update's half of the same boundary. A stable reason code,
+		// never a sentence: wave 4's interface maps it.
+		if (getActiveCopyOperation() !== null) {
+			return { accepted: false, reason: COPY_IN_PROGRESS };
 		}
 
 		const installKind = this.detectInstallKindForRun();

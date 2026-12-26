@@ -126,6 +126,7 @@
 import { rm } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { writeFileAtomic } from "@vibe-tavern/db";
+import { COPY_IN_PROGRESS, getActiveCopyOperation } from "../data-directory/copy-operation.js";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { abandonRestoreStaging, beginRestorePreparation, completeRestoreStaging, getRestoreHold } from "./restore-hold.js";
@@ -513,6 +514,15 @@ export async function runUnderRestoreHold<T>(staging: () => Promise<T>, completi
 	}
 	if (current === "staged") {
 		throw conflict("A restore is already staged and awaiting the restart that applies it.", { reason: RESTORE_ALREADY_STAGED });
+	}
+	// DS-7 of the data-directory switch plan: a copy operation in this
+	// process holds the consistent view until its publication — a restore
+	// staged beside it would swap a data dir the copy is reading from, and
+	// its marker's exit would kill the copy mid-flight. The coordinator's
+	// own gate answers the mirror refusal (a copy never starts beside a
+	// non-idle hold); this is the restore's half of the same boundary.
+	if (getActiveCopyOperation() !== null) {
+		throw conflict("A data-directory copy operation is in progress; no restore staging may start beside it.", { reason: COPY_IN_PROGRESS });
 	}
 	beginRestorePreparation();
 	try {
