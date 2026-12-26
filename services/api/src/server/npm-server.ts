@@ -21,7 +21,7 @@
  */
 
 import { parseArgs } from "node:util";
-import { resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
+import { rememberBootedStorePaths, resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
 import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import { getCurrentVersion, printVersion } from "./updater.js";
@@ -83,6 +83,11 @@ async function main() {
 		}
 		throw err;
 	}
+	// DS-7 of the data-directory switch plan: the process stays on the
+	// root it booted with until exit — recorded once here, exactly as the
+	// standalone entry point does, so the update orchestrator's pre-update
+	// snapshot reads THIS root and never re-derives one from disk.
+	rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
 	// Same default as the standalone build: mobile access is a shipped feature
 	// and it needs a non-loopback bind. Deviating here would make "mobile access
 	// doesn't work" depend on which channel the user installed from.

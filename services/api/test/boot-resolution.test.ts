@@ -517,13 +517,35 @@ describe("the entry points resolve through the ONE seam — pinned by source", (
 		expect(source).toContain("Start refused");
 	});
 
-	it("the update orchestrator snapshots through the same seam and a refused root is a SOFT failure", async () => {
+	it("the update orchestrator snapshots the BOOTED root and never re-derives one", async () => {
+		// DS-7 of the data-directory switch plan (the corrections' line: "hand
+		// the process the root it booted with, never a re-derivation"): the
+		// pre-update snapshot reads the memo the boot wrote, through ONE
+		// decision function both pipelines share — a location record changed
+		// on disk mid-process can never move a running process's snapshot
+		// target. The pin was the re-derivation itself (two
+		// resolveStandalonePaths calls) before DS-7; the boundary is the
+		// same one this file has pinned since DS-4 — the boot and the update
+		// agree about which library this process works in.
 		const source = await readSource(
 			join(SOURCE_ROOT, "domain", "update", "update-orchestrator.ts"),
 		);
-		const snapshotSites = source.match(/await resolveStandalonePaths\(\)/g) ?? [];
+		const snapshotSites = source.match(/= resolveUpdateSnapshotTarget\(\);/g) ?? [];
 		expect(snapshotSites.length).toBe(2);
-		expect(source).toContain("instanceof DataRootUnresolvedError");
+		expect(source).toContain("bootedStorePaths()");
+		// The re-derivation is GONE — never a second resolution from disk.
+		expect(source).not.toContain("resolveStandalonePaths(");
+		expect(source).not.toContain("instanceof DataRootUnresolvedError");
+		// A memo the boot never wrote refuses the snapshot SOFTLY, by name —
+		// the same soft-answer contract the re-derived refusal kept.
+		const softRefusals = source.match(/this\.fail\("soft", snapshotTarget\.refusal/g) ?? [];
+		expect(softRefusals.length).toBe(2);
+		// The memo's one writer is the boot entry points, after their single
+		// resolution — the CLI fixture pins the write's effect for real.
+		const standaloneServer = await readSource(join(SOURCE_ROOT, "server", "standalone-server.ts"));
+		const npmServer = await readSource(join(SOURCE_ROOT, "server", "npm-server.ts"));
+		expect(standaloneServer).toContain("rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath })");
+		expect(npmServer).toContain("rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath })");
 	});
 
 	it("the rollback CLI lists snapshots through the same seam and survives a refused root", async () => {

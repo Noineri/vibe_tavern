@@ -114,6 +114,53 @@ export interface StandalonePathOptions {
 	readonly baseDir?: string;
 }
 
+// ─── The booted store paths — the process's own root until exit ──────────────
+
+/**
+ * The process's BOOTED data root and database — the ONE process-scoped
+ * memo of the resolution this process launched with (DS-7 of the
+ * data-directory switch plan, the corrections' line: "hand the process
+ * the root it booted with, never a re-derivation"). The boot entry points
+ * write it once, right after their single `resolveStandalonePaths` call;
+ * the update orchestrator's pre-update snapshot reads it, so a location
+ * record changed on disk mid-process (a staged switch another route
+ * wrote) can never move THIS process's snapshot target — the plan's line
+ * that a running process stays on its confirmed root until exit.
+ *
+ * The memo is deliberately NOT written inside `resolveStandalonePaths`
+ * itself: tests and the rollback CLI re-resolve per call under mutated
+ * environments, and a self-writing resolution would poison those. The
+ * entry points own the write; a process that never wrote one (a test
+ * context) answers null and the consumer refuses by name, never guesses.
+ */
+export interface BootedStorePaths {
+	/** The booted data root — the library this process works in. */
+	readonly dataDir: string;
+	/** The booted database file, the `VIBE_TAVERN_DB_PATH` seam honored. */
+	readonly dbPath: string;
+}
+
+let bootedMemo: BootedStorePaths | null = null;
+
+/** Record this process's booted root — the boot entry points' one write,
+ *  after their single resolution and before anything else runs. */
+export function rememberBootedStorePaths(paths: BootedStorePaths): void {
+	bootedMemo = paths;
+}
+
+/** The booted root this process launched with, or null when this process
+ *  never recorded one (a test context; a wiring that skipped the boot). */
+export function bootedStorePaths(): BootedStorePaths | null {
+	return bootedMemo;
+}
+
+/** Test seam — the memo is process-global; every test file that pins it
+ *  resets it so a later file in the shared api-suite process never reads
+ *  a stale boot. */
+export function __resetBootedStorePathsForTests(): void {
+	bootedMemo = null;
+}
+
 export async function resolveStandalonePaths(
 	options: StandalonePathOptions = {},
 ): Promise<StandalonePaths> {

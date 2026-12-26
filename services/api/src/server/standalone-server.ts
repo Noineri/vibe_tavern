@@ -12,7 +12,7 @@
 
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
+import { rememberBootedStorePaths, resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
 import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import { loadEmbeddedWebFiles } from "./embedded-web-assets.js";
@@ -92,6 +92,12 @@ async function main() {
 		}
 		throw err;
 	}
+	// DS-7 of the data-directory switch plan: the process stays on the
+	// root it booted with until exit — recorded once here, so the update
+	// orchestrator's pre-update snapshot reads THIS root and never
+	// re-derives one from disk (a location record changed mid-process
+	// cannot move a running process's snapshot target).
+	rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
 	// Non-loopback default: mobile access is a shipped feature and it needs a
 	// bind on all interfaces (the same default as the npm channel — see
 	// npm-server.ts; the listen host is the entry point's concern, not

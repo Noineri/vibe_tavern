@@ -48,13 +48,16 @@ async function createFixture(): Promise<{ readonly root: string; readonly script
 export class DataRootUnresolvedError extends Error {}
 `);
 	await Bun.write(join(serverDir, "standalone-paths.ts"), `
+export function rememberBootedStorePaths(paths) {
+	console.log(\`stub:remember-booted \${paths.dataDir}/\${paths.dbPath}\`);
+}
 export async function resolveStandalonePaths() {
 	if (process.env.STUB_REFUSE_DATA_ROOT === "1") {
 		const { DataRootUnresolvedError } = await import("./data-directory/boot-resolution.js");
 		throw new DataRootUnresolvedError("stub:refused-root");
 	}
 	console.log("stub:resolve-paths");
-	return { dataDir: "data", assetsDir: "assets", webDir: "web", webEnabled: false, port: 9999, logsDir: "logs", traceDir: "traces" };
+	return { dataDir: "data", dbPath: "data/vibe-tavern.db", assetsDir: "assets", webDir: "web", webEnabled: false, port: 9999, logsDir: "logs", traceDir: "traces" };
 }
 `);
 	await Bun.write(join(serverDir, "server-runtime.ts"), `
@@ -163,6 +166,10 @@ test("default, help, and unknown arguments all start the standalone runtime", as
 		expect(result.stdout).toContain("stub:runtime standalone 0.0.0.0:9999");
 		// Update backups from a previous self-update are swept on every boot.
 		expect(result.stdout).toContain("stub:cleanup-old-install");
+		// DS-7: the boot records its resolved root ONCE — the process keeps
+		// it until exit, and the update orchestrator's snapshot reads the
+		// memo, never a re-derivation from disk.
+		expect(result.stdout).toContain("stub:remember-booted data/data/vibe-tavern.db");
 	}
 });
 
@@ -182,4 +189,7 @@ test("a refused data root exits with the refusal line before the runtime starts"
 	expect(result.stderr).toContain("stub:refused-root");
 	expect(result.stdout).not.toContain("stub:resolve-paths");
 	expect(result.stdout).not.toContain("stub:runtime");
+	// A refused boot records NO root — the memo is the boot's one write,
+	// and a boot that never happened never wrote one.
+	expect(result.stdout).not.toContain("stub:remember-booted");
 });

@@ -22,8 +22,7 @@ import {
 	SoftUpdateError,
 	type UpdatePhase,
 } from "../../server/updater.js";
-import { resolveStandalonePaths } from "../../server/standalone-paths.js";
-import { DataRootUnresolvedError } from "../../server/data-directory/boot-resolution.js";
+import { bootedStorePaths } from "../../server/standalone-paths.js";
 import { COPY_IN_PROGRESS, getActiveCopyOperation } from "../data-directory/copy-operation.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { awaitWithDeadline, StepDeadlineExceeded } from "../../shared/step-deadline.js";
@@ -35,6 +34,31 @@ import {
 	IS_COMPILED,
 	type InstallKind,
 } from "./install-kind.js";
+
+/** The pre-update snapshot's target — the process's BOOTED root, never a
+ *  re-derivation from disk (DS-7 of the data-directory switch plan, the
+ *  corrections' line: "hand the process the root it booted with, never a
+ *  re-derivation"). The answer is the memo the boot entry points wrote
+ *  after their one resolution (standalone-paths.ts
+ *  `rememberBootedStorePaths`); a process that never recorded one refuses
+ *  the snapshot by name rather than guessing a root the disk may have
+ *  re-pointed since the boot. The decision lives here as ONE exported
+ *  function so both pipelines read the same answer and the tests pin it
+ *  without driving a networked update. */
+export type UpdateSnapshotTarget =
+	| { readonly ok: true; readonly dataDir: string; readonly dbPath: string }
+	| { readonly ok: false; readonly refusal: string };
+
+export function resolveUpdateSnapshotTarget(): UpdateSnapshotTarget {
+	const booted = bootedStorePaths();
+	if (booted === null) {
+		return {
+			ok: false,
+			refusal: "The boot did not record this process's data paths; the pre-update database snapshot is refused rather than taken against a re-derived root.",
+		};
+	}
+	return { ok: true, dataDir: booted.dataDir, dbPath: booted.dbPath };
+}
 
 export type UpdateOrchestratorPhase =
 	| "idle"
@@ -301,8 +325,15 @@ export class UpdateOrchestrator {
 			// Same recovery point the binary pipeline takes. `bun add -g` cannot
 			// corrupt the install, but the NEW version's migrations run against
 			// the existing database on first boot, and that is not reversible.
-			const paths = await resolveStandalonePaths();
-			const snapshot = await snapshotDatabase(paths.dbPath, paths.dataDir, check.latestVersion);
+			// DS-7: the snapshot targets the BOOTED root (the memo the boot
+			// wrote), never a re-derivation — the running process stays on its
+			// confirmed root until exit.
+			const snapshotTarget = resolveUpdateSnapshotTarget();
+			if (!snapshotTarget.ok) {
+				this.fail("soft", snapshotTarget.refusal, "preflight", null);
+				return;
+			}
+			const snapshot = await snapshotDatabase(snapshotTarget.dbPath, snapshotTarget.dataDir, check.latestVersion);
 			if (!snapshot.ok) {
 				this.fail("soft", snapshot.message ?? "Could not create a pre-update database backup.", "preflight", null);
 				return;
@@ -363,9 +394,16 @@ export class UpdateOrchestrator {
 
 			// Recovery point before anything touches the install. Failing to take
 			// one aborts rather than proceeding: an update with no way back is
-			// exactly what this plan exists to prevent.
-			const paths = await resolveStandalonePaths();
-			const snapshot = await snapshotDatabase(paths.dbPath, paths.dataDir, check.latestVersion);
+			// exactly what this plan exists to prevent. DS-7: the snapshot
+			// targets the BOOTED root (the memo the boot wrote), never a
+			// re-derivation — the running process stays on its confirmed root
+			// until exit.
+			const snapshotTarget = resolveUpdateSnapshotTarget();
+			if (!snapshotTarget.ok) {
+				this.fail("soft", snapshotTarget.refusal, "checking", null);
+				return;
+			}
+			const snapshot = await snapshotDatabase(snapshotTarget.dbPath, snapshotTarget.dataDir, check.latestVersion);
 			if (!snapshot.ok) {
 				this.fail("soft", snapshot.message ?? "Could not create a pre-update database backup.", "checking", null);
 				return;
@@ -401,15 +439,6 @@ export class UpdateOrchestrator {
 			this.finishAndExit();
 		} catch (err) {
 			const phase = this.status.phase;
-			if (err instanceof DataRootUnresolvedError) {
-				// DS-4: the pre-update snapshot could not resolve the install's
-				// data root (an explicit first-use choice owed, or a location
-				// record this build refuses). Nothing was touched — soft,
-				// retryable once the location state is repaired; a fatal answer
-				// here would lie about an untouched install.
-				this.fail("soft", err.message, phase, err);
-				return;
-			}
 			if (err instanceof SoftUpdateError) {
 				// Pre-swap failure: install untouched, safe to retry.
 				this.fail(
