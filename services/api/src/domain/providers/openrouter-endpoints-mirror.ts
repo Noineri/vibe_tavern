@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalUtcInstantSchema } from "@vibe-tavern/api-contracts";
 import { isRecord } from "@vibe-tavern/domain";
+import { writeFileAtomic } from "@vibe-tavern/db";
 import { parseOpenRouterEndpoints, type OpenRouterEndpointsCatalog } from "./openrouter-endpoints-parser.js";
 
 export type OpenRouterEndpointsError = "fetch-failed" | "invalid-catalog" | "cache-write-failed";
@@ -90,9 +91,15 @@ export class OpenRouterEndpointsMirror {
     const staging = join(directory, `.${randomUUID()}.tmp`);
     try {
       await mkdir(directory, { recursive: true });
-      await Bun.write(staging, JSON.stringify({ schemaVersion: 1, lastSuccessAt, payload }));
       signal.throwIfAborted();
-      await rename(staging, target);
+      // The ONE atomic write, never a hand-rolled Bun.write + rename (the
+      // standing rule on writeFileAtomic, file-store.ts): on Windows a bare
+      // rename over a just-written or scanner-held path fails with EPERM
+      // milliseconds before it would succeed, and one such transient under
+      // suite load refused a verified pin as "cache-write-failed" — the ds-8
+      // gate's B2.4 flake (2026-12-26), pinned in
+      // openrouter-endpoints-mirror.test.ts.
+      await writeFileAtomic(staging, target, JSON.stringify({ schemaVersion: 1, lastSuccessAt, payload }));
     } catch { return fail("cache-write-failed"); }
     finally { await rm(staging, { force: true }).catch(() => undefined); }
     state.snapshot = { lastSuccessAt, catalog };
