@@ -64,18 +64,21 @@
  * identity the apply records is the copied library's, never a live
  * re-read — where the source had none, the copy mints and stamps its own
  * BEFORE the publication rename, so the identity lands atomically with
- * the library). A same-PC copy then stages its pending choice through
- * the ONE transition (selection-store.ts `stagePendingChoice`, scoped by
- * this operation's ID): the switch itself belongs to the next boot's
- * apply (DS-8), never to this process — "switch only on restart". A
- * store refusal (a record missing, rejected, or naming another location
- * under an environment override) is a FACT the result carries: the copy
- * stands published, the staging refused with its reason, and the
- * re-anchoring rule under an override is DS-8's to build (the
- * corrections assign it there). The journal's terminal phase records
- * both, and the operation directory — positively identified by the
- * journal that names this operation — is released whole: cancellation
- * cleans exactly the same material, only before publication.
+ * the library). A same-PC copy first anchors the record's active location
+ * to the booted root (DS-8's `anchorRecordToBootedRoot`, the owner's
+ * agreement of 2026-12-25: a switch may be staged while an environment
+ * override holds the boot on the override's root only if the record names
+ * that root, so removing the variable later never changes the library by
+ * surprise), then stages its pending choice through the ONE transition
+ * (selection-store.ts `stagePendingChoice`, scoped by this operation's
+ * ID): the switch itself belongs to the next boot's apply (DS-8), never
+ * to this process — "switch only on restart". A store refusal (a record
+ * rejected, or an in-flight one the first-use transaction owns) is a FACT
+ * the result carries: the copy stands published, the staging refused
+ * with its reason. The journal's terminal phase records both, and the
+ * operation directory — positively identified by the journal that names
+ * this operation — is released whole: cancellation cleans exactly the
+ * same material, only before publication.
  */
 
 import { mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
@@ -108,6 +111,7 @@ import {
 	type LibraryIdentity,
 } from "../../server/data-directory/selection-store.js";
 import { readLibraryIdentity, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
+import { anchorRecordToBootedRoot } from "../../server/data-directory/switch-activation.js";
 
 // ─── The stable reason codes ──────────────────────────────────────────────────
 
@@ -604,6 +608,25 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		// ── 9. The tail: the staged choice (same-PC), then the release.
 		let pendingChoice: PendingChoiceStaging = null;
 		if (input.mode === "same-pc" && settingsFile !== undefined) {
+			// DS-8 (the owner's agreement of 2026-12-25): before the pending
+			// choice is staged, the record's active location must be the
+			// booted root. Under an environment override the boot opened the
+			// override's root, and the record may be missing or name another
+			// location — anchoring it here means removing the variable later
+			// opens the SAME library, never a change of it by surprise. The
+			// identity is the source's own (read from its stamp above, the
+			// operation's mint where none — stamped into the source so the
+			// anchored identity verifies). A rejected record is never
+			// overwritten and an in-flight one stays the first-use
+			// transaction's; the staging refusal below carries those facts.
+			const anchor = await anchorRecordToBootedRoot(settingsFile, {
+				dataDir: sourceDataDir,
+				identity: confirmedIdentity,
+				mintedToken: stampToWrite,
+			});
+			if (anchor.state === "untouched") {
+				log(`[copy] the record could not be anchored to the booted root (${anchor.reason}) — the staging refusal carries the fact`);
+			}
 			try {
 				await stagePendingChoice(settingsFile, { location: targetReal, operationId });
 				pendingChoice = { staged: true };

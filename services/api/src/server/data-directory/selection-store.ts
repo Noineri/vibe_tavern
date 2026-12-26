@@ -653,3 +653,30 @@ export async function reconfirmActiveIdentity(
 	await writeLocationSelection(settingsFile, reconfirmed);
 	return reconfirmed;
 }
+
+/**
+ * Return to the previous working location (DS-8's recovery action, the
+ * plan's step: "explicit return to the last working location"). The caller
+ * (switch-activation.ts `returnToPreviousWorkingLocation`) verifies the
+ * previous library's IDENTITY first — this transition is the record's own
+ * move: the previous slot becomes the active (with its recorded identity),
+ * and the location being left moves into the previous slot WITH its
+ * identity, so a later return to IT is identity-checked the same way. One
+ * slot each way; everything else in the record stands as it was.
+ */
+export async function returnToPreviousLocation(settingsFile: string): Promise<LocationSelectionRecord> {
+	assertSettingsFile(settingsFile);
+	const current = await readForTransition(settingsFile, "returning to the previous working location");
+	const previous = current.previousWorkingLocation;
+	if (previous === null) {
+		throw conflict("no previous working location to return to", { reason: "no_previous_location" });
+	}
+	const returned: LocationSelectionRecord = {
+		...current,
+		activeLocation: previous.location,
+		activeIdentity: previous.identity,
+		previousWorkingLocation: { location: current.activeLocation, identity: current.activeIdentity },
+	};
+	await writeLocationSelection(settingsFile, returned);
+	return returned;
+}

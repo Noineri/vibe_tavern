@@ -37,6 +37,7 @@ import {
 	parseLocationSelection,
 	readLocationSelection,
 	reconfirmActiveIdentity,
+	returnToPreviousLocation,
 	selectionTempPath,
 	stagePendingChoice,
 	writeLocationSelection,
@@ -641,5 +642,37 @@ describe("reconfirmActiveIdentity — the restore path's re-confirmation (DS-8)"
 			"Conflict",
 			"record_rejected",
 		);
+	});
+});
+
+describe("returnToPreviousLocation — the record's own move (DS-8's return)", () => {
+	it("the previous slot becomes the active with its recorded identity, and the location being left becomes the new previous", async () => {
+		const { root, settingsFile } = await freshSettings();
+		const record = anInitializedRecord(root);
+		const withPrevious: LocationSelectionRecord = {
+			...record,
+			previousWorkingLocation: { location: join(root, "the-old-library"), identity: { libraryToken: TOKEN_B, confirmedAt: CONFIRMED_AT } },
+		};
+		await writeLocationSelection(settingsFile, withPrevious);
+
+		const returned = await returnToPreviousLocation(settingsFile);
+
+		expect(returned.activeLocation).toBe(join(root, "the-old-library"));
+		expect(returned.activeIdentity.libraryToken).toBe(TOKEN_B);
+		expect(returned.previousWorkingLocation?.location).toBe(join(root, "library"));
+		expect(returned.previousWorkingLocation?.identity.libraryToken).toBe(TOKEN_A);
+		// Everything else in the record stands as it was.
+		expect(returned.pendingChoice).toBe(withPrevious.pendingChoice);
+		expect(returned.completedInitialization).toBe(true);
+	});
+
+	it("no previous working location — a named refusal; the record keeps its bytes", async () => {
+		const { root, settingsFile } = await freshSettings();
+		await writeLocationSelection(settingsFile, anInitializedRecord(root));
+		const before = await Bun.file(settingsFile).text();
+
+		expectRefusal(await refusalOf(() => returnToPreviousLocation(settingsFile)), "Conflict", "no_previous_location");
+
+		expect(await Bun.file(settingsFile).text()).toBe(before);
 	});
 });

@@ -36,7 +36,7 @@ import {
 } from "../src/domain/data-directory/copy-operation.js";
 import { copyOperationPaths, claimCopyOperation, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
-import { confirmInitialSelection, identityForLibraryToken, readLocationSelection } from "../src/server/data-directory/selection-store.js";
+import { confirmInitialSelection, identityForLibraryToken, mintLibraryIdentity, newSelectionRecord, readLocationSelection, writeLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
 import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging, type RestoreHoldState } from "../src/domain/backup/restore-hold.js";
 import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
@@ -236,6 +236,54 @@ describe("the same-PC journey — a verified target is published, the source sta
 		const result = publishedOf(await runCopyOperation(inputFor(world)));
 		expect(await Bun.file(join(world.target, "assets", "portrait.png")).exists()).toBe(true);
 		expect(result.pendingChoice).toEqual({ staged: true });
+	});
+
+	it("stages over a MISSING record by anchoring it to the booted root first (DS-8, the owner's agreement of 2026-12-25) — removing the override later opens the same library", async () => {
+		// A boot that ran under VIBE_TAVERN_DATA_DIR: no record was ever
+		// written. The copy publishes, and the tail ANCHORS the record to the
+		// booted root before staging — the staging-refused path for a missing
+		// record is gone, replaced by the re-anchor.
+		const world = await freshWorld();
+		const result = publishedOf(await runCopyOperation(inputFor(world)));
+
+		expect(result.pendingChoice).toEqual({ staged: true });
+		const record = await readLocationSelection(world.settingsFile);
+		if (record.status !== "ok") throw new Error(`expected an ok record; got ${JSON.stringify(record)}`);
+		expect(record.record.activeLocation).toBe(world.dataDir);
+		expect(record.record.activeIdentity.libraryToken).toBe(SOURCE_TOKEN);
+		expect(record.record.completedInitialization).toBe(true);
+		expect(record.record.previousWorkingLocation).toBeNull();
+		expect(record.record.pendingChoice?.operationId).toBe(OPERATION);
+	});
+
+	it("re-anchors an established record that names another location — the displaced location keeps its identity as the previous working location", async () => {
+		// The override case: the record names a previously confirmed location,
+		// but THIS boot opened the override's root (the copy's source). The
+		// tail anchors the record to the booted root before staging, so
+		// removing the variable later never changes the library by surprise —
+		// and the displaced location survives, identity-checked, as the
+		// previous working location.
+		const world = await freshWorld();
+		const displaced = await mkdtemp(join(tmpdir(), "vt-ds7-op-displaced-"));
+		const displacedIdentity = mintLibraryIdentity();
+		await writeLocationSelection(world.settingsFile, {
+			...newSelectionRecord({
+				activeLocation: displaced,
+				activeIdentity: displacedIdentity,
+				completedInitialization: true,
+			}),
+		});
+
+		const result = publishedOf(await runCopyOperation(inputFor(world)));
+
+		expect(result.pendingChoice).toEqual({ staged: true });
+		const record = await readLocationSelection(world.settingsFile);
+		if (record.status !== "ok") throw new Error(`expected an ok record; got ${JSON.stringify(record)}`);
+		expect(record.record.activeLocation).toBe(world.dataDir);
+		expect(record.record.activeIdentity.libraryToken).toBe(SOURCE_TOKEN);
+		expect(record.record.previousWorkingLocation?.location).toBe(displaced);
+		expect(record.record.previousWorkingLocation?.identity.libraryToken).toBe(displacedIdentity.libraryToken);
+		expect(record.record.pendingChoice?.location).toBe(world.preview.target.real);
 	});
 
 	it("stamps the copy's OWN identity where the source library had none", async () => {
