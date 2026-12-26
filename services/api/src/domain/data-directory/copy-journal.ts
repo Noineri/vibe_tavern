@@ -91,6 +91,25 @@ export type CopyOperationPhase =
 	| "choice-staged"
 	| "staging-refused";
 
+/** The phases at or past the publication boundary — the phases that say the
+ *  target already holds this operation's verified library. ONE list, three
+ *  readers (the operation's own resume guard, its cleanup tail, and DS-8's
+ *  boot apply in server/data-directory/switch-activation.ts): the third
+ *  reader extracted the constant so no hand-written list can drift from the
+ *  others. */
+export const PUBLISHED_COPY_PHASES: readonly CopyOperationPhase[] = ["published", "choice-staged", "staging-refused"];
+
+/** Whether a phase is at or past the publication boundary — the ONE
+ *  derivation over {@link PUBLISHED_COPY_PHASES}. */
+export function isPublishedCopyPhase(phase: CopyOperationPhase): boolean {
+	// `includes` wants the wide element type: the one legal widening of the
+	// const-asserted array (a supertype read — `as any` is never the tool),
+	// the same derivation guard location-policy.ts's isManagedInstallKind
+	// uses, so adding a phase to the list follows here without a second
+	// copy.
+	return (PUBLISHED_COPY_PHASES as readonly CopyOperationPhase[]).includes(phase);
+}
+
 /** The durable operation state — the reservation's facts plus the
  *  boundary facts the operation records as it runs. Paths and identity
  *  facts only: never a credential, never a key. */

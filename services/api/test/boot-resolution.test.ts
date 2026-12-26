@@ -41,7 +41,8 @@ import { stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import { readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import { claimCopyOperation, recordCopyPhase } from "../src/domain/data-directory/copy-journal.js";
 import {
 	mintLibraryIdentity,
 	newSelectionRecord,
@@ -282,6 +283,95 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 		expect(resolution.decision).toBe("selected-location");
 		expect(resolution.dataDir).toBe(chosen);
 		expect(resolution.firstUse).toEqual({ status: "open" });
+	});
+
+	it("a record's pending choice applies at the boot when its target verifies — the boot opens the TARGET and the old active moves into the previous working location (DS-8)", async () => {
+		const boot = await freshManagedBoot();
+		const active = await mkdtemp(join(tmpdir(), "vt-boot-active-"));
+		await plantSavedChoice(boot.settingsFile, active);
+		// A copy's staged switch: a published journal at the target naming
+		// the operation, and the target library stamped with the same token.
+		const target = await mkdtemp(join(tmpdir(), "vt-boot-target-"));
+		const operationId = crypto.randomUUID();
+		const stampToken = crypto.randomUUID();
+		await writeLibraryStamp(target, stampToken);
+		const claim = await claimCopyOperation(target, { operationId });
+		if (claim.status !== "claimed") throw new Error(`the planted journal must claim, got '${claim.status}'`);
+		await recordCopyPhase(target, operationId, { phase: "published", libraryToken: stampToken });
+		const read = await readLocationSelection(boot.settingsFile);
+		if (read.status !== "ok") throw new Error("the planted record must read back ok");
+		await writeLocationSelection(boot.settingsFile, {
+			...read.record,
+			pendingChoice: { location: target, operationId, chosenAt: new Date().toISOString() },
+		});
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(target);
+		expect(resolution.dbPath).toBe(join(target, LIBRARY_DB_FILENAME));
+		expect(resolution.firstUse).toEqual({ status: "open" });
+		expect(resolution.switchApplied?.state).toBe("applied");
+		expect(resolution.activeLocation?.settingsFile).toBe(boot.settingsFile);
+		expect(resolution.activeLocation?.activeIdentity.libraryToken).toBe(stampToken);
+		const applied = await readLocationSelection(boot.settingsFile);
+		if (applied.status !== "ok") throw new Error("the applied record must read back ok");
+		expect(applied.record.activeLocation).toBe(target);
+		expect(applied.record.pendingChoice).toBeNull();
+		expect(applied.record.previousWorkingLocation?.location).toBe(active);
+	});
+
+	it("a pending choice whose target does not verify leaves the boot on the record's active location — the pending stays for a later restart (DS-8)", async () => {
+		const boot = await freshManagedBoot();
+		const active = await mkdtemp(join(tmpdir(), "vt-boot-active-"));
+		await plantSavedChoice(boot.settingsFile, active);
+		// The target holds nothing at all — no journal, no library.
+		const target = await mkdtemp(join(tmpdir(), "vt-boot-empty-"));
+		const read = await readLocationSelection(boot.settingsFile);
+		if (read.status !== "ok") throw new Error("the planted record must read back ok");
+		await writeLocationSelection(boot.settingsFile, {
+			...read.record,
+			pendingChoice: { location: target, operationId: crypto.randomUUID(), chosenAt: new Date().toISOString() },
+		});
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot)));
+
+		expect(resolution.dataDir).toBe(active);
+		expect(resolution.switchApplied?.state).toBe("not-applied");
+		const kept = await readLocationSelection(boot.settingsFile);
+		if (kept.status !== "ok") throw new Error("the record must read back ok");
+		expect(kept.record.activeLocation).toBe(active);
+		expect(kept.record.pendingChoice?.location).toBe(target);
+	});
+
+	it("while the data override is set the boot opens the override's root and leaves the pending choice untouched — never applied, never cancelled (DS-8)", async () => {
+		const boot = await freshManagedBoot();
+		const active = await mkdtemp(join(tmpdir(), "vt-boot-active-"));
+		await plantSavedChoice(boot.settingsFile, active);
+		const target = await mkdtemp(join(tmpdir(), "vt-boot-target-"));
+		const stampToken = crypto.randomUUID();
+		await writeLibraryStamp(target, stampToken);
+		const operationId = crypto.randomUUID();
+		const claim = await claimCopyOperation(target, { operationId });
+		if (claim.status !== "claimed") throw new Error(`the planted journal must claim, got '${claim.status}'`);
+		await recordCopyPhase(target, operationId, { phase: "published", libraryToken: stampToken });
+		const read = await readLocationSelection(boot.settingsFile);
+		if (read.status !== "ok") throw new Error("the planted record must read back ok");
+		await writeLocationSelection(boot.settingsFile, {
+			...read.record,
+			pendingChoice: { location: target, operationId, chosenAt: new Date().toISOString() },
+		});
+		const overrideDir = await mkdtemp(join(tmpdir(), "vt-boot-override-"));
+
+		const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, { dataDir: overrideDir })));
+
+		expect(resolution.decision).toBe("explicit-data-override");
+		expect(resolution.dataDir).toBe(overrideDir);
+		expect(resolution.switchApplied).toBeNull();
+		expect(resolution.activeLocation).toBeUndefined();
+		const untouched = await readLocationSelection(boot.settingsFile);
+		if (untouched.status !== "ok") throw new Error("the record must read back ok");
+		expect(untouched.record.activeLocation).toBe(active);
+		expect(untouched.record.pendingChoice?.operationId).toBe(operationId);
 	});
 
 	it("a relative data override resolves against the shell's working directory — today's meaning", async () => {

@@ -94,6 +94,7 @@ import { walkCopyTree, type CopyMode, type WalkedCopyFile } from "./copy-walk.js
 import {
 	claimCopyOperation,
 	copyOperationPaths,
+	isPublishedCopyPhase,
 	readCopyJournal,
 	recordCopyPhase,
 	releaseCopyOperation,
@@ -408,10 +409,11 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		}
 		claimed = true;
 		// A RECLAIMED journal is a resumed operation's material: a phase at
-		// or past `published` means the tree is already in place — never
-		// re-published over as if it were fresh; the restart recovery that
-		// owns the resume is DS-8's, and this refusal carries the facts.
-		if (claim.status === "reclaimed" && (claim.journal.phase === "published" || claim.journal.phase === "choice-staged" || claim.journal.phase === "staging-refused")) {
+		// or past the publication boundary means the tree is already in
+		// place — never re-published over as if it were fresh; the restart
+		// recovery that owns the resume is DS-8's, and this refusal carries
+		// the facts.
+		if (claim.status === "reclaimed" && isPublishedCopyPhase(claim.journal.phase)) {
 			return refused(
 				"target_reserved",
 				`the target already holds this operation's published library (phase ${claim.journal.phase}, published ${claim.journal.publishedAt ?? "unknown"}) — the resume is the restart recovery's, never a second copy`,
@@ -643,11 +645,11 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		// The cleanup tail — cancellation, refusal and throw alike: only
 		// the material this run claimed (positively identified by the
 		// journal that names this operation) is removed, and never past
-		// publication (a journal that says `published` is the recovery's
+		// the publication boundary (a published journal is the recovery's
 		// record, not litter).
 		if (claimed) {
 			const journal = await readCopyJournal(targetReal);
-			if (journal.status === "ok" && journal.journal.operationId === operationId && journal.journal.phase !== "published" && journal.journal.phase !== "choice-staged" && journal.journal.phase !== "staging-refused") {
+			if (journal.status === "ok" && journal.journal.operationId === operationId && !isPublishedCopyPhase(journal.journal.phase)) {
 				await releaseCopyOperation(targetReal, operationId).catch((error: unknown) => {
 					log(`[copy] the interrupted operation's directory could not be released (${error instanceof Error ? error.message : String(error)})`);
 				});

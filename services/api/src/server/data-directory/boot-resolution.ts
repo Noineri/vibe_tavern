@@ -59,7 +59,8 @@ import {
 	type SwitchingUnavailableReason,
 } from "./location-policy.js";
 import { resolveFirstUse } from "./first-use.js";
-import type { SelectionRejectionReason } from "./selection-store.js";
+import type { LibraryIdentity, SelectionRejectionReason } from "./selection-store.js";
+import { applyPendingBootSwitch, type PendingSwitchApply } from "./switch-activation.js";
 
 /** The two environment overrides the wiring reads, by their production
  *  names — injectable so a test never mutates the real environment. The
@@ -124,6 +125,22 @@ export interface ResolvedBootDataRoot {
 	 *  answer carries no anchor. */
 	readonly webBundleAnchor: string;
 	readonly firstUse: BootFirstUse;
+	/** The switch this boot applied (DS-8) — `applied` when a staged pending
+	 *  choice became the active location at this restart, `not-applied` with
+	 *  its stable reason when the target did not verify (the pending stays
+	 *  for a later restart; the boot opens the record's active location),
+	 *  null when the record carried no pending choice. Facts only — the
+	 *  interface's sentence for the waiting switch is agreed with the owner
+	 *  before wave 4. */
+	readonly switchApplied: PendingSwitchApply | null;
+	/** The established record's identity (DS-8's boot identity check input):
+	 *  present exactly when a completed selection record governs this boot
+	 *  (`firstUse` "open" — after any apply), undefined for an overridden,
+	 *  freshly initialized or unmanaged boot, where no record-based check
+	 *  applies. Carries the settings file the record lives in (the
+	 *  re-confirm's write target) and the identity the active location was
+	 *  last confirmed under (the token the comparison reads). */
+	readonly activeLocation: { readonly settingsFile: string; readonly activeIdentity: LibraryIdentity } | undefined;
 }
 
 /** The explicit first-use choice the machine never makes: an existing local
@@ -225,7 +242,11 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 	}
 
 	// 1. The explicit override wins above the record and the seed — the
-	//    first-use resolver is never consulted for it.
+	//    first-use resolver is never consulted for it, and DS-8's apply sits
+	//    behind this very check: a pending choice staged while the variable
+	//    is set waits (never applied, never cancelled) — the override stays
+	//    authoritative, and the interface explains the waiting switch in
+	//    wave 4.
 	if (policy.decision === "explicit-data-override") {
 		return {
 			kind: "resolved",
@@ -236,6 +257,8 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 			channelDefaultDataDir: policy.channelDefaultDataDir,
 			webBundleAnchor: policy.webBundleAnchor,
 			firstUse: { status: "overridden" },
+			switchApplied: null,
+			activeLocation: undefined,
 		};
 	}
 
@@ -265,14 +288,34 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 		};
 	}
 
-	// `open` or `initialized` — a root is named. The FINAL policy call
-	// re-derives the paths under it (the dbPath's one derivation, the same
-	// meaning the runtime-store seam applies at the store open), and the
-	// transaction's row is the boot-log fact the wiring logs once.
+	// `open` or `initialized` — a root is named. An `open` boot first runs
+	// DS-8's apply: the pending choice a copy staged becomes the active
+	// location only here, operation-scoped and verified against the target's
+	// journal and stamp (switch-activation.ts); the boot then continues from
+	// the record the apply answered — the NEW active location when the switch
+	// landed, the record's own active location untouched when it did not
+	// (the pending stays for a later restart; neither library is lost).
+	let switchApplied: PendingSwitchApply | null = null;
+	let openDataDir = firstUse.dataDir;
+	let openIdentity: LibraryIdentity | undefined;
+	if (firstUse.status === "open") {
+		const activation = await applyPendingBootSwitch(policy.settingsFile, firstUse.record);
+		switchApplied = activation.apply;
+		openDataDir = activation.record.activeLocation;
+		openIdentity = activation.record.activeIdentity;
+		if (switchApplied !== null) {
+			const suffix = switchApplied.state === "not-applied" ? ` (${switchApplied.refusalReason})` : "";
+			console.log(`[data-root] Pending switch ${switchApplied.state}${suffix}: ${switchApplied.target}`);
+		}
+	}
+	// The FINAL policy call re-derives the paths under the root that won
+	// (the dbPath's one derivation, the same meaning the runtime-store seam
+	// applies at the store open), and the transaction's row is the boot-log
+	// fact the wiring logs once.
 	if (firstUse.status === "initialized") {
 		console.log(`[data-root] First-use initialization (${firstUse.via}): ${firstUse.dataDir}`);
 	}
-	const final = resolveLocationPolicy(policyInput(firstUse.dataDir));
+	const final = resolveLocationPolicy(policyInput(openDataDir));
 	if (!final.managed) {
 		// Unreachable by construction — the same install kind answered managed
 		// above and the policy is pure in its inputs — but stated as a guard
@@ -294,5 +337,10 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 			firstUse.status === "initialized"
 				? { status: "initialized", via: firstUse.via }
 				: { status: "open" },
+		switchApplied,
+		activeLocation:
+			openIdentity === undefined
+				? undefined
+				: { settingsFile: policy.settingsFile, activeIdentity: openIdentity },
 	};
 }
