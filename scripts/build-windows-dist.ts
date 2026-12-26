@@ -3,39 +3,43 @@
  *
  * Mirrors scripts/build-linux-dist.ts for Windows. Produces a
  * self-contained archive a user can download, extract, and run:
- *   - out/windows-dist/vibe-tavern.exe   (compiled standalone server)
- *   - out/windows-dist/web/              (pre-built frontend SPA)
- *   - out/windows-dist/tokenizers/       (runtime tokenizer JSON files)
- *   - out/windows-dist/drizzle/          (SQLite DB migrations)
- *   - out/windows-dist/prompts/          (AI assistant prompt files)
- *   - out/windows-dist/data/             (the ZIP-only fresh-install seed)
+ *   - out/windows-dist/                (the composed distribution)
  *   - out/vibe-tavern-windows-x64.zip
+ *
+ * The payload — the compiled executable and the runtime trees beside it —
+ * is not spelled here: the ONE accounting is the verified Windows payload
+ * inventory (`services/api/src/domain/data-directory/
+ * windows-payload-inventory.ts`, DS-9 of the data-directory switch plan),
+ * consumed through `scripts/_windows-payload.ts`. The trees are composed
+ * from the repository's sources, the executable is compiled in, and the
+ * built distribution is verified through the inventory before the archive
+ * is written — a payload that cannot run is never packaged.
+ *
+ * The one thing the archive holds beside the payload is the
+ * fresh-install seed under `data/` — a package marker (DS-3 of the
+ * data-directory switch plan), never user data: absent in the installer,
+ * skipped by every updater swap (data/ is protected), and excluded from
+ * backups (DATA_DIR_EXCLUSIONS).
  *
  * Usage:
  *   bun run build:windows-dist
  *
  * The archive contains ONLY runtime files — no Docker configs,
- * no source code, no node_modules, no dev tooling. The one thing beyond
- * runtime files is the fresh-install seed under data/ — a package marker
- * (DS-3 of the data-directory switch plan), never user data: absent in the
- * installer, skipped by every updater swap (data/ is protected), and
- * excluded from backups (DATA_DIR_EXCLUSIONS).
+ * no source code, no node_modules, no dev tooling.
  */
 
-import { cp, mkdir, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { pathExists } from "./_fs.js";
-import { copyPromptAssets } from "./_prompt-assets.js";
 import { VERSION } from "./_version.js";
 import { serverCompileBuildOptions } from "./_server-compile.js";
+import { composeWindowsPayload, repoWindowsPayloadSources, verifyBuiltWindowsPayload } from "./_windows-payload.js";
+import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
 import { writeFreshInstallSeed } from "../services/api/src/server/data-directory/fresh-install-seed.js";
 
 const ROOT = resolve(import.meta.dir, "..");
 const OUT = join(ROOT, "out");
 const DIST = join(OUT, "windows-dist");
 const ARCHIVE = join(OUT, "vibe-tavern-windows-x64.zip");
-const WEB_SOURCE = join(ROOT, "out", "apps", "web");
-const WEB_TARGET = join(DIST, "web");
 
 async function step(label: string, fn: () => Promise<void>) {
 	console.log(`\n🔨 ${label}`);
@@ -60,14 +64,6 @@ async function run(command: string[], cwd = ROOT) {
 	}
 }
 
-async function copyRequiredDir(source: string, target: string, label: string) {
-	if (!(await pathExists(source))) {
-		throw new Error(`${label} source not found: ${source}`);
-	}
-	await cp(source, target, { recursive: true });
-	console.log(`   → ${target}`);
-}
-
 async function main() {
 	console.log("📦 Vibe Tavern — Windows Distribution Build\n");
 	console.log(`   Version: ${VERSION}`);
@@ -88,49 +84,16 @@ async function main() {
 		await run(["bun", "run", "--filter", "@vibe-tavern/web", "build"]);
 	});
 
-	// ── Step 3: Copy frontend ──────────────────────────────────────────────
+	// ── Step 3: Compose the payload trees (the inventory's list) ───────────
 
-	await step("Copying frontend to distribution", async () => {
-		if (!(await Bun.file(join(WEB_SOURCE, "index.html")).exists())) {
-			throw new Error(`Frontend not found at ${WEB_SOURCE}. Build may have failed.`);
-		}
-		await cp(WEB_SOURCE, WEB_TARGET, { recursive: true });
-		console.log(`   → ${WEB_TARGET}`);
-	});
-
-	// ── Step 4: Copy tokenizer files ───────────────────────────────────────
-
-	await step("Copying tokenizer files", async () => {
-		await copyRequiredDir(
-			join(ROOT, "services", "api", "assets", "tokenizers"),
-			join(DIST, "tokenizers"),
-			"Tokenizer",
-		);
-	});
-
-	// ── Step 5: Copy AI assistant prompt files ─────────────────────────────
-
-	await step("Copying AI assistant prompt files", async () => {
-		const promptDir = join(ROOT, "services", "api", "assets");
-		// Flat *.md + every nested prompt tree (coauthor/, experience-copilot/)
-		// via the shared copier — see _prompt-assets.ts history.
-		const targets = await copyPromptAssets(promptDir, join(DIST, "prompts"));
+	await step("Composing the payload trees (the inventory's list)", async () => {
+		const targets = await composeWindowsPayload(DIST, repoWindowsPayloadSources(ROOT));
 		for (const target of targets) {
 			console.log(`   → ${target}`);
 		}
 	});
 
-	// ── Step 6: Copy DB migrations ─────────────────────────────────────────
-
-	await step("Copying DB migrations", async () => {
-		await copyRequiredDir(
-			join(ROOT, "packages", "db", "drizzle"),
-			join(DIST, "drizzle"),
-			"DB migrations",
-		);
-	});
-
-	// ── Step 7: Write the ZIP-only fresh-install seed ───────────────────────
+	// ── Step 4: Write the ZIP-only fresh-install seed ───────────────────────
 
 	// DS-3 of the data-directory switch plan: the package-only marker under
 	// the updater-protected data/ root. A first boot reads it to tell a
@@ -142,12 +105,15 @@ async function main() {
 		console.log(`   → ${seedPath}`);
 	});
 
-	// ── Step 8: Compile standalone binary ──────────────────────────────────
+	// ── Step 5: Compile standalone binary ──────────────────────────────────
 
 	await step("Compiling standalone binary", async () => {
 		const entrypoint = join(ROOT, "services", "api", "src", "server", "standalone-server.ts");
-		const outfile = join(DIST, "vibe-tavern"); // Bun appends .exe on Windows
-		const finalOutfile = join(DIST, "vibe-tavern.exe");
+		// The shipped name is the inventory's own (one spelling, where the
+		// payload is defined); Bun appends `.exe` at compile time, so the
+		// build's outfile is the name without it.
+		const finalOutfile = join(DIST, WINDOWS_EXECUTABLE_NAME);
+		const outfile = finalOutfile.replace(/\.exe$/, "");
 		const iconPath = join(ROOT, "apps", "web", "public", "logo.ico");
 
 		if (!(await Bun.file(entrypoint).exists())) {
@@ -185,7 +151,19 @@ async function main() {
 		console.log(`   → ${finalOutfile}`);
 	});
 
-	// ── Step 9: Create zip archive (PowerShell Compress-Archive) ────────────
+	// ── Step 6: Verify the built distribution through the inventory ────────
+
+	// DS-9: the archive ships only a payload the inventory proves runnable —
+	// the executable and every loader's probe answered present on the tree
+	// this build just produced. A refusal names the missing resource; the
+	// step() above turns it into exit 1.
+	await step("Verifying the built distribution (the payload inventory)", async () => {
+		const inventory = await verifyBuiltWindowsPayload(DIST);
+		const megabytes = (inventory.totalBytes / (1024 * 1024)).toFixed(1);
+		console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified`);
+	});
+
+	// ── Step 7: Create zip archive (PowerShell Compress-Archive) ────────────
 
 	await step("Packaging archive", async () => {
 		await run([
@@ -203,7 +181,7 @@ async function main() {
 	console.log(`   Archive: ${ARCHIVE}`);
 	console.log("\n   To run:");
 	console.log("     Extract vibe-tavern-windows-x64.zip");
-	console.log("     Double-click vibe-tavern.exe");
+	console.log(`     Double-click ${WINDOWS_EXECUTABLE_NAME}`);
 	console.log("\n   The server starts on http://127.0.0.1:8787");
 }
 

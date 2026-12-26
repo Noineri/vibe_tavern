@@ -1,9 +1,18 @@
 /**
  * Standalone build pipeline for Vibe Tavern.
  *
- * Produces a self-contained out/standalone/ directory with:
- *   - vibe-tavern.exe (compiled standalone server)
- *   - web/index.html + assets (pre-built frontend)
+ * Produces a self-contained out/standalone/ directory — the tree the
+ * installer packages (`installer/vibe-tavern.iss`) and the Windows
+ * distribution's program folder. The payload — the compiled executable
+ * and the runtime trees beside it — is not spelled here: the ONE
+ * accounting is the verified Windows payload inventory
+ * (`services/api/src/domain/data-directory/
+ * windows-payload-inventory.ts`, DS-9 of the data-directory switch
+ * plan), consumed through `scripts/_windows-payload.ts`. The trees are
+ * composed from the repository's sources, the executable is compiled in
+ * (with the built frontend embedded as well — see the compile step), and
+ * a Windows-built tree is verified through the inventory before the
+ * build reports done.
  *
  * Usage:
  *   bun scripts/build-standalone.ts
@@ -14,25 +23,25 @@
  *
  * Output:
  *   out/standalone/
- *     vibe-tavern.exe
- *     web/
- *       index.html
- *       assets/
- *       fonts/
- *       ...
+ *     vibe-tavern.exe (compiled standalone server)
+ *     the payload trees beside it (the inventory's list, composed by
+ *     scripts/_windows-payload.ts)
  */
 
 import { join, resolve } from "node:path";
-import { cp, mkdir, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { pathExists } from "./_fs.js";
-import { copyPromptAssets } from "./_prompt-assets.js";
 import { VERSION } from "./_version.js";
 import { serverCompileBuildOptions } from "./_server-compile.js";
+import { composeWindowsPayload, repoWindowsPayloadSources, verifyBuiltWindowsPayload } from "./_windows-payload.js";
+import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
 
 const ROOT = resolve(import.meta.dir, "..");
 const STANDALONE_OUT = join(ROOT, "out", "standalone");
 const WEB_SOURCE = join(ROOT, "out", "apps", "web");
-const WEB_TARGET = join(STANDALONE_OUT, "web");
+// The shipped binary's name — the inventory's own Windows spelling; a
+// non-Windows run of this script ships the stem for the Linux channel.
+const BIN_NAME = process.platform === "win32" ? WINDOWS_EXECUTABLE_NAME : WINDOWS_EXECUTABLE_NAME.replace(/\.exe$/, "");
 
 async function step(label: string, fn: () => Promise<void>) {
 	console.log(`\n🔨 ${label}`);
@@ -50,7 +59,7 @@ async function main() {
 	console.log(`   Output: ${STANDALONE_OUT}`);
 	console.log(`   Version: ${VERSION}`);
 
-	// ── Step 1: Clean previous output ────────────────────────────────────
+	// ── Step 1: Clean out/standalone/ ────────────────────────────────────
 
 	await step("Cleaning out/standalone/", async () => {
 		if (await pathExists(STANDALONE_OUT)) {
@@ -74,59 +83,23 @@ async function main() {
 		}
 	});
 
-	// ── Step 3: Copy frontend to out/standalone/web/ ─────────────────────
+	// ── Step 3: Compose the payload trees (the inventory's list) ──────────
 
-	await step("Copying frontend to out/standalone/web/", async () => {
-		if (!(await Bun.file(join(WEB_SOURCE, "index.html")).exists())) {
-			throw new Error(`Frontend not found at ${WEB_SOURCE}. Build may have failed.`);
-		}
-		await cp(WEB_SOURCE, WEB_TARGET, { recursive: true });
-		console.log(`   → ${WEB_TARGET}`);
-	});
-
-	// ── Step 3b: Copy tokenizer files to out/standalone/tokenizers/ ───────
-
-	await step("Copying tokenizer files to out/standalone/tokenizers/", async () => {
-		const tokenizerSource = join(ROOT, "services", "api", "assets", "tokenizers");
-		const tokenizerTarget = join(STANDALONE_OUT, "tokenizers");
-		if (!(await pathExists(tokenizerSource))) {
-			throw new Error(`Tokenizer source not found: ${tokenizerSource}`);
-		}
-		await cp(tokenizerSource, tokenizerTarget, { recursive: true });
-		console.log(`   → ${tokenizerTarget}`);
-	});
-
-	// ── Step 3c: Copy AI assistant prompt files to out/standalone/prompts/ ────────
-
-	await step("Copying AI assistant prompt files", async () => {
-		const promptDir = join(ROOT, "services", "api", "assets");
-		// Flat *.md + every nested prompt tree (coauthor/, experience-copilot/)
-		// via the shared copier — see _prompt-assets.ts history.
-		const targets = await copyPromptAssets(promptDir, join(STANDALONE_OUT, "prompts"));
+	await step("Composing the payload trees (the inventory's list)", async () => {
+		const targets = await composeWindowsPayload(STANDALONE_OUT, repoWindowsPayloadSources(ROOT));
 		for (const target of targets) {
 			console.log(`   → ${target}`);
 		}
 	});
 
-	// ── Step 3d: Copy DB migrations to out/standalone/drizzle/ ────────────
-
-	await step("Copying DB migrations to out/standalone/drizzle/", async () => {
-		const drizzleSource = join(ROOT, "packages", "db", "drizzle");
-		const drizzleTarget = join(STANDALONE_OUT, "drizzle");
-		if (!(await pathExists(drizzleSource))) {
-			throw new Error(`DB migrations source not found: ${drizzleSource}`);
-		}
-		await cp(drizzleSource, drizzleTarget, { recursive: true });
-		console.log(`   → ${drizzleTarget}`);
-	});
-
-	// ── Step 4: Compile standalone server ────────────────────────
+	// ── Step 4: Compile standalone server ────────────────────────────────
 
 	await step("Compiling standalone binary (Bun.build API)", async () => {
 		const entrypoint = join(ROOT, "services", "api", "src", "server", "standalone-server.ts");
-		const ext = process.platform === "win32" ? ".exe" : "";
-		const binName = `vibe-tavern${ext}`;
-		const outfile = join(STANDALONE_OUT, "vibe-tavern"); // Bun automatically adds .exe
+		// The build's outfile is always the stem — Bun appends `.exe` at
+		// compile time on Windows; the shipped name (BIN_NAME) is what the
+		// existence check below expects.
+		const outfile = join(STANDALONE_OUT, BIN_NAME.replace(/\.exe$/, ""));
 
 		if (!(await Bun.file(entrypoint).exists())) {
 			throw new Error(`Entrypoint not found: ${entrypoint}`);
@@ -171,7 +144,7 @@ async function main() {
 			throw new Error("Bun.build API failed");
 		}
 
-		const finalOutfile = join(STANDALONE_OUT, binName);
+		const finalOutfile = join(STANDALONE_OUT, BIN_NAME);
 		if (!(await Bun.file(finalOutfile).exists())) {
 			throw new Error(`Expected output not found: ${finalOutfile}`);
 		}
@@ -179,11 +152,25 @@ async function main() {
 		console.log(`   → ${finalOutfile}`);
 	});
 
+	// ── Step 5: Verify the built distribution through the inventory ──────
+
+	// The inventory is the WINDOWS payload (DS-9): it verifies the tree a
+	// Windows run of this script just produced — the executable's name and
+	// the trees the installer packages next. A Linux run builds the same
+	// composed trees for the Linux channel, which the plan keeps outside
+	// this inventory; nothing platform-conditional enters the payload.
+	if (process.platform === "win32") {
+		await step("Verifying the built distribution (the payload inventory)", async () => {
+			const inventory = await verifyBuiltWindowsPayload(STANDALONE_OUT);
+			const megabytes = (inventory.totalBytes / (1024 * 1024)).toFixed(1);
+			console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified`);
+		});
+	}
+
 	// ── Done ─────────────────────────────────────────────────────────────
 
-	const ext = process.platform === "win32" ? ".exe" : "";
 	console.log("\n✅ Standalone build complete!");
-	console.log(`   Run: ${join(STANDALONE_OUT, `vibe-tavern${ext}`)}`);
+	console.log(`   Run: ${join(STANDALONE_OUT, BIN_NAME)}`);
 }
 
 main();
