@@ -699,8 +699,11 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	// recovery app built by the first failure already carries the retry that
 	// calls runStartAttempt again — a function declaration and a const it
 	// reads is the plain way. The base seams come from recovery-mode.ts (the
-	// recovery concern's home, next to the app they serve).
-	const recoveryActions: RecoveryActions = { ...runtimeRecoveryActions(config), retry: runStartAttempt };
+	// recovery concern's home, next to the app they serve). DS-8: the const is
+	// per-ATTEMPT — a retryable boot re-resolves its root below, and a second
+	// failure's recovery app must offer the restore button over the location
+	// the re-resolved attempt used, never the first attempt's stale paths.
+	let recoveryActions: RecoveryActions = { ...runtimeRecoveryActions(config), retry: runStartAttempt };
 
 	// The ONE start attempt, runnable again by the recovery screen's retry
 	// button (SU-11/B3). Safe to re-run exactly while the store never opened:
@@ -715,18 +718,34 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	async function runStartAttempt(): Promise<void> {
 		fetchHandler = loadingHandler;
 		startupEvents.length = 0;
+		// The config THIS attempt runs with (DS-8): the passed config, or the
+		// fresh answer of the retryable resolution below.
+		let attemptConfig: ServerRuntimeConfig = config;
 		try {
+			// DS-8: the retryable resolution — every attempt (the first AND
+			// every recovery retry) re-resolves through the entry point's ONE
+			// mapping when the boot owns one. A typed location refusal throws
+			// into the catch below and becomes the named recovery state (the
+			// recovery app's retry genuinely re-resolves: reconnect the
+			// drive, press Retry); a successful re-resolution continues from
+			// its fresh answer — the resolution is idempotent (a completed
+			// record opens; a staged switch applies once), and the recovery
+			// actions follow the config the attempt actually used.
+			if (config.resolveBoot !== undefined) {
+				attemptConfig = { ...config, ...(await config.resolveBoot()) };
+				recoveryActions = { ...runtimeRecoveryActions(attemptConfig), retry: runStartAttempt };
+			}
 			const app = await createRuntimeApp({
-				mode: config.mode,
+				mode: attemptConfig.mode,
 				siwcHeadlessPort,
-				rootDir: config.rootDir,
-				dataDir: config.dataDir,
-				assetsDir: config.assetsDir,
-				staticDir: config.staticEnabled ? config.staticDir : undefined,
-				logsDir: config.logsDir,
-				extraDataDirs: config.extraDataDirs,
-				embeddedWebFiles: config.embeddedWebFiles,
-				activeLocation: config.activeLocation,
+				rootDir: attemptConfig.rootDir,
+				dataDir: attemptConfig.dataDir,
+				assetsDir: attemptConfig.assetsDir,
+				staticDir: attemptConfig.staticEnabled ? attemptConfig.staticDir : undefined,
+				logsDir: attemptConfig.logsDir,
+				extraDataDirs: attemptConfig.extraDataDirs,
+				embeddedWebFiles: attemptConfig.embeddedWebFiles,
+				activeLocation: attemptConfig.activeLocation,
 				onStartupProgress: collectStartupProgress,
 			});
 

@@ -57,6 +57,7 @@ import { writeFreshInstallSeed } from "../src/server/data-directory/fresh-instal
 import type { InstallKind } from "../src/domain/update/install-kind.js";
 import type { SelectionRejectionReason } from "../src/server/data-directory/selection-store.js";
 import {
+	DataLocationRefusedError,
 	DataRootUnresolvedError,
 	describeBootRefusal,
 	resolveBootDataRoot,
@@ -213,9 +214,15 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 		expect(await readFile(boot.settingsFile, "utf8")).toBe(before);
 	});
 
-	it("an interrupted first-use resumes at the record's named location and completes", async () => {
+	it("an interrupted first-use resumes at the record's named location and completes — where the crashed run's stamp write landed (DS-8: the resume's standing-library window)", async () => {
 		const boot = await freshManagedBoot();
 		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-resume-"));
+		// The crash window AFTER the transaction's stamp write: the library's
+		// first durable write stands, the record is still in-flight. DS-8's
+		// resume gate does not fire (a readable stamp means the library is
+		// there), and the transaction completes at the named location.
+		const crashedToken = mintLibraryIdentity().libraryToken;
+		await writeLibraryStamp(chosen, crashedToken);
 		await writeLocationSelection(
 			boot.settingsFile,
 			newSelectionRecord({
@@ -232,6 +239,37 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 		const read = await readLocationSelection(boot.settingsFile);
 		expect(read.status).toBe("ok");
 		if (read.status === "ok") expect(read.record.completedInitialization).toBe(true);
+	});
+
+	it("an interrupted first-use whose library is GONE refuses with the typed location_missing state — never re-created, never an empty library opened as the confirmed one (DS-8, the corrections' defect)", async () => {
+		const boot = await freshManagedBoot();
+		const chosen = await mkdtemp(join(tmpdir(), "vt-boot-resume-gone-"));
+		await writeLocationSelection(
+			boot.settingsFile,
+			newSelectionRecord({
+				activeLocation: chosen,
+				activeIdentity: mintLibraryIdentity(),
+				completedInitialization: false,
+			}),
+		);
+
+		let thrown: unknown = null;
+		try {
+			await resolveBootDataRoot(bootInput(boot));
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeInstanceOf(DataLocationRefusedError);
+		const refusal = thrown as DataLocationRefusedError;
+		expect(refusal.code).toBe("location_missing");
+		expect(refusal.facts.dataDir).toBe(chosen);
+		// Nothing was created at the named location and the record stands
+		// untouched — the state is recoverable, not silently replaced.
+		expect(await readLibraryStamp(chosen)).toBeNull();
+		const read = await readLocationSelection(boot.settingsFile);
+		if (read.status !== "ok") throw new Error("the in-flight record must still stand");
+		expect(read.record.completedInitialization).toBe(false);
 	});
 
 	it("a legacy standalone library is retained, never replaced by an empty portable default", async () => {

@@ -21,9 +21,11 @@
  */
 
 import { parseArgs } from "node:util";
-import { rememberBootedStorePaths, resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
-import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
+import { join } from "node:path";
+import { rememberBootedStorePaths, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
+import { DataLocationRefusedError, DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
+import type { RuntimeBootPaths } from "./server-runtime-config.js";
 import { getCurrentVersion, printVersion } from "./updater.js";
 import { runNpmCheckUpdate, runNpmUpdate } from "../domain/update/npm-update.js";
 
@@ -66,12 +68,30 @@ if (subcommand === "check-update") {
 }
 
 async function main() {
-	let paths: StandalonePaths;
+	// DS-8: the retryable resolution — the same contract as
+	// standalone-server.ts, anchored on the package root (this channel's
+	// program directory — the web bundle's and the settings file's anchor).
+	const resolveBoot = async (): Promise<RuntimeBootPaths> => {
+		// DS-4: the ONE data-root resolution, before startServerRuntime.
+		const paths: StandalonePaths = await resolveStandalonePaths({ baseDir: PACKAGE_ROOT });
+		// DS-7 of the data-directory switch plan: the process stays on the
+		// root it booted with until exit — recorded per resolution, so the
+		// update orchestrator's pre-update snapshot reads THIS root and never
+		// re-derives one from disk.
+		rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
+		return {
+			dataDir: paths.dataDir,
+			assetsDir: paths.assetsDir,
+			staticDir: paths.webDir,
+			staticEnabled: paths.webEnabled,
+			logsDir: paths.logsDir,
+			extraDataDirs: [paths.traceDir],
+			activeLocation: paths.location,
+		};
+	};
+	let boot: RuntimeBootPaths;
 	try {
-		// DS-4: the ONE data-root resolution, anchored on the package root
-		// (this channel's program directory — the web bundle's and the
-		// settings file's anchor), before startServerRuntime.
-		paths = await resolveStandalonePaths({ baseDir: PACKAGE_ROOT });
+		boot = await resolveBoot();
 	} catch (err) {
 		// The same refusal contract as standalone-server.ts: a data root the
 		// wiring will not resolve silently (an explicit first-use choice owed,
@@ -81,13 +101,33 @@ async function main() {
 			console.error("[npm] Start refused:", err.message);
 			process.exit(1);
 		}
+		// DS-8: the typed location refusal serves its NAMED state through the
+		// recovery app — the npm channel's bundle sits in the package root,
+		// so the refused boot serves it from there; the retry re-resolves.
+		if (err instanceof DataLocationRefusedError) {
+			console.error("[npm] Start refused:", err.message);
+			await startServerRuntime({
+				mode: "standalone",
+				dataDir: err.facts.dataDir,
+				assetsDir: join(err.facts.dataDir, "assets"),
+				staticDir: join(PACKAGE_ROOT, "web"),
+				staticEnabled: await Bun.file(join(PACKAGE_ROOT, "web", "index.html")).exists(),
+				host: process.env.VIBE_TAVERN_HOST ?? "0.0.0.0",
+				port: standaloneListenPort(),
+				logsDir: join(err.facts.dataDir, "logs"),
+				extraDataDirs: [join(err.facts.dataDir, "traces")],
+				shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
+				missingFrontendMessage:
+					"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
+				resolveBoot,
+			}).catch((fatal: unknown) => {
+				console.error("[npm] Fatal error:", fatal);
+				process.exit(1);
+			});
+			return;
+		}
 		throw err;
 	}
-	// DS-7 of the data-directory switch plan: the process stays on the
-	// root it booted with until exit — recorded once here, exactly as the
-	// standalone entry point does, so the update orchestrator's pre-update
-	// snapshot reads THIS root and never re-derives one from disk.
-	rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
 	// Same default as the standalone build: mobile access is a shipped feature
 	// and it needs a non-loopback bind. Deviating here would make "mobile access
 	// doesn't work" depend on which channel the user installed from.
@@ -97,18 +137,19 @@ async function main() {
 
 	await startServerRuntime({
 		mode: "standalone",
-		dataDir: paths.dataDir,
-		assetsDir: paths.assetsDir,
-		staticDir: paths.webDir,
-		staticEnabled: paths.webEnabled,
+		dataDir: boot.dataDir,
+		assetsDir: boot.assetsDir,
+		staticDir: boot.staticDir,
+		staticEnabled: boot.staticEnabled,
 		host,
-		port: paths.port,
-		logsDir: paths.logsDir,
-		extraDataDirs: [paths.traceDir],
+		port: standaloneListenPort(),
+		logsDir: boot.logsDir,
+		extraDataDirs: boot.extraDataDirs,
 		shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 		missingFrontendMessage:
 			"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
-		activeLocation: paths.location,
+		activeLocation: boot.activeLocation,
+		resolveBoot,
 	}).catch((err) => {
 		console.error("[npm] Fatal error:", err);
 		process.exit(1);

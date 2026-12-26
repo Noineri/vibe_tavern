@@ -72,4 +72,35 @@ export interface ServerRuntimeConfig {
 	/** DS-8's identity-pass input, threaded to createRuntimeApp (see
 	 *  RuntimeAppConfig.activeLocation). */
 	readonly activeLocation?: BootActiveLocation;
+	/**
+	 * DS-8's retryable resolution: the managed entry points' ONE mapping of a
+	 * fresh `resolveStandalonePaths` answer into the config fields the
+	 * resolution owns. Present when the boot resolves through the seam —
+	 * every start attempt (the first AND every recovery retry) calls it and
+	 * continues from its answer, so the location states the resolution
+	 * refuses with (DataLocationRefusedError — a missing drive, a
+	 * write-locked library) reach the user through the recovery app and the
+	 * retry genuinely re-resolves (reconnect the drive, press Retry).
+	 * Absent (prod-server, the unmanaged modes): today's behaviour — the
+	 * passed config fields stand as given.
+	 */
+	readonly resolveBoot?: () => Promise<RuntimeBootPaths>;
+}
+
+/**
+ * The config fields a boot resolution owns (DS-8) — what
+ * `ServerRuntimeConfig.resolveBoot` answers: the data root and every
+ * directory derived from it, plus the identity-pass input. The listen port
+ * and host are NOT here: they are environment-derived, not
+ * resolution-derived, and the early bind reads them before any attempt
+ * runs.
+ */
+export interface RuntimeBootPaths {
+	readonly dataDir: string;
+	readonly assetsDir: string;
+	readonly staticDir: string;
+	readonly staticEnabled: boolean;
+	readonly logsDir: string;
+	readonly extraDataDirs: readonly string[];
+	readonly activeLocation: BootActiveLocation | undefined;
 }

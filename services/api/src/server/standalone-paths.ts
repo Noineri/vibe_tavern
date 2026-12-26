@@ -120,6 +120,15 @@ export interface StandalonePathOptions {
 	readonly baseDir?: string;
 }
 
+/** The listen port's ONE derivation (VIBE_TAVERN_PORT, default 8787) —
+ *  environment-derived, never resolution-derived, so the entry points read
+ *  it for a REFUSED boot too (DS-8: a typed location refusal surfaces before
+ *  the resolution answered paths, and the refused boot still binds its
+ *  port to serve the named state through the recovery app). */
+export function standaloneListenPort(): number {
+	return Number(process.env.VIBE_TAVERN_PORT ?? "8787");
+}
+
 // ─── The booted store paths — the process's own root until exit ──────────────
 
 /**
@@ -239,7 +248,7 @@ export async function resolveStandalonePaths(
 		logsDir: resolve(dataDir, "logs"),
 		webDir,
 		webEnabled,
-		port: Number(process.env.VIBE_TAVERN_PORT ?? "8787"),
+		port: standaloneListenPort(),
 		location,
 	};
 }

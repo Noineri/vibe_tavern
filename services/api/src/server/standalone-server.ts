@@ -10,11 +10,12 @@
  *   bun services/api/src/server/standalone-server.ts
  */
 
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { rememberBootedStorePaths, resolveStandalonePaths, type StandalonePaths } from "./standalone-paths.js";
-import { DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
+import { rememberBootedStorePaths, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
+import { DataLocationRefusedError, DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
+import type { RuntimeBootPaths } from "./server-runtime-config.js";
 import { loadEmbeddedWebFiles } from "./embedded-web-assets.js";
 import {
 	cleanupOldInstall,
@@ -73,12 +74,33 @@ if (subcommand === "check-update") {
 }
 
 async function main() {
-	let paths: StandalonePaths;
-	try {
+	// DS-8: the retryable resolution — the entry point's ONE mapping of a
+	// fresh resolveStandalonePaths answer into the config fields the
+	// resolution owns. Every start attempt (the first AND every recovery
+	// retry) runs it, so the typed location refusals it throws become the
+	// named recovery states and the retry genuinely re-resolves. The memo
+	// write rides the closure: the update orchestrator's pre-update snapshot
+	// reads the root the CURRENT attempt booted with (DS-7's line — a running
+	// process stays on the root it booted with until exit).
+	const resolveBoot = async (): Promise<RuntimeBootPaths> => {
 		// DS-4: the ONE data-root resolution (through resolveStandalonePaths →
 		// the boot resolver) — before startServerRuntime, so every later
 		// consumer (directories, checks, restore, store open) derives from it.
-		paths = await resolveStandalonePaths();
+		const paths: StandalonePaths = await resolveStandalonePaths();
+		rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
+		return {
+			dataDir: paths.dataDir,
+			assetsDir: paths.assetsDir,
+			staticDir: paths.webDir,
+			staticEnabled: paths.webEnabled,
+			logsDir: paths.logsDir,
+			extraDataDirs: [paths.traceDir],
+			activeLocation: paths.location,
+		};
+	};
+	let boot: RuntimeBootPaths;
+	try {
+		boot = await resolveBoot();
 	} catch (err) {
 		// A refused data root (an explicit first-use choice owed, or a location
 		// record this build refuses) never starts the runtime: no directory is
@@ -90,14 +112,36 @@ async function main() {
 			console.error("[standalone] Start refused:", err.message);
 			process.exit(1);
 		}
+		// DS-8: a typed location refusal (the library missing, a write-locked
+		// or unwritable location) serves its NAMED state through the recovery
+		// app instead of a raw crash — the refused boot still binds its port
+		// (the recovery app is what the browser reaches), and the retry
+		// re-resolves (reconnect the drive, press Retry). No directory is
+		// created and no store opens.
+		if (err instanceof DataLocationRefusedError) {
+			console.error("[standalone] Start refused:", err.message);
+			await startServerRuntime({
+				mode: "standalone",
+				dataDir: err.facts.dataDir,
+				assetsDir: join(err.facts.dataDir, "assets"),
+				staticDir: join(dirname(process.execPath), "web"),
+				staticEnabled: false,
+				embeddedWebFiles: loadEmbeddedWebFiles(),
+				host: process.env.VIBE_TAVERN_HOST ?? "0.0.0.0",
+				port: standaloneListenPort(),
+				logsDir: join(err.facts.dataDir, "logs"),
+				extraDataDirs: [join(err.facts.dataDir, "traces")],
+				shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
+				missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
+				resolveBoot,
+			}).catch((fatal: unknown) => {
+				console.error("[standalone] Fatal error:", fatal);
+				process.exit(1);
+			});
+			return;
+		}
 		throw err;
 	}
-	// DS-7 of the data-directory switch plan: the process stays on the
-	// root it booted with until exit — recorded once here, so the update
-	// orchestrator's pre-update snapshot reads THIS root and never
-	// re-derives one from disk (a location record changed mid-process
-	// cannot move a running process's snapshot target).
-	rememberBootedStorePaths({ dataDir: paths.dataDir, dbPath: paths.dbPath });
 	// Non-loopback default: mobile access is a shipped feature and it needs a
 	// bind on all interfaces (the same default as the npm channel — see
 	// npm-server.ts; the listen host is the entry point's concern, not
@@ -124,25 +168,26 @@ async function main() {
 
 	await startServerRuntime({
 		mode: "standalone",
-		dataDir: paths.dataDir,
-		assetsDir: paths.assetsDir,
-		staticDir: paths.webDir,
-		staticEnabled: paths.webEnabled,
+		dataDir: boot.dataDir,
+		assetsDir: boot.assetsDir,
+		staticDir: boot.staticDir,
+		staticEnabled: boot.staticEnabled,
 		embeddedWebFiles: loadEmbeddedWebFiles(),
 		host,
-		port: paths.port,
-		logsDir: paths.logsDir,
-		extraDataDirs: [paths.traceDir],
+		port: standaloneListenPort(),
+		logsDir: boot.logsDir,
+		extraDataDirs: boot.extraDataDirs,
 		shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 		missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
-		activeLocation: paths.location,
+		activeLocation: boot.activeLocation,
+		resolveBoot,
 	}).catch((err) => {
 		console.error("[standalone] Fatal error:", err);
 		process.exit(1);
 	});
 
 	if (updatePending) {
-		await confirmUpdateHealthy(installDir, paths.port);
+		await confirmUpdateHealthy(installDir, standaloneListenPort());
 	}
 }
 
