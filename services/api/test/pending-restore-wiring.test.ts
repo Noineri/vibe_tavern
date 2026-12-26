@@ -354,13 +354,22 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 });
 
 describe("server-runtime placement — the source IS the order guarantee", () => {
+	// DS-8 moved the swap hook's call site into the data-location preparation
+	// (startup-data-location.ts, called by createRuntimeApp ahead of every
+	// other data step) — the boundary is the SAME one these rows have pinned
+	// since BR-6/CF-2, read at the call's new home: the wrapper is awaited,
+	// before the store open, with the sweep scheduled after it.
 	it("calls the wrapper awaited, textually before createRuntimeStore", async () => {
+		const locationModule = await readFile(join(import.meta.dir, "..", "src", "server", "startup-data-location.ts"), "utf8");
+		const locationCode = locationModule.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+		const swapCall = locationCode.indexOf("await swapPendingRestoreBeforeStore(");
+		expect(swapCall).toBeGreaterThanOrEqual(0);
 		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
 		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
+		const prepareCall = code.indexOf("prepareBootDataLocation(");
 		const storeCall = code.indexOf("createRuntimeStore(");
-		expect(swapCall).toBeGreaterThanOrEqual(0);
-		expect(storeCall).toBeGreaterThan(swapCall);
+		expect(prepareCall).toBeGreaterThanOrEqual(0);
+		expect(storeCall).toBeGreaterThan(prepareCall);
 	});
 
 	// CF-2: the restore-extraction leftovers' sweep is scheduled BETWEEN the
@@ -373,11 +382,11 @@ describe("server-runtime placement — the source IS the order guarantee", () =>
 	it("schedules the restore-extraction leftover sweep between the swap hook and the store open", async () => {
 		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
 		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
+		const prepareCall = code.indexOf("prepareBootDataLocation(");
 		const sweepCall = code.indexOf("scheduleRestoreLeftoverSweep(");
 		const storeCall = code.indexOf("createRuntimeStore(");
-		expect(swapCall).toBeGreaterThanOrEqual(0);
-		expect(sweepCall).toBeGreaterThan(swapCall);
+		expect(prepareCall).toBeGreaterThanOrEqual(0);
+		expect(sweepCall).toBeGreaterThan(prepareCall);
 		expect(storeCall).toBeGreaterThan(sweepCall);
 	});
 

@@ -412,17 +412,29 @@ describe("server-runtime wiring — recovery mode on failure (the source is the 
 	});
 
 	test("createRuntimeApp reports the pending-restore hook's outcome as an event (SU-12/A1)", async () => {
-		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
-		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
+		// DS-8 moved the swap hook's call site into the data-location
+		// preparation (startup-data-location.ts) — the wiring is the SAME
+		// two hops this row has pinned since SU-12/A1: the swap call wires
+		// the wrapper through `reportProgress`, and the preparation's call
+		// site wires the collector through `config.onStartupProgress`.
+		const locationModule = await readFile(join(import.meta.dir, "..", "src", "server", "startup-data-location.ts"), "utf8");
+		const locationCode = locationModule.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+		const swapCall = locationCode.indexOf("await swapPendingRestoreBeforeStore(");
 		expect(swapCall).toBeGreaterThanOrEqual(0);
-		const callSite = code.slice(swapCall, swapCall + 400);
+		const swapSite = locationCode.slice(swapCall, swapCall + 400);
 		// A marker's outcome is carried into the failure the screen reads —
 		// RV-3 moved the reporting INTO the wrapper (the boot never gets past
 		// a refusal, so the event must go out before the throw): the call
 		// wires the collector through `reportProgress`, and the wrapper's own
 		// wiring tests pin the event's content, refusal path included.
-		expect(callSite).toContain("reportProgress:");
-		expect(callSite).toContain("config.onStartupProgress");
+		expect(swapSite).toContain("reportProgress:");
+		expect(swapSite).toContain("deps.reportProgress");
+		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
+		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+		const prepareCall = code.indexOf("prepareBootDataLocation(");
+		expect(prepareCall).toBeGreaterThanOrEqual(0);
+		const prepareSite = code.slice(prepareCall, prepareCall + 500);
+		expect(prepareSite).toContain("reportProgress:");
+		expect(prepareSite).toContain("config.onStartupProgress");
 	});
 });

@@ -44,13 +44,19 @@ async function createFixture(): Promise<{ readonly root: string; readonly script
 	// resolver's error type stubbed beside the path seam, and the path stub
 	// refusing on demand.
 	await mkdir(join(serverDir, "data-directory"), { recursive: true });
+	// DS-8: the entry point's imports grew two seams the fixture stubs beside
+	// the path seam — the listen port's one derivation (the refused boot binds
+	// its port without a resolved root) and the typed location refusal class
+	// (the refused boot serves its named state through the runtime).
 	await Bun.write(join(serverDir, "data-directory", "boot-resolution.ts"), `
 export class DataRootUnresolvedError extends Error {}
+export class DataLocationRefusedError extends Error {}
 `);
 	await Bun.write(join(serverDir, "standalone-paths.ts"), `
 export function rememberBootedStorePaths(paths) {
 	console.log(\`stub:remember-booted \${paths.dataDir}/\${paths.dbPath}\`);
 }
+export function standaloneListenPort(): number { return 9999; }
 export async function resolveStandalonePaths() {
 	if (process.env.STUB_REFUSE_DATA_ROOT === "1") {
 		const { DataRootUnresolvedError } = await import("./data-directory/boot-resolution.js");
