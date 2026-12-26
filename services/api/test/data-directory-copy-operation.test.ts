@@ -38,7 +38,7 @@ import { copyOperationPaths, claimCopyOperation, recordCopyPhase, type CopyClaim
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
 import { confirmInitialSelection, identityForLibraryToken, readLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
-import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging, type RestoreHoldState } from "../src/domain/backup/restore-hold.js";
 import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
 import { createRestoreHoldMiddleware } from "../src/server/restore-hold-middleware.js";
 import { UpdateOrchestrator } from "../src/domain/update/update-orchestrator.js";
@@ -105,7 +105,10 @@ interface World {
 	readonly db: AppDb;
 	readonly settingsFile: string;
 	readonly target: string;
-	readonly preview: TargetInspection;
+	/** The preview's NARROWED empty answer — the runtime guard in freshWorld
+	 *  throws on any other kind, so the type carries the narrowing every
+	 *  `preview.target` read needs (the union member owns the facts). */
+	readonly preview: Extract<TargetInspection, { kind: "empty" }>;
 	readonly inspection: TargetInspectionInput;
 }
 
@@ -268,7 +271,10 @@ describe("the same-PC journey — a verified target is published, the source sta
 
 describe("the coordination — nothing starts beside the exclusive boundary", () => {
 	it("refuses while the restore hold is active, whatever its state", async () => {
-		const states: readonly [string, () => void][] = [
+		// The loop's label is the hold state's OWN type — the refusal's
+		// `holdState` fact is that union (an optional property), and the
+		// comparison must read like-with-like.
+		const states: readonly [RestoreHoldState, () => void][] = [
 			["preparing", beginRestorePreparation],
 			["staged", () => {
 				beginRestorePreparation();

@@ -64,7 +64,10 @@ async function freshWorld(): Promise<{
 	liveDbPath: string;
 	db: AppDb;
 	target: string;
-	preview: TargetInspection;
+	/** The preview's NARROWED empty answer — the runtime guard below throws
+	 *  on any other kind, so the type carries the narrowing every
+	 *  `preview.target` read needs (the union member owns the facts). */
+	preview: Extract<TargetInspection, { kind: "empty" }>;
 	inspection: TargetInspectionInput;
 }> {
 	const root = await mkdtemp(join(tmpdir(), "vt-ds7-fail-"));
