@@ -114,7 +114,10 @@ export interface WindowsPayloadVerificationOk {
 
 export type WindowsPayloadVerification = WindowsPayloadVerificationOk | WindowsPayloadRefusal;
 
-function assertAbsoluteDistribution(field: string, value: string): void {
+/** A distribution/program directory argument must be absolute — the loud
+ *  input validation both this inventory and the shipped-manifest module
+ *  (windows-payload-manifest.ts) throw. */
+export function assertAbsoluteDistribution(field: string, value: string): void {
 	if (value.length === 0 || !isAbsolute(value)) {
 		throw validation(`the Windows payload inventory's ${field} must be an absolute path`, {
 			reason: "path_not_absolute",

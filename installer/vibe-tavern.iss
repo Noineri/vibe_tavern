@@ -78,6 +78,11 @@ Source: "{#ProjectRoot}\out\standalone\tokenizers\*"; DestDir: "{app}\tokenizers
 Source: "{#ProjectRoot}\out\standalone\drizzle\*"; DestDir: "{app}\drizzle"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Prompt files
 Source: "{#ProjectRoot}\out\standalone\prompts\*"; DestDir: "{app}\prompts"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The verified payload's shipped inventory (DS-9): the manifest both build
+; scripts write beside the payload — the ground truth the installed program
+; is checked against (partial and mixed-version refusals,
+; services/api/src/domain/data-directory/windows-payload-manifest.ts).
+Source: "{#ProjectRoot}\out\standalone\.vibe-tavern-payload-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

@@ -15,11 +15,13 @@
  * built distribution is verified through the inventory before the archive
  * is written — a payload that cannot run is never packaged.
  *
- * The one thing the archive holds beside the payload is the
- * fresh-install seed under `data/` — a package marker (DS-3 of the
- * data-directory switch plan), never user data: absent in the installer,
- * skipped by every updater swap (data/ is protected), and excluded from
- * backups (DATA_DIR_EXCLUSIONS).
+ * What the archive holds beside the payload: the fresh-install seed under
+ * `data/` — a package marker (DS-3 of the data-directory switch plan),
+ * never user data: absent in the installer, skipped by every updater swap
+ * (data/ is protected), and excluded from backups (DATA_DIR_EXCLUSIONS) —
+ * and the shipped payload manifest at the root (DS-9 part 3): the
+ * verified inventory, the ground truth the extracted program is checked
+ * against.
  *
  * Usage:
  *   bun run build:windows-dist
@@ -32,7 +34,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { VERSION } from "./_version.js";
 import { serverCompileBuildOptions } from "./_server-compile.js";
-import { composeWindowsPayload, repoWindowsPayloadSources, verifyBuiltWindowsPayload } from "./_windows-payload.js";
+import { composeWindowsPayload, repoWindowsPayloadSources, verifyAndShipWindowsPayload } from "./_windows-payload.js";
 import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
 import { writeFreshInstallSeed } from "../services/api/src/server/data-directory/fresh-install-seed.js";
 
@@ -151,16 +153,18 @@ async function main() {
 		console.log(`   → ${finalOutfile}`);
 	});
 
-	// ── Step 6: Verify the built distribution through the inventory ────────
+	// ── Step 6: Verify the built distribution and ship its manifest ─────────
 
 	// DS-9: the archive ships only a payload the inventory proves runnable —
 	// the executable and every loader's probe answered present on the tree
 	// this build just produced. A refusal names the missing resource; the
-	// step() above turns it into exit 1.
-	await step("Verifying the built distribution (the payload inventory)", async () => {
-		const inventory = await verifyBuiltWindowsPayload(DIST);
+	// step() above turns it into exit 1. The verified inventory then ships
+	// BESIDE the payload as the manifest (DS-9 part 3) — the ground truth
+	// the extracted program is checked against.
+	await step("Verifying the built distribution and shipping its manifest", async () => {
+		const inventory = await verifyAndShipWindowsPayload(DIST);
 		const megabytes = (inventory.totalBytes / (1024 * 1024)).toFixed(1);
-		console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified`);
+		console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified, manifest shipped`);
 	});
 
 	// ── Step 7: Create zip archive (PowerShell Compress-Archive) ────────────

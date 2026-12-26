@@ -26,6 +26,8 @@
  *     vibe-tavern.exe (compiled standalone server)
  *     the payload trees beside it (the inventory's list, composed by
  *     scripts/_windows-payload.ts)
+ *     the shipped payload manifest — the verified inventory beside the
+ *     payload, packaged by the installer and checked against afterwards
  */
 
 import { join, resolve } from "node:path";
@@ -33,7 +35,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { pathExists } from "./_fs.js";
 import { VERSION } from "./_version.js";
 import { serverCompileBuildOptions } from "./_server-compile.js";
-import { composeWindowsPayload, repoWindowsPayloadSources, verifyBuiltWindowsPayload } from "./_windows-payload.js";
+import { composeWindowsPayload, repoWindowsPayloadSources, verifyAndShipWindowsPayload } from "./_windows-payload.js";
 import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -152,18 +154,21 @@ async function main() {
 		console.log(`   → ${finalOutfile}`);
 	});
 
-	// ── Step 5: Verify the built distribution through the inventory ──────
+	// ── Step 5: Verify the built distribution and ship its manifest ───────
 
 	// The inventory is the WINDOWS payload (DS-9): it verifies the tree a
 	// Windows run of this script just produced — the executable's name and
-	// the trees the installer packages next. A Linux run builds the same
-	// composed trees for the Linux channel, which the plan keeps outside
-	// this inventory; nothing platform-conditional enters the payload.
+	// the trees the installer packages next — and the verified inventory
+	// then ships BESIDE the payload as the manifest (DS-9 part 3): the
+	// installer packages it (vibe-tavern.iss) and the installed program is
+	// checked against it. A Linux run builds the same composed trees for
+	// the Linux channel, which the plan keeps outside this inventory;
+	// nothing platform-conditional enters the payload.
 	if (process.platform === "win32") {
-		await step("Verifying the built distribution (the payload inventory)", async () => {
-			const inventory = await verifyBuiltWindowsPayload(STANDALONE_OUT);
+		await step("Verifying the built distribution and shipping its manifest", async () => {
+			const inventory = await verifyAndShipWindowsPayload(STANDALONE_OUT);
 			const megabytes = (inventory.totalBytes / (1024 * 1024)).toFixed(1);
-			console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified`);
+			console.log(`   → ${inventory.entries.length} payload files, ${megabytes} MB — verified, manifest shipped`);
 		});
 	}
 

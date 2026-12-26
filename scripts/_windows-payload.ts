@@ -46,6 +46,7 @@ import { cp } from "node:fs/promises";
 import { join } from "node:path";
 import { pathExists } from "./_fs.js";
 import { copyPromptAssets } from "./_prompt-assets.js";
+import { writeWindowsPayloadManifest } from "../services/api/src/domain/data-directory/windows-payload-manifest.js";
 import {
 	collectWindowsPayloadInventory,
 	WINDOWS_EXECUTABLE_NAME,
@@ -128,4 +129,20 @@ export async function verifyBuiltWindowsPayload(distDir: string): Promise<Window
 		throw new Error(`the built distribution refused payload verification — ${describeWindowsPayloadRefusal(answer)}`);
 	}
 	return answer;
+}
+
+/**
+ * The build's ship step (DS-9 part 3): verify the built tree through the
+ * inventory, then write the verified inventory beside the payload as the
+ * shipped manifest — the ground truth the installed program is later
+ * checked against (`verifyShippedWindowsPayload` in the manifest module;
+ * the installer's `vibe-tavern.iss` packages the file into `{app}`). The
+ * manifest sits at the distribution root, OUTSIDE the enumerated trees,
+ * so it never enters the inventory it describes; writing it after the
+ * verification keeps it exactly the bytes the build proved runnable.
+ */
+export async function verifyAndShipWindowsPayload(distDir: string): Promise<WindowsPayloadInventory> {
+	const inventory = await verifyBuiltWindowsPayload(distDir);
+	await writeWindowsPayloadManifest(distDir, inventory);
+	return inventory;
 }

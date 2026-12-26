@@ -10,20 +10,26 @@
  *
  * Pins the ask's three:
  * - both distributions' contents — the composed payload plus, for the ZIP
- *   only, the fresh-install seed under `data/` (DS-3); the standalone
- *   holds no data root (the installed channels keep the per-user OS
- *   default);
+ * only, the fresh-install seed under `data/` (DS-3); the standalone
+ * holds no data root (the installed channels keep the per-user OS
+ * default); and, since part 3, the shipped manifest beside the payload
+ * in BOTH — the verified inventory, read back exactly as the
+ * verification answered it, and never a refused tree's;
  * - each exclusion the plan's line names — the installer marker, the
- *   uninstaller, every updater scratch name from the ONE list
- *   (`domain/update/update-rollback-names.ts`), the host's settings file
- *   (`ZIP_SETTINGS_FILENAME`) and a prior copy, planted beside the
- *   payload the way an installed copy accumulates them, stay outside the
- *   verified payload in either distribution;
+ * uninstaller, every updater scratch name from the ONE list
+ * (`domain/update/update-rollback-names.ts`), the host's settings file
+ * (`ZIP_SETTINGS_FILENAME`) and a prior copy, planted beside the
+ * payload the way an installed copy accumulates them, stay outside the
+ * verified payload in either distribution;
  * - the composition contract — exactly the inventory's enumerated trees
- *   are copied from the repository's sources (the prompts copier's
- *   `tokenizers` exclusion included), never a recursive mirror of a
- *   source root (the plan's "never recursively copy Program Files"), and
- *   a missing source or a refused verification fails the build loudly.
+ * are copied from the repository's sources (the prompts copier's
+ * `tokenizers` exclusion included), never a recursive mirror of a
+ * source root (the plan's "never recursively copy Program Files"), and
+ * a missing source or a refused verification fails the build loudly.
+ * Plus part 3's packaging pin: the installer's
+ * `installer/vibe-tavern.iss` [Files] ships the executable, every
+ * enumerated tree and the manifest — the installed channel's own copy
+ * of the ONE list.
  *
  * mkdtemp `vt-windows-build-` roots; no manual rm (the test:file
  * wrapper's private TEMP root is swept on exit). No env mutations, no
@@ -36,10 +42,18 @@ import { dirname, join } from "node:path";
 import {
 	composeWindowsPayload,
 	repoWindowsPayloadSources,
+	verifyAndShipWindowsPayload,
 	verifyBuiltWindowsPayload,
 	type WindowsPayloadSources,
 } from "./_windows-payload.js";
-import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
+import {
+	WINDOWS_EXECUTABLE_NAME,
+	WINDOWS_PAYLOAD_TREES,
+} from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
+import {
+	readWindowsPayloadManifest,
+	WINDOWS_PAYLOAD_MANIFEST_FILENAME,
+} from "../services/api/src/domain/data-directory/windows-payload-manifest.js";
 import { OLD_BACKUP_PREFIX, ROLLBACK_DIR_NAMES } from "../services/api/src/domain/update/update-rollback-names.js";
 import { ZIP_SETTINGS_FILENAME } from "../services/api/src/server/data-directory/location-policy.js";
 import { FRESH_INSTALL_SEED_FILENAME, writeFreshInstallSeed } from "../services/api/src/server/data-directory/fresh-install-seed.js";
@@ -244,10 +258,47 @@ describe("the verification — the build's own tree through the part-1 inventory
 	});
 });
 
+// ─── The ship step — the verified inventory shipped beside the payload ───────
+
+describe("the ship step — the verified inventory shipped beside the payload", () => {
+	it("writes the manifest exactly as the verification answered it, and never into the payload", async () => {
+		const { sources } = await buildSyntheticRepo();
+		const dist = await buildComposedDist(sources);
+
+		const inventory = await verifyAndShipWindowsPayload(dist);
+
+		expect(await pathExists(join(dist, WINDOWS_PAYLOAD_MANIFEST_FILENAME))).toBe(true);
+		const read = await readWindowsPayloadManifest(dist);
+		if (read.kind !== "ok") throw new Error(`expected the shipped manifest to read back; got ${JSON.stringify(read)}`);
+		expect(read.inventory.entries).toEqual(inventory.entries);
+		expect(read.inventory.totalBytes).toBe(inventory.totalBytes);
+		// The manifest is BESIDE the payload: the inventory it describes never
+		// counts it.
+		expect(read.inventory.entries.some((entry) => entry.path === WINDOWS_PAYLOAD_MANIFEST_FILENAME)).toBe(false);
+	});
+
+	it("refuses to ship a distribution the inventory refused — no manifest for a partial tree", async () => {
+		const { sources } = await buildSyntheticRepo();
+		const dist = await mkdtemp(join(tmpdir(), "vt-windows-build-"));
+		await composeWindowsPayload(dist, sources);
+
+		let thrown: unknown;
+		try {
+			await verifyAndShipWindowsPayload(dist);
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeInstanceOf(Error);
+		expect((thrown as Error).message).toContain("partial_payload");
+		expect(await pathExists(join(dist, WINDOWS_PAYLOAD_MANIFEST_FILENAME))).toBe(false);
+	});
+});
+
 // ─── Both distributions' contents ─────────────────────────────────────────────
 
 describe("both distributions' contents", () => {
-	it("the ZIP distribution: the verified payload plus the ZIP-only seed under data/, and nothing else", async () => {
+	it("the ZIP distribution: the verified payload, the shipped manifest and the ZIP-only seed under data/, and nothing else", async () => {
 		const { sources } = await buildSyntheticRepo();
 		const dist = await mkdtemp(join(tmpdir(), "vt-windows-build-"));
 		await composeWindowsPayload(dist, sources);
@@ -255,9 +306,10 @@ describe("both distributions' contents", () => {
 		await writeFreshInstallSeed(dist);
 		await Bun.write(join(dist, WINDOWS_EXECUTABLE_NAME), EXE_BYTES);
 
-		const inventory = await verifyBuiltWindowsPayload(dist);
+		const inventory = await verifyAndShipWindowsPayload(dist);
 
 		expect(await topLevelNames(dist)).toEqual([
+			WINDOWS_PAYLOAD_MANIFEST_FILENAME,
 			"data",
 			"drizzle",
 			"prompts",
@@ -268,23 +320,31 @@ describe("both distributions' contents", () => {
 		// The data root holds exactly the seed — a package marker, never user
 		// data.
 		expect(await topLevelNames(join(dist, "data"))).toEqual([FRESH_INSTALL_SEED_FILENAME]);
-		// The seed sits BESIDE the payload, never in it: the inventory's
-		// enumeration is the executable and the four trees, nothing else.
+		// The seed and the manifest sit BESIDE the payload, never in it: the
+		// inventory's enumeration is the executable and the four trees,
+		// nothing else.
 		const paths = inventory.entries.map((entry) => entry.path);
 		expect(paths).toEqual(EXPECTED_PAYLOAD_PATHS);
 		expect(paths.some((path) => path.startsWith("data/"))).toBe(false);
 	});
 
-	it("the standalone distribution: the verified payload alone — no data root, no seed", async () => {
+	it("the standalone distribution: the verified payload and the manifest alone — no data root, no seed", async () => {
 		const { sources } = await buildSyntheticRepo();
 		const dist = await buildComposedDist(sources);
 
-		const inventory = await verifyBuiltWindowsPayload(dist);
+		const inventory = await verifyAndShipWindowsPayload(dist);
 
 		// The installer packages this tree; the installed channels keep the
 		// per-user OS default as their fresh root and carry no marker
 		// (fresh-install-seed.ts's ZIP-only contract).
-		expect(await topLevelNames(dist)).toEqual(["drizzle", "prompts", "tokenizers", WINDOWS_EXECUTABLE_NAME, "web"]);
+		expect(await topLevelNames(dist)).toEqual([
+			WINDOWS_PAYLOAD_MANIFEST_FILENAME,
+			"drizzle",
+			"prompts",
+			"tokenizers",
+			WINDOWS_EXECUTABLE_NAME,
+			"web",
+		]);
 		expect(await pathExists(join(dist, "data"))).toBe(false);
 		expect(inventory.entries.map((entry) => entry.path)).toEqual(EXPECTED_PAYLOAD_PATHS);
 	});
@@ -332,6 +392,9 @@ async function plantInstalledSurroundings(dist: string): Promise<string[]> {
 }
 
 describe("each exclusion — none of it is payload, in either distribution", () => {
+	// Through the ship step the builds actually take, so the manifest rides
+	// the tree beside the planted surroundings — and stays just as outside
+	// the payload as everything else that is not the enumerated trees.
 	it("the ZIP distribution's verified payload holds none of the installed copy's surroundings", async () => {
 		const { sources } = await buildSyntheticRepo();
 		const dist = await mkdtemp(join(tmpdir(), "vt-windows-build-"));
@@ -348,7 +411,7 @@ describe("each exclusion — none of it is payload, in either distribution", () 
 		}
 		expect(top).toContain("data");
 
-		const inventory = await verifyBuiltWindowsPayload(dist);
+		const inventory = await verifyAndShipWindowsPayload(dist);
 
 		expect(inventory.entries.map((entry) => entry.path)).toEqual(EXPECTED_PAYLOAD_PATHS);
 		for (const entry of inventory.entries) {
@@ -368,13 +431,37 @@ describe("each exclusion — none of it is payload, in either distribution", () 
 			expect(top).toContain(name);
 		}
 
-		const inventory = await verifyBuiltWindowsPayload(dist);
+		const inventory = await verifyAndShipWindowsPayload(dist);
 
 		expect(inventory.entries.map((entry) => entry.path)).toEqual(EXPECTED_PAYLOAD_PATHS);
 		for (const entry of inventory.entries) {
 			for (const name of planted) {
 				expect(entry.path.startsWith(name)).toBe(false);
 			}
+		}
+	});
+});
+
+// ─── The installer packages the inventory's own list ──────────────────────────
+
+describe("the installer packages the inventory's own list — installer/vibe-tavern.iss [Files]", () => {
+	it("ships the executable, every enumerated tree and the manifest beside them", async () => {
+		// The installer's [Files] is the installed channel's packaging of the
+		// same one list: a tree the inventory added but the .iss forgot would
+		// ship a partial installation the build's own verification cannot
+		// see, and a missing manifest entry would ship a program with no
+		// ground truth to check against.
+		const iss = await Bun.file(join(import.meta.dir, "..", "installer", "vibe-tavern.iss")).text();
+
+		// The .iss spells the executable through its own AppExeName define —
+		// pin the define's VALUE to the inventory's name, and the [Files]
+		// entry that uses it.
+		expect(iss).toContain(`#define AppExeName "${WINDOWS_EXECUTABLE_NAME}"`);
+		expect(iss).toContain(`Source: "{#ProjectRoot}\\out\\standalone\\{#AppExeName}"`);
+		expect(iss).toContain(`Source: "{#ProjectRoot}\\out\\standalone\\${WINDOWS_PAYLOAD_MANIFEST_FILENAME}"`);
+		for (const tree of WINDOWS_PAYLOAD_TREES) {
+			expect(iss).toContain(`Source: "{#ProjectRoot}\\out\\standalone\\${tree}\\*"`);
+			expect(iss).toContain(`DestDir: "{app}\\${tree}"`);
 		}
 	});
 });
