@@ -193,27 +193,7 @@ export {
   modelCatalogRefreshRequestSchema, modelCatalogRefreshResponseSchema, modelOracleNoticeSchema,
   type ModelCatalogError, type ModelCatalogStatus, type ModelOracleNotice,
 } from "./model-oracle-schema.js";
-export {
-  clientProviderAuthorizationSchema, providerAuthorizationSchema, providerPlanBindingSchema,
-  providerOAuthAccountParamsSchema, providerOAuthBackgroundConsentSchema, providerOAuthEmptyRequestSchema,
-  providerOAuthFlowParamsSchema, providerOAuthFlowStatusSchema, providerOAuthLaunchPath,
-  providerOAuthLoginRequestSchema, providerOAuthLoginResponseSchema, providerOAuthSignOutResponseSchema,
-  providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
-  type ClientProviderAuthorization, type ProviderOAuthAccountSummary, type ProviderOAuthBackgroundConsent,
-  type ProviderOAuthFlowStatus, type ProviderOAuthLinkSummary, type ProviderOAuthLoginRequest,
-  type ProviderOAuthLoginResponse, type ProviderOAuthSignOutResponse, type ProviderOAuthStatus, type ProviderOAuthWelcomeResponse,
-} from "./provider-oauth-schema.js";
-export {
-  SIWC_HELPER_PROTOCOL_VERSION, SIWC_HELPER_SOCKET_PATH, SIWC_HELPER_MAX_FRAME_BYTES,
-  decodeSiwcHelperFrame, siwcHelperPortSchema, siwcHelperCodeSchema,
-  siwcHeadlessPairingRequestSchema, siwcHeadlessPairingSchema, siwcHelperLinkParamsSchema, siwcHelperRevokedSchema,
-  type SiwcHeadlessPairing,
-  siwcLocalHelperConnectSchema, siwcHelperAttemptParamsSchema, siwcLocalHelperOfferSchema,
-  siwcLocalHelperApprovalSchema, siwcLocalHelperConnectedSchema, siwcLocalHelperCancelledSchema,
-  type SiwcLocalHelperConnect, type SiwcLocalHelperOffer, type SiwcLocalHelperApproval, type SiwcLocalHelperConnected,
-  siwcHelperCommandSchema, siwcHelperEventSchema, siwcHelperResponsesBodySchema, siwcHelperResponseEventSchema,
-  type SiwcHelperCommand, type SiwcHelperEvent, type SiwcHelperResponsesBody, type SiwcHelperFailure, type SiwcHelperResponseEvent,
-} from "./provider-helper-schema.js";
+export * from "./provider-oauth-exports.js";
 export { reorderTtsProfilesSchema } from "./tts-schema.js";
 export { reorderSttProfilesSchema } from "./stt-schema.js";
 export { reorderImageGenProfilesSchema } from "./image-gen-schema.js";
@@ -755,6 +735,39 @@ export { storageTraceCleanupScopeSchema, storageTraceCleanupRunSchema, STORAGE_T
 export type { StorageTraceCleanupScope, StorageTraceCleanupRunRequest } from "./storage-schema.js";
 export { RECOVERY_ARCHIVE_NAME_MAX_LENGTH, RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema, recoveryStartupFailureSchema } from "./recovery-schema.js";
 export type { RecoveryRestoreRequest, RecoveryStartupFailure } from "./recovery-schema.js";
+export {
+  DATA_DIRECTORY_INSPECT_ACTIONS,
+  DATA_DIRECTORY_SAFE_TARGET_KINDS,
+  DATA_DIRECTORY_LOCATION_KINDS,
+  DATA_DIRECTORY_INSTALL_KINDS,
+  dataDirectoryInspectActionSchema,
+  dataDirectorySafeTargetKindSchema,
+  dataDirectoryLocationKindSchema,
+  dataDirectoryInstallKindSchema,
+  dataDirectoryRefusalSchema,
+  dataDirectoryCapabilitySchema,
+  dataDirectoryInspectRequestSchema,
+  dataDirectoryInspectedTargetSchema,
+  dataDirectoryLibraryFactsSchema,
+  dataDirectoryInspectAnswerSchema,
+  dataDirectoryConfirmRequestSchema,
+  dataDirectoryConfirmAnswerSchema,
+} from "./data-directory-schema.js";
+export type {
+  DataDirectoryInspectAction,
+  DataDirectorySafeTargetKind,
+  DataDirectoryLocationKind,
+  DataDirectoryInstallKind,
+  DataDirectoryRefusalCode,
+  DataDirectoryRefusal,
+  DataDirectoryCapability,
+  DataDirectoryInspectRequest,
+  DataDirectoryInspectedTarget,
+  DataDirectoryLibraryFacts,
+  DataDirectoryInspectAnswer,
+  DataDirectoryConfirmRequest,
+  DataDirectoryConfirmAnswer,
+} from "./data-directory-schema.js";
 // The image-description setting's record types stay domain-owned
 // (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`
 // from @vibe-tavern/domain) — the schemas are annotated with them, so only the
