@@ -268,6 +268,36 @@ describe("classifyStartupCause (SU-11/B3)", () => {
 	test("a lookalike message without the swap sentence is not restore_unresolved", () => {
 		expect(classifyStartupCause({ reason: "the swap is unresolved somehow", errorName: "Error" })).toBe("unknown");
 	});
+
+	// DS-8: the location family's refusal phrases — the ONE writer of each is
+	// the boot's own location pass and typed refusal, so the patterns cannot
+	// misfire on an OS message; the family precedes the OS-code checks so a
+	// refusal whose detail quotes EACCES still names the location state (the
+	// same situation-defining-fact-first discipline as restore_unresolved).
+	test("location_missing: the availability refusal's own sentence", () => {
+		expect(classifyStartupCause({
+			reason: "the data location is not available — the library E:\\vt-data is not there now",
+			errorName: "Error",
+		})).toBe("location_missing");
+	});
+
+	test("location_changed: the identity comparison's own sentence", () => {
+		expect(classifyStartupCause({
+			reason: "the data location holds a different library — the stamp at the path does not match the confirmed identity",
+			errorName: "Error",
+		})).toBe("location_changed");
+	});
+
+	test("location_unwritable outranks the OS access code its detail quotes", () => {
+		expect(classifyStartupCause({
+			reason: "the data location cannot be written to (EACCES: permission denied, open 'E:\\vt-data')",
+			errorName: "Error",
+		})).toBe("location_unwritable");
+	});
+
+	test("an OS access message WITHOUT the location phrase stays access_denied — the phrases are the boot's alone", () => {
+		expect(classifyStartupCause({ reason: "EACCES: permission denied, open 'C:\\data'", errorName: "Error" })).toBe("access_denied");
+	});
 });
 
 // SU-12/A1: SQLite reports a full disk as `database or disk is full`

@@ -52,8 +52,25 @@ export type StartupProgress = (event: StartupProgressEvent) => void;
 
 /** Why a start failed, in the terms the recovery screen speaks: a stable code
  *  the screen translates (its locale data holds the sentences); `unknown`
- *  keeps the technical reason as the only explanation. */
-export type StartupCause = "restore_unresolved" | "disk_full" | "access_denied" | "file_locked" | "database_damaged" | "unknown";
+ *  keeps the technical reason as the only explanation.
+ *
+ *  The DS-8 location family (the corrections' states to name: the library
+ *  missing, a changed volume under the same path, a location that cannot
+ *  be written) — the sentences the screen shows for these are the
+ *  owner-agreed `recovery_location_missing/changed/unwritable` families
+ *  (ui-texts.json), registered by wave 4; until then the screen reads them
+ *  through the unknown-cause fallbacks, and the refusal's reason line
+ *  carries the path and the state's fact. */
+export type StartupCause =
+	| "restore_unresolved"
+	| "location_missing"
+	| "location_changed"
+	| "location_unwritable"
+	| "disk_full"
+	| "access_denied"
+	| "file_locked"
+	| "database_damaged"
+	| "unknown";
 
 /**
  * The cause checks in THEIR order — the order of the checks is the answer's
@@ -71,6 +88,15 @@ const STARTUP_CAUSE_CHECKS: readonly { readonly cause: StartupCause; readonly pa
 	// the wrapper's refusal (startup-maintenance.ts), so the pattern cannot
 	// misfire on an OS message.
 	{ cause: "restore_unresolved", patterns: ["restore swap is unresolved"] },
+	// DS-8's location refusals — the ONE writer of each phrase is the boot's
+	// own location pass / typed refusal (startup-data-location.ts,
+	// boot-resolution's DataLocationRefusedError), the same
+	// one-writer-one-phrase discipline as the swap refusal above: no OS
+	// message contains these, and they precede the OS-code patterns so a
+	// refusal whose detail quotes EACCES still names the location state.
+	{ cause: "location_missing", patterns: ["the data location is not available"] },
+	{ cause: "location_changed", patterns: ["the data location holds a different library"] },
+	{ cause: "location_unwritable", patterns: ["the data location cannot be written to"] },
 	// SQLite's own full-disk surface: SQLITE_FULL's message — on a truly full
 	// disk it is the first error the store open or the gate's snapshot hits
 	// (SU-12/A1); answering `unknown` there told the screen "press Retry".

@@ -75,9 +75,18 @@ export type RecoveryScreenProps =
 	  }
 	| { readonly kind: "remote" };
 
-/** The cause code's plain-words key — static literals, never a dynamic key (i18n extraction). */
+/** The cause code's plain-words key — static literals, never a dynamic key (i18n extraction).
+ * DS-8's location family (`location_missing` / `location_changed` /
+ * `location_unwritable`) maps to the EXISTING unknown-cause sentence until
+ * wave 4 registers the owner-agreed `recovery_location_*` families from
+ * ui-texts.json — a wave 1–3 unit writes no interface sentence, so the
+ * refusal's facts (the path, the state) reach the user through the copied
+ * error report until the agreed screens land. */
 const CAUSE_KEYS = {
 	restore_unresolved: "recovery_cause_restore_unresolved",
+	location_missing: "recovery_cause_unknown",
+	location_changed: "recovery_cause_unknown",
+	location_unwritable: "recovery_cause_unknown",
 	disk_full: "recovery_cause_disk_full",
 	access_denied: "recovery_cause_access_denied",
 	file_locked: "recovery_cause_file_locked",
@@ -97,9 +106,13 @@ const UPDATE_KEYS = {
 	"not-needed": "recovery_update_not_needed",
 } as const;
 
-/** Step 1 per cause while the retry button exists (the store was not opened). */
+/** Step 1 per cause while the retry button exists (the store was not opened).
+ * The DS-8 location family rides the unknown step until wave 4's screens. */
 const RETRY_STEP_KEYS = {
 	restore_unresolved: "recovery_step_retry_restore_unresolved",
+	location_missing: "recovery_step_retry_unknown",
+	location_changed: "recovery_step_retry_unknown",
+	location_unwritable: "recovery_step_retry_unknown",
 	disk_full: "recovery_step_retry_disk_full",
 	access_denied: "recovery_step_retry_access_denied",
 	file_locked: "recovery_step_retry_file_locked",

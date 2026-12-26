@@ -71,7 +71,21 @@ export const recoveryStartupFailureSchema = z
       .nullable(),
     reason: z.string(),
     errorName: z.string(),
-    cause: z.enum(["restore_unresolved", "disk_full", "access_denied", "file_locked", "database_damaged", "unknown"]),
+    // DS-8's location family (`location_missing` / `location_changed` /
+    // `location_unwritable`) mirrors the server's StartupCause union — the
+    // wire shape is declared here once, so a refusal the boot names is a
+    // value the client can parse the day the server starts sending it.
+    cause: z.enum([
+      "restore_unresolved",
+      "location_missing",
+      "location_changed",
+      "location_unwritable",
+      "disk_full",
+      "access_denied",
+      "file_locked",
+      "database_damaged",
+      "unknown",
+    ]),
   })
   .strict();
 
