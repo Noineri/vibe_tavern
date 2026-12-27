@@ -42,6 +42,14 @@ installI18nContextSeam({
 		// RV-3: the interrupted restore's own cause sentence and retry step.
 		"recovery_cause_restore_unresolved",
 		"recovery_step_retry_restore_unresolved",
+		// DS-14 part 2: the location family's agreed fallback sentences (the
+		// unknown-cause mappings replaced when the named screens registered
+		// the families).
+		"recovery_location_missing_title",
+		"recovery_location_changed_title",
+		"recovery_location_unwritable_title",
+		"recovery_location_missing_step_retry",
+		"recovery_location_unwritable_step_retry",
 		"recovery_data_untouched",
 		"recovery_data_update_interrupted",
 		"recovery_data_opened",
@@ -228,6 +236,11 @@ const COPY = {
 		unknown: "a technical error occurred",
 		// RV-3: the interrupted restore's cause sentence (the bundled EN copy).
 		restore_unresolved: "a data restore was interrupted midway",
+		// DS-14 part 2: the location family's agreed titles (the fallback
+		// screen names each location cause by its own family's title).
+		location_missing: "The data folder is not available",
+		location_changed: "This folder holds different data",
+		location_unwritable: "The data folder cannot be written to",
 	},
 	whatRefused: "Before it updates your data, the app makes a backup. This time that did not work:",
 	whatUpdateFailed: "The update began but stopped with an error:",
@@ -250,6 +263,11 @@ const COPY = {
 	// RV-3: the interrupted restore's step 1 — the retry re-runs the start and
 	// the hook finishes or undoes the swap under the journal reconciliation.
 	stepRetryRestoreUnresolved: "Press Retry — the app will try to finish or undo the interrupted restore.",
+	// DS-14 part 2: the missing and unwritable arms' agreed retry steps; the
+	// changed arm has none (its remedies are find/return/open) and keeps the
+	// unknown step (stepRetryUnknown above).
+	stepRetryLocationMissing: "Reconnect the drive and press “Retry”.",
+	stepRetryLocationUnwritable: "Allow writing to the folder and press “Retry”.",
 	stepRestart: "Start the app again — if the failure was a random one, it will not happen again.",
 	stepRestore: "The database file is damaged — restore your data from a backup",
 	stepReport: "If that does not help, write to the developer and attach the error description",
@@ -329,6 +347,38 @@ describe("RecoveryScreen cause codes", () => {
 			expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause[cause]}.`);
 		});
 	}
+});
+
+// ── The location causes' agreed fallback sentences (DS-14 part 2) ────────────
+// The DS-8 location family rode the unknown-cause sentence until wave 4
+// registered the owner-agreed recovery_location_* families (the named
+// screens of DataLocationRecoveryScreen.tsx). This fallback screen — which
+// renders only when the named status cannot be read — now names each
+// location cause by its agreed title; the missing and unwritable arms
+// carry their agreed retry step, the changed arm keeps the unknown one (its
+// remedies are find/return/open, actions this screen cannot offer).
+
+describe("RecoveryScreen location causes' agreed fallback sentences (DS-14 part 2)", () => {
+	test("location_missing names its agreed title and its agreed retry step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "location_missing" }) }));
+		expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause.location_missing}.`);
+		expect(textOf(view)).toContain(COPY.stepRetryLocationMissing);
+		expect(textOf(view)).not.toContain(COPY.stepRetryUnknown);
+	});
+
+	test("location_unwritable names its agreed title and its agreed retry step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "location_unwritable" }) }));
+		expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause.location_unwritable}.`);
+		expect(textOf(view)).toContain(COPY.stepRetryLocationUnwritable);
+		expect(textOf(view)).not.toContain(COPY.stepRetryUnknown);
+	});
+
+	test("location_changed names its agreed title; its step stays the unknown sentence (no retry remedy exists)", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "location_changed" }) }));
+		expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause.location_changed}.`);
+		expect(textOf(view)).toContain(COPY.stepRetryUnknown);
+		expect(textOf(view)).not.toContain(COPY.stepRetryLocationMissing);
+	});
 });
 
 // ── Data lines, in their order of precedence (SU-12/B item 4) ────────────────

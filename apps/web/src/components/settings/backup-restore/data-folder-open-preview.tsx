@@ -122,6 +122,26 @@ export function refusalSentenceParams(refusal: DataDirectoryRefusal): Record<str
 	return undefined;
 }
 
+/**
+ * The refused recovery action's ONE sentence (DS-14's screens): the
+ * first-use copy's room ask has its own agreed sentence
+ * (`first_use_not_enough_space`, the refusal's requiredBytes); every other
+ * mapped code renders the inspection vocabulary's agreed sentence — the
+ * ONE mapping (INSPECTION_REFUSAL_KEYS above), never a second copy. The
+ * station-marked codes without a sentence (unmappable_path,
+ * newer_stamp_unreadable, confirmation_required — the actions' own edges)
+ * ride the unwritable fallback line, the FirstUseScreen's precedent; their
+ * sentences are the supervisor's station to own. Exported for both screens
+ * (the first-use choice's and the location states') — one helper beside its
+ * two inputs, two consumers.
+ */
+export function dataRefusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string {
+	if (refusal.code === "insufficient_space") {
+		return t("first_use_not_enough_space", { size: formatBytes(refusal.requiredBytes) });
+	}
+	return t(INSPECTION_REFUSAL_KEYS[refusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(refusal));
+}
+
 /** The refused inspection's hint sentence, when its code has one — the
  *  disk-full family's own numbers (the preview's probe may have been
  *  refused, the facts are null and the hint rides without them, the same

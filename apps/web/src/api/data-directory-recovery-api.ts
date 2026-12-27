@@ -22,9 +22,9 @@
  * rather than refused mounts no slice: the recovery app answers the unknown
  * /api path with its SPA document or a 404 — the recovery-api.ts
  * precedent), a body that fails the schema — answers null and the caller
- * keeps the old recovery screen (DS-14 part 1's law: only the first-use
- * state replaces it; the location states ride the existing screen until
- * part 2's screens land). The action answers a discriminated RESULT union —
+ * keeps the old recovery screen (only a parsed named state replaces it: the
+ * first-use arm its screen, the five location arms theirs — DS-14 part 2's
+ * named screen beside it). The action answers a discriminated RESULT union —
  * on this screen a failed request is a state to draw, never an exception to
  * propagate.
  */
@@ -42,9 +42,15 @@ import {
 import { apiFetch } from "./client.js";
 
 /** The status's first-use arm — the ONE arm the first-use screen draws
- *  (FirstUseScreen.tsx); the location states ride the old recovery screen
- *  until DS-14 part 2's screens land. */
+ *  (FirstUseScreen.tsx); the five location/settings arms are
+ *  LocationRecoveryStatus below (DS-14 part 2's named screen). */
 export type FirstUseRecoveryStatus = Extract<DataDirectoryRecoveryStatus, { state: "first_use" }>;
+
+/** The status's five location/settings arms — the ONE arm the named
+ *  location screen draws (DataLocationRecoveryScreen.tsx): location_
+ *  missing / location_changed / location_unwritable and the rejected
+ *  record's settings_damaged / settings_newer. */
+export type LocationRecoveryStatus = Exclude<DataDirectoryRecoveryStatus, { state: "first_use" }>;
 
 /**
  * `GET /api/data-directory/recovery/status` — the boot's named state with

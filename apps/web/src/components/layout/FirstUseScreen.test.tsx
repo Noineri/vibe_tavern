@@ -11,11 +11,13 @@
  * i18n: the shared co-load seam with the first-use keys registered for
  * interpolation — the rendered strings are the bundled EN templates (the
  * owner-agreed copy of 2026-12-25), everything else echoes raw keys. The
- * choice action goes through the props callback (the screen draws only),
- * mocked here — the observable boundary, as in RecoveryScreen.test.tsx.
+ * RU block (DS-14 part 2's self-check) initializes the real i18n and is
+ * restored in afterAll (R13). The choice action goes through the props
+ * callback (the screen draws only), mocked here — the observable boundary,
+ * as in RecoveryScreen.test.tsx.
  */
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 
 // hygiene:allow-abs-path-inputs — the fixtures QUOTE absolute paths as
 // input data: the status's detected-library and portable facts are the
@@ -49,12 +51,22 @@ installI18nContextSeam({
 const { render, fireEvent, waitFor } = await import("@testing-library/react");
 const { FirstUseScreen } = await import("./FirstUseScreen.js");
 const { formatBytes } = await import("../../lib/format-bytes.js");
+const { LocaleProvider } = await import("../../i18n/context.js");
+const { i18next, initI18n } = await import("../../i18n/i18n.js");
 
 import type { DataDirectoryRecoveryActionOutcome, FirstUseRecoveryStatus } from "../../api/data-directory-recovery-api.js";
+
+const originalLanguage = i18next.language;
 
 afterEach(() => {
 	chooseAction.mockClear();
 	chooseAction.mockImplementation(async () => ({ kind: "failed" }));
+});
+
+afterAll(async () => {
+	// The RU block initialized the real i18n — the language is restored so
+	// sibling files keep their own i18n expectations (R13).
+	if (i18next.isInitialized) await i18next.changeLanguage(originalLanguage || "en");
 });
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -191,6 +203,36 @@ describe("FirstUseScreen", () => {
 		// The refused answer's own line stood while the button was down; the
 		// next press clears it before the flight.
 		expect(view.getByText("The folder is not available — the drive may be disconnected. Reconnect it or choose another folder.")).toBeDefined();
+		view.unmount();
+	});
+
+	// ── The RU locale (DS-14 part 2's self-check) ─────────────────────────
+
+	test("the ru locale renders the agreed sentences", async () => {
+		initI18n("ru");
+		await i18next.changeLanguage("ru");
+		const view = render(
+			<LocaleProvider initialLocale="ru">
+				<FirstUseScreen status={makeStatus()} onChoose={chooseAction} />
+			</LocaleProvider>,
+		);
+		expect(view.getByText("На этом компьютере уже есть данные Vibe Tavern")).toBeDefined();
+		// The {date} is the interface language's own spelling — the prefix
+		// sentence only; the {size} rides the same formatBytes spelling.
+		expect(view.getByText(/^Последний раз открыты:/)).toBeDefined();
+		expect(
+			view.getByText(`Данные скопируются рядом с программой, и её можно будет взять с собой. Нужно ${formatBytes(REQUIRED_BYTES)} свободного места.`),
+		).toBeDefined();
+		expect(view.getByText("Ничего не копируется. Эти данные не переедут вместе с программой.")).toBeDefined();
+		expect(view.getByText("Здесь будет пустая папка данных. Существующие данные останутся на месте.")).toBeDefined();
+		const rows = view.getAllByRole("radio") as HTMLButtonElement[];
+		// The row's text is its title + its hint concatenated — the order and
+		// the titles are the pinned facts.
+		expect(rows.length).toBe(3);
+		expect(rows[0].textContent).toContain("Перенести данные сюда");
+		expect(rows[1].textContent).toContain("Открыть данные там, где они есть");
+		expect(rows[2].textContent).toContain("Начать с чистого листа");
+		expect(view.getByText("Продолжить")).toBeDefined();
 		view.unmount();
 	});
 });

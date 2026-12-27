@@ -11,8 +11,10 @@
  * api-save-btn retry button. Several paragraphs and up to two buttons
  * replace the sibling's one paragraph and one button; the steps list, the
  * copy action and the details disclosure are this screen's additions.
- * forks: 1 — FirstUseScreen.tsx (DS-14's first-use choice, the same
- * column and Logo with option rows per the mockup).
+ * forks: 2 — FirstUseScreen.tsx (DS-14's first-use choice, the same
+ * column and Logo with option rows per the mockup),
+ * DataLocationRecoveryScreen.tsx (DS-14 part 2's named location states,
+ * the same column and steps list with the tuple's action row).
  *
  * Named deviation from the sibling's root: the sibling is `h-screen
  * overflow-hidden` with `justify-center` on the flex parent — a centered
@@ -78,17 +80,16 @@ export type RecoveryScreenProps =
 	| { readonly kind: "remote" };
 
 /** The cause code's plain-words key — static literals, never a dynamic key (i18n extraction).
- * DS-8's location family (`location_missing` / `location_changed` /
- * `location_unwritable`) maps to the EXISTING unknown-cause sentence until
- * wave 4 registers the owner-agreed `recovery_location_*` families from
- * ui-texts.json — a wave 1–3 unit writes no interface sentence, so the
- * refusal's facts (the path, the state) reach the user through the copied
- * error report until the agreed screens land. */
+ * DS-8's location family named the unknown-cause sentence until wave 4
+ * registered the owner-agreed `recovery_location_*` families (DS-14 part
+ * 2's named screens); this fallback screen — which renders only when the
+ * named status cannot be read (no slice mounted, an answer this build
+ * cannot trust) — now names each location cause by its agreed title. */
 const CAUSE_KEYS = {
 	restore_unresolved: "recovery_cause_restore_unresolved",
-	location_missing: "recovery_cause_unknown",
-	location_changed: "recovery_cause_unknown",
-	location_unwritable: "recovery_cause_unknown",
+	location_missing: "recovery_location_missing_title",
+	location_changed: "recovery_location_changed_title",
+	location_unwritable: "recovery_location_unwritable_title",
 	disk_full: "recovery_cause_disk_full",
 	access_denied: "recovery_cause_access_denied",
 	file_locked: "recovery_cause_file_locked",
@@ -109,12 +110,16 @@ const UPDATE_KEYS = {
 } as const;
 
 /** Step 1 per cause while the retry button exists (the store was not opened).
- * The DS-8 location family rides the unknown step until wave 4's screens. */
+ * DS-14 part 2: the missing and unwritable arms carry an agreed retry step
+ * of their own; the changed arm has none — its agreed remedies are
+ * find/return/open, actions this fallback screen cannot offer, so its
+ * fallback step stays the unknown sentence (the copied report is the
+ * document there; the named screen carries the real remedies). */
 const RETRY_STEP_KEYS = {
 	restore_unresolved: "recovery_step_retry_restore_unresolved",
-	location_missing: "recovery_step_retry_unknown",
+	location_missing: "recovery_location_missing_step_retry",
 	location_changed: "recovery_step_retry_unknown",
-	location_unwritable: "recovery_step_retry_unknown",
+	location_unwritable: "recovery_location_unwritable_step_retry",
 	disk_full: "recovery_step_retry_disk_full",
 	access_denied: "recovery_step_retry_access_denied",
 	file_locked: "recovery_step_retry_file_locked",

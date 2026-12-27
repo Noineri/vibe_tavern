@@ -45,7 +45,7 @@ import { useT, type TFunc } from "../../i18n/context.js";
 import { formatBytes } from "../../lib/format-bytes.js";
 import { cn } from "../../lib/cn.js";
 import { Logo } from "../shared/Logo.js";
-import { INSPECTION_REFUSAL_KEYS, refusalSentenceParams } from "../settings/backup-restore/data-folder-open-preview.js";
+import { dataRefusalSentence } from "../settings/backup-restore/data-folder-open-preview.js";
 
 export type FirstUseScreenProps = {
 	readonly status: FirstUseRecoveryStatus;
@@ -83,21 +83,13 @@ function optionHint(action: FirstUseChoiceAction, requiredBytes: number | null, 
 }
 
 /**
- * The refused action's line. The copy's room ask has its own agreed
- * sentence (first_use_not_enough_space, the refusal's requiredBytes); every
- * other mapped code renders the inspection vocabulary's agreed sentence —
- * the ONE mapping (data-folder-open-preview.ts's INSPECTION_REFUSAL_KEYS),
- * never a second copy. The station-marked codes without a sentence
- * (unmappable_path, newer_stamp_unreadable — the copy's own edges) ride the
- * move flow's fallback line, the same precedent; their sentences are the
- * supervisor's station to own.
+ * The refused action's line is the shared dataRefusalSentence
+ * (data-folder-open-preview.ts — the ONE mapping beside its inputs, the
+ * location screen's consumer too since DS-14 part 2): the copy's room ask
+ * has its own agreed sentence (first_use_not_enough_space, the refusal's
+ * requiredBytes), every other mapped code renders the inspection
+ * vocabulary's agreed sentence.
  */
-function refusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string {
-	if (refusal.code === "insufficient_space") {
-		return t("first_use_not_enough_space", { size: formatBytes(refusal.requiredBytes) });
-	}
-	return t(INSPECTION_REFUSAL_KEYS[refusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(refusal));
-}
 
 export function FirstUseScreen({ status, onChoose }: FirstUseScreenProps) {
 	const { t, locale } = useT();
@@ -174,7 +166,7 @@ export function FirstUseScreen({ status, onChoose }: FirstUseScreenProps) {
 						})}
 					</div>
 					{refusal !== null && (
-						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{refusalSentence(refusal, t)}</div>
+						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{dataRefusalSentence(refusal, t)}</div>
 					)}
 					<div className="flex flex-wrap items-center justify-center gap-3">
 						<button className="api-save-btn" onClick={handleContinue} disabled={inFlight}>
