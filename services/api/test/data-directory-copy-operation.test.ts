@@ -39,6 +39,7 @@ import { beginPortableCompositionMovement, endPortableCompositionMovement } from
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
 import { confirmInitialSelection, identityForLibraryToken, mintLibraryIdentity, newSelectionRecord, readLocationSelection, writeLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import { getCurrentVersion } from "../src/server/updater.js";
 import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging, type RestoreHoldState } from "../src/domain/backup/restore-hold.js";
 import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
 import { createRestoreHoldMiddleware } from "../src/server/restore-hold-middleware.js";
@@ -208,8 +209,13 @@ describe("the same-PC journey — a verified target is published, the source sta
 		// The identity rode: the published library's own stamp carries the
 		// source's token, and the result's confirmed identity is the copied
 		// library's (the corrections' line — read from the copy, not the source).
+		// The publication is the copy's own write (DS-3b): the published stamp
+		// names THIS build's version, and the source's own stamp stays as it
+		// was (a pre-DS-3b write — the version fact null there).
 		const targetStamp = await readLibraryStamp(world.target);
 		expect(targetStamp?.libraryToken).toBe(SOURCE_TOKEN);
+		expect(targetStamp?.appVersion).toBe(getCurrentVersion());
+		expect((await readLibraryStamp(world.dataDir))?.appVersion).toBeNull();
 		expect(result.confirmedIdentity.libraryToken).toBe(SOURCE_TOKEN);
 		expect(result.target).toBe(world.preview.target.real);
 
@@ -294,9 +300,11 @@ describe("the same-PC journey — a verified target is published, the source sta
 		const targetStamp = await readLibraryStamp(world.target);
 		if (targetStamp === null) throw new Error("the minted stamp did not land in the published copy");
 		// The minted token is the published library's own — the source keeps
-		// nothing (it had nothing), and the confirmed identity names it.
+		// nothing (it had nothing), and the confirmed identity names it. The
+		// mint carries the running version (DS-3b).
 		expect(targetStamp.libraryToken).toBe(result.confirmedIdentity.libraryToken);
 		expect(targetStamp.libraryToken).not.toBe(SOURCE_TOKEN);
+		expect(targetStamp.appVersion).toBe(getCurrentVersion());
 	});
 
 	it("portable copy: the access material never rides, the pairings disconnect, no choice is staged", async () => {

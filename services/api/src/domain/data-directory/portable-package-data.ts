@@ -99,6 +99,7 @@ import {
 } from "../../server/data-directory/selection-store.js";
 import { readLibraryIdentity, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
 import { ZIP_SETTINGS_FILENAME } from "../../server/data-directory/location-policy.js";
+import { getCurrentVersion } from "../../server/updater.js";
 
 /** The library database's channel-default name at the new root — the same
  *  literal the location policy derives and the copy operation probes (a
@@ -321,13 +322,10 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 			return refused("newer_stamp_unreadable", "the source library's stamp was written by a newer Vibe Tavern and cannot be read — never re-stamped, never copied blind");
 		}
 		let identity: LibraryIdentity;
-		let stampToWrite: string | null = null;
 		if (identityRead.status === "reusable") {
 			identity = identityForLibraryToken(identityRead.libraryToken);
 		} else {
-			const minted = mintLibraryIdentity();
-			identity = minted;
-			stampToWrite = minted.libraryToken;
+			identity = mintLibraryIdentity();
 		}
 
 		// ── 5. The walk, the backups' verdicts, and the room its snapshot
@@ -434,12 +432,12 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 			}
 		}
 
-		// ── 9. The mint's stamp — INSIDE the staged tree, so the library's
-		// identity lands atomically with it (the stamp is library content;
-		// the source's own stamp was never touched).
-		if (stampToWrite !== null) {
-			await writeLibraryStamp(stagedDataDir, stampToWrite);
-		}
+		// ── 9. The publication's stamp — INSIDE the staged tree, so the
+		// library's identity lands atomically with it: the movement is the
+		// copy's own write (DS-3b) — the reused or minted token and THIS
+		// build's version; the stamp is library content and the source's own
+		// stamp was never touched.
+		await writeLibraryStamp(stagedDataDir, identity.libraryToken, getCurrentVersion());
 
 		// ── 10. The package's own selection record — the plan's relative
 		// portable location: the copy's `data/` directory, confirmed with

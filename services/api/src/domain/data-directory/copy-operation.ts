@@ -125,6 +125,7 @@ import {
 } from "../../server/data-directory/selection-store.js";
 import { readLibraryIdentity, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
 import { anchorRecordToBootedRoot } from "../../server/data-directory/switch-activation.js";
+import { getCurrentVersion } from "../../server/updater.js";
 
 // ─── The stable reason codes ──────────────────────────────────────────────────
 
@@ -473,13 +474,16 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			return refused("newer_stamp_unreadable", "the source library's stamp was written by a newer Vibe Tavern and cannot be read — never re-stamped, never copied blind");
 		}
 		let confirmedIdentity: LibraryIdentity;
-		let stampToWrite: string | null = null;
+		// Whether the identity was MINTED by this operation — the record
+		// anchor's fact below: only a mint writes the stamp into the SOURCE
+		// (an existing stamp is never rewritten), while the staged copy's
+		// stamp is always the publication's own write (DS-3b).
+		let mintedToken: string | null = null;
 		if (identityRead.status === "reusable") {
 			confirmedIdentity = identityForLibraryToken(identityRead.libraryToken);
 		} else {
-			const minted = mintLibraryIdentity();
-			confirmedIdentity = minted;
-			stampToWrite = minted.libraryToken;
+			confirmedIdentity = mintLibraryIdentity();
+			mintedToken = confirmedIdentity.libraryToken;
 		}
 
 		// The drained moment's DB stamp — the late-write reference.
@@ -600,12 +604,12 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		const recheckedAtPublish = await recheckTarget("the publication boundary");
 		if (recheckedAtPublish !== null) return recheckedAtPublish;
 		if (cancelRequested()) return { status: "cancelled" };
-		if (stampToWrite !== null) {
-			// The minted identity lands INSIDE the staged tree before the
-			// rename: the library's identity is library content, and the
-			// publication is one atomic move.
-			await writeLibraryStamp(paths.staging, stampToWrite);
-		}
+		// The confirmed identity lands INSIDE the staged tree before the
+		// rename: the publication is the copy's own write (DS-3b) — the
+		// library's token (reused or minted) and THIS build's version; the
+		// stamp is library content, the publication is one atomic move, and
+		// the source's own stamp is never touched.
+		await writeLibraryStamp(paths.staging, confirmedIdentity.libraryToken, getCurrentVersion());
 
 		// ── 8. The publication — same volume, never over foreign contents.
 		await recordCopyPhase(targetReal, operationId, { phase: "publishing" });
@@ -656,7 +660,7 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			const anchor = await anchorRecordToBootedRoot(settingsFile, {
 				dataDir: sourceDataDir,
 				identity: confirmedIdentity,
-				mintedToken: stampToWrite,
+				mintedToken,
 			});
 			if (anchor.state === "untouched") {
 				log(`[copy] the record could not be anchored to the booted root (${anchor.reason}) — the staging refusal carries the fact`);
