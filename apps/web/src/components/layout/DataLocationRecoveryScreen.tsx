@@ -8,7 +8,7 @@
  * per-arm doc), the agreed steps in the contract's order and the action
  * row: the arm's own tuple IS the offer contract — the buttons render in
  * the tuple's order, the head primary (the mockup's §6 rec-btns:
- * «Повторить» primary, the rest outline).
+ * the retry button primary, the rest outline).
  *
  * fork #2 of RecoveryScreen.tsx (components/layout/RecoveryScreen.tsx):
  * the same full-screen scroll law (`h-screen overflow-y-auto`, the column
