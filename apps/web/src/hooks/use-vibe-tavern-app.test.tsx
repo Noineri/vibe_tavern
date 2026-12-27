@@ -222,6 +222,27 @@ describe("useVibeTavernApp recovery mode", () => {
 		expect(view.getByTestId("error").textContent).toBe("");
 	});
 
+	test("a foreign device reading the old recovery status keeps the recovery state — the named routes' 403 (the direct-local gate) is a foreign body, never the folder screens", async () => {
+		// The old recovery status IS readable from another device (the recovery
+		// token's design); the data-directory recovery routes refuse any
+		// non-local peer with 403 before any work. The seam answers null to a
+		// non-ok body, so the old recovery screen — the neutral status with
+		// its own actions — stays up; the folder actions never reach it.
+		installFetch([
+			...COMPANION_HANDLERS,
+			{ match: (url) => url.includes("/api/recovery/status"), respond: () => jsonResponse(VALID_STATUS, 200) },
+			{
+				match: (url) => url.includes("/api/data-directory/recovery/status"),
+				respond: () => jsonResponse({ error: { kind: "Forbidden", message: "local peers only" } }, 403),
+			},
+		]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("recovery"));
+		expect(view.getByTestId("loading").textContent).toBe("false");
+		expect(view.getByTestId("error").textContent).toBe("");
+	});
+
 	test("a failed bootstrap with a recovery status exposes the recovery state, not the generic error", async () => {
 		installFetch([
 			...COMPANION_HANDLERS,

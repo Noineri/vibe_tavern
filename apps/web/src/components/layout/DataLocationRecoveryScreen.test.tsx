@@ -8,7 +8,11 @@
  * two-step dialogs (Cancel sends nothing, the confirm sends confirm: true,
  * the start-over dialog naming the default folder and the gone folder's
  * keeps bullet); a refused action rendering the mapped sentence and
- * re-arming the row; find_folder's quiet no_selection; and the RU locale
+ * re-arming the row; find_folder's quiet no_selection; return_previous's
+ * send (confirm: false) and the accepted answer's reload law — EVERY
+ * accepted hands control to a fresh boot and the row stays held (retry
+ * included, restartRequired or not — the location screen's own law); the
+ * unwritable arm's own sentences; and the RU locale
  * rendering the agreed sentences under the real ru i18n (the unit's
  * self-check that the screens carry the owner's copy, not only keys).
  *
@@ -84,6 +88,7 @@ const originalLanguage = i18next.language;
 afterEach(() => {
 	runAction.mockClear();
 	runAction.mockImplementation(async () => ({ kind: "failed" }));
+	restoreReload();
 });
 
 afterAll(async () => {
@@ -140,6 +145,33 @@ function newerStatus(): LocationRecoveryStatus {
 }
 
 const runAction = mock((_request: unknown): Promise<DataDirectoryRecoveryActionOutcome> => Promise.resolve({ kind: "failed" }));
+
+// ── The accepted answer's reload law ────────────────────────────────────────
+// happy-dom keeps `reload` on Location's prototype: an own configurable
+// property shadows it for the test, and the original goes back after every
+// test (the global state this file patches is restored — R3's law).
+
+const originalReload = window.location.reload.bind(window.location);
+let reloadCalls = 0;
+
+function stubReload(): void {
+	reloadCalls = 0;
+	Object.defineProperty(window.location, "reload", {
+		value: (): void => {
+			reloadCalls += 1;
+		},
+		writable: true,
+		configurable: true,
+	});
+}
+
+function restoreReload(): void {
+	Object.defineProperty(window.location, "reload", {
+		value: originalReload,
+		writable: true,
+		configurable: true,
+	});
+}
 
 function renderScreen(status: LocationRecoveryStatus) {
 	return render(<DataLocationRecoveryScreen status={status} onAction={runAction} />);
@@ -252,6 +284,23 @@ describe("DataLocationRecoveryScreen", () => {
 		newer.unmount();
 	});
 
+	test("the unwritable arm renders its own sentences, its two steps, and the retry-first tuple", () => {
+		const view = renderScreen(unwritableStatus());
+		expect(textOf(view)).toContain("The data folder cannot be written to");
+		expect(textOf(view)).toContain(
+			"D:\\VT is write-protected or access is denied. The app did not open an empty library.",
+		);
+		expect(stepTexts(view)).toEqual([
+			"Allow writing to the folder and press “Retry”.",
+			"Or choose another folder with “Find the folder…”.",
+		]);
+		const buttons = view.getAllByRole("button") as HTMLButtonElement[];
+		expect(buttons.map((button) => button.textContent)).toEqual(["Retry", "Find the folder…"]);
+		expect(buttons[0].className).toContain("api-save-btn");
+		expect(buttons[1].className).not.toContain("api-save-btn");
+		view.unmount();
+	});
+
 	// ── The start-over dialog ─────────────────────────────────────────────
 
 	test("start_over opens its dialog with the default folder and the gone folder's keeps bullet; Cancel sends nothing; the confirm sends confirm: true", async () => {
@@ -314,6 +363,40 @@ describe("DataLocationRecoveryScreen", () => {
 			view.queryByText("The folder is not available — the drive may be disconnected. Reconnect it or choose another folder."),
 		).toBeNull();
 		expect((view.getByText("Find the folder…").closest("button") as HTMLButtonElement).disabled).toBe(false);
+		view.unmount();
+	});
+
+	test("return_previous sends confirm: false and its accepted answer hands control to a fresh boot — the reload, the row held", async () => {
+		stubReload();
+		runAction.mockImplementation(async () => ({
+			kind: "accepted",
+			action: "return_previous",
+			operationId: null,
+			restartRequired: true,
+		}));
+		const view = renderScreen(missingStatus());
+		fireEvent.click(view.getByText("Return to the previous folder"));
+		await waitFor(() => expect(runAction).toHaveBeenCalledWith({ action: "return_previous", confirm: false }));
+		await waitFor(() => expect(reloadCalls).toBe(1));
+		// The fresh boot owns the screen now: the row stays held so no second
+		// action can race the hand-over.
+		expect((view.getByText("Return to the previous folder").closest("button") as HTMLButtonElement).disabled).toBe(true);
+		view.unmount();
+	});
+
+	test("retry's accepted answer reloads too — restartRequired or not, the re-run is this process's fresh boot", async () => {
+		stubReload();
+		runAction.mockImplementation(async () => ({
+			kind: "accepted",
+			action: "retry",
+			operationId: null,
+			restartRequired: false,
+		}));
+		const view = renderScreen(unwritableStatus());
+		fireEvent.click(view.getByText("Retry"));
+		await waitFor(() => expect(reloadCalls).toBe(1));
+		expect(runAction).toHaveBeenCalledWith({ action: "retry", confirm: false });
+		expect((view.getByText("Retry").closest("button") as HTMLButtonElement).disabled).toBe(true);
 		view.unmount();
 	});
 
