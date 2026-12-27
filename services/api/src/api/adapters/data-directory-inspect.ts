@@ -196,8 +196,9 @@ export function inspectionStorageRefusal(error: unknown): DataDirectoryRefusal |
 
 /** The wire rows of the collecting answer — one to one (the owner's
  *  decision of 2026-12-27): the inventory's three families, the walk's
- *  own path spelling, no invented rows. */
-function wireLeftBehind(rows: readonly CopyLeftBehindBackup[]): { path: string; reason: CopyLeftBehindBackup["reason"] }[] {
+ *  own path spelling, no invented rows. The preview answer's mapper and
+ *  the completed answer's — the ONE mapping, two consumers. */
+export function wireLeftBehind(rows: readonly CopyLeftBehindBackup[]): { path: string; reason: CopyLeftBehindBackup["reason"] }[] {
 	return rows.map((row) => ({ path: row.path, reason: row.reason }));
 }
 
@@ -343,8 +344,11 @@ export async function inspectDataDirectoryTarget(request: DataDirectoryInspectRe
 	return {
 		status: "inspected",
 		action: "portable",
+		// The binding carries the confirmed byte halves only — the
+		// completed result's left-behind rows are the data movement's own
+		// answer (the owner's 2026-12-27 decision), never a carried copy
+		// of the preview's.
 		previewId: mintPreviewBinding("portable", inspection.target, {
-			leftBehindBackups: leftBehind,
 			programBytes: manifest.inventory.totalBytes,
 			dataBytes: inventory.includedBytes,
 		}),

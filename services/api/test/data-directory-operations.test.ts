@@ -10,7 +10,7 @@
  * as the staged choice (completed at confirm; its cancel and the staged
  * switch's own cancel), the staging conflict's refusal, and the portable
  * composition through a REAL verified program (the completed arm naming
- * the confirmed left-behind rows; the failure arm carrying
+ * the staged left-behind rows; the failure arm carrying
  * `program_unverified` with the structural reason).
  *
  * Fixture discipline: fork #2 of data-directory-inspect-mapping.test.ts's
@@ -23,7 +23,8 @@
  * payload composition (the DS-9 inventory test's synthetic distribution).
  */
 import { afterEach, beforeEach, describe, expect, afterAll, it } from "bun:test";
-import { mkdir, mkdtemp, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { zipSync } from "fflate";
@@ -225,6 +226,41 @@ async function shipFakeManifest(programDir: string, totalBytes: number): Promise
 		totalBytes,
 	});
 	await Bun.write(join(programDir, WINDOWS_PAYLOAD_MANIFEST_FILENAME), manifest);
+}
+
+/** A well-formed v1 backup manifest for the given packed entries — the
+ *  create side's own shape, the ONE parser accepts it (fork #1 of
+ *  data-directory-copy-inventory.test.ts's manifestFor/writeArchive: the
+ *  credential-bearing backup family's fixture here). */
+function backupManifestFor(entries: readonly { path: string; bytes: Uint8Array }[]): Uint8Array {
+	return Buffer.from(
+		JSON.stringify({
+			formatVersion: 1,
+			kind: "full",
+			vtVersion: "1.5.2-test",
+			lastMigrationCreatedAt: null,
+			appliedMigrationCount: 0,
+			createdAt: "2026-12-26T00:00:00.000Z",
+			sourcePlatform: process.platform,
+			secretsIncluded: true,
+			tracesIncluded: true,
+			entries: entries.map((entry) => ({
+				path: entry.path,
+				size: entry.bytes.byteLength,
+				sha256: createHash("sha256").update(entry.bytes).digest("hex"),
+			})),
+			skippedEntries: [],
+		}),
+	);
+}
+
+/** Write a real `.vtbackup` zip whose manifest lists exactly the packed
+ *  entries — the shape the create side writes and the backup verification
+ *  accepts up to the family the entries carry. */
+async function writeVtBackupArchive(path: string, entries: readonly { path: string; bytes: Uint8Array }[]): Promise<void> {
+	const files: Record<string, Uint8Array> = { "manifest.json": backupManifestFor(entries) };
+	for (const entry of entries) files[entry.path] = entry.bytes;
+	await Bun.write(path, Buffer.from(zipSync(files)));
 }
 
 beforeEach(() => {
@@ -503,7 +539,7 @@ describe("the portable composition", () => {
 		});
 	});
 
-	it("the completed package names the confirmed left-behind rows and carries program and data", async () => {
+	it("the completed package names the staged left-behind rows and carries program and data", async () => {
 		const world = await freshWorld();
 		// The composition verifies the program the deps name — the world's
 		// program dir IS the verified synthetic distribution.
@@ -541,10 +577,11 @@ describe("the portable composition", () => {
 		parked.release?.();
 		const completed = await waitForTerminal(accepted.operationId);
 		if (completed.status !== "completed" || completed.action !== "portable") throw new Error(`expected a completed portable; got ${JSON.stringify(completed)}`);
-		// The program's entries + the library's three travelling files
-		// (avatar, theme, the refused backup rides the walk today — the
-		// composition's own exclusion is DS-10b's).
-		expect(completed.filesCopied).toBe(PAYLOAD_ENTRY_COUNT + 3);
+		// The program's entries + the library's two travelling files
+		// (avatar, theme) — the refused backup stays behind: the
+		// composition's walk carries no backup the inventory refuses
+		// (owner, 2026-12-27), and the totals are net of it.
+		expect(completed.filesCopied).toBe(PAYLOAD_ENTRY_COUNT + 2);
 		expect(completed.leftBehindBackups).toEqual([{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" }]);
 		expect(completed.pendingLocation).toBeNull();
 		// The completed portable names the package folder it published — the
@@ -552,6 +589,75 @@ describe("the portable composition", () => {
 		expect(completed.publishedLocation).toBe(resolve(target));
 		expect(completed.pendingChoiceRefusal).toBeNull();
 		expect(completed.restartRequired).toBe(false);
+	});
+
+	it("a library with an unverifiable and a credential-bearing backup: the package holds neither, the completed result names both", async () => {
+		const world = await freshWorld();
+		world.programDir = await buildVerifiedProgram(PAYLOAD_FILES);
+		await mkdir(join(world.activeRoot, "backups"), { recursive: true });
+		// The raw zip with no manifest — the unverifiable family.
+		await Bun.write(join(world.activeRoot, "backups/broken.vtbackup"), Buffer.from(zipSync({ "raw.bin": new Uint8Array(16) })));
+		// The well-formed archive whose manifest lists the vault — the
+		// credential-bearing family.
+		await writeVtBackupArchive(join(world.activeRoot, "backups/creds.vtbackup"), [
+			{ path: DB_FILE, bytes: new Uint8Array(8) },
+			{ path: "local-provider-auth/registration-0.json", bytes: new Uint8Array(Buffer.from("v".repeat(12))) },
+		]);
+
+		const target = join(world.root, "package");
+		const inspected = await preview(world, "portable", target);
+		if (inspected.action !== "portable") throw new Error("expected a portable preview");
+		expect(inspected.leftBehindBackups).toEqual([
+			{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" },
+			{ path: "backups/creds.vtbackup", reason: "backup_archive_access_material" },
+		]);
+
+		const accepted = await confirm(world, inspected.previewId);
+		if (accepted.status !== "accepted") throw new Error("expected an accepted portable");
+		const completed = await waitForTerminal(accepted.operationId);
+		if (completed.status !== "completed" || completed.action !== "portable") throw new Error(`expected a completed portable; got ${JSON.stringify(completed)}`);
+		// The walk carries no refused backup: the program's entries plus the
+		// library's two travelling files (avatar, theme), both backups left
+		// out — and the completed answer names them with their own families.
+		expect(completed.filesCopied).toBe(PAYLOAD_ENTRY_COUNT + 2);
+		expect(completed.leftBehindBackups).toEqual([
+			{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" },
+			{ path: "backups/creds.vtbackup", reason: "backup_archive_access_material" },
+		]);
+		// The published package holds neither — no unverifiable archive, no
+		// credential-bearing one; the riding library stands beside them.
+		if (completed.publishedLocation === null) throw new Error("expected the completed portable to name its published package");
+		const packageBackups = join(completed.publishedLocation, "data", "backups");
+		expect(await Bun.file(join(packageBackups, "broken.vtbackup")).exists()).toBe(false);
+		expect(await Bun.file(join(packageBackups, "creds.vtbackup")).exists()).toBe(false);
+		expect(await Bun.file(join(completed.publishedLocation, "data", "characters", "avatar.png")).exists()).toBe(true);
+	});
+
+	it("the completed rows are the stage's own measurement — a backup deleted after the preview no longer rides the answer", async () => {
+		const world = await freshWorld();
+		world.programDir = await buildVerifiedProgram(PAYLOAD_FILES);
+		await mkdir(join(world.activeRoot, "backups"), { recursive: true });
+		await Bun.write(join(world.activeRoot, "backups/broken.vtbackup"), Buffer.from(zipSync({ "raw.bin": new Uint8Array(16) })));
+		await writeVtBackupArchive(join(world.activeRoot, "backups/creds.vtbackup"), [
+			{ path: DB_FILE, bytes: new Uint8Array(8) },
+			{ path: "local-provider-auth/registration-0.json", bytes: new Uint8Array(Buffer.from("v".repeat(12))) },
+		]);
+
+		const target = join(world.root, "package");
+		const inspected = await preview(world, "portable", target);
+		if (inspected.action !== "portable") throw new Error("expected a portable preview");
+		expect(inspected.leftBehindBackups).toHaveLength(2);
+
+		// The source keeps serving: the user deletes one refused backup
+		// before confirming. The stage walks anew and answers its own rows —
+		// the completed result never repeats the preview's.
+		await rm(join(world.activeRoot, "backups", "broken.vtbackup"));
+
+		const accepted = await confirm(world, inspected.previewId);
+		if (accepted.status !== "accepted") throw new Error("expected an accepted portable");
+		const completed = await waitForTerminal(accepted.operationId);
+		if (completed.status !== "completed" || completed.action !== "portable") throw new Error(`expected a completed portable; got ${JSON.stringify(completed)}`);
+		expect(completed.leftBehindBackups).toEqual([{ path: "backups/creds.vtbackup", reason: "backup_archive_access_material" }]);
 	});
 });
 

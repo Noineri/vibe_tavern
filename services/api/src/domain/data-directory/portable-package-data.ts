@@ -84,6 +84,7 @@ import { copyOperationPaths, readCopyJournal, recordCopyPhase, type CopyJournalR
 import { checkStagedDatabase } from "./copy-db-check.js";
 import { disconnectPortableSnapshotBindings, type PortableDisconnectCounts } from "./copy-credential-policy.js";
 import { digestFile, streamFileToFile, type FileDigest } from "./copy-stream.js";
+import { verifyBackupArtifact, type CopyLeftBehindBackup } from "./copy-inventory.js";
 import { walkCopyTree, type WalkedCopyFile } from "./copy-walk.js";
 import {
 	beginPortableCompositionMovement,
@@ -179,6 +180,12 @@ export interface PortableDataStaged {
 	readonly identity: LibraryIdentity;
 	readonly filesCopied: number;
 	readonly bytesCopied: number;
+	/** The backups this movement left OUT of the staged library — the
+	 *  inventory's three verification families (copy-inventory.ts, the
+	 *  owner's 2026-12-27 answer), measured at THIS staging, not the
+	 *  preview's rows; the file and byte counts are net of them. The
+	 *  completed result carries these. */
+	readonly leftBehindBackups: readonly CopyLeftBehindBackup[];
 	/** Links, non-regular entries and mid-walk vanishings — recorded,
 	 *  never silently omitted. */
 	readonly skipped: readonly { readonly path: string; readonly reason: string }[];
@@ -323,9 +330,15 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 			stampToWrite = minted.libraryToken;
 		}
 
-		// ── 5. The walk, and the room its snapshot needs on the volume —
-		// the data half's own ask (the program half asked for its own
-		// bytes at its own boundary).
+		// ── 5. The walk, the backups' verdicts, and the room its snapshot
+		// needs on the volume — the data half's own ask (the program half
+		// asked for its own bytes at its own boundary). Every walked file
+		// runs the inventory's ONE backup classification
+		// (copy-inventory.ts verifyBackupArtifact): a backup the inventory
+		// refuses does NOT ride — the package holds neither an unverifiable
+		// nor a credential-bearing backup (owner, 2026-12-27) — and the
+		// movement answers its own left-behind rows HERE, at this staging,
+		// not the preview's (the completed result carries these).
 		const walk = await walkCopyTree({
 			dataDir: sourceDataDir,
 			mode: "portable",
@@ -337,12 +350,23 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 			return refused("unmappable_path", `${unmappable.relativePath}: ${unmappable.unmappableDetail}`, { path: unmappable.relativePath });
 		}
 		const travels = walk.files.filter((file) => file.travels);
+		const leftBehindBackups: CopyLeftBehindBackup[] = [];
+		const leftBehindPaths = new Set<string>();
+		let leftBehindBytes = 0;
+		for (const file of travels) {
+			const verdict = await verifyBackupArtifact(sourceDataDir, file, FILESYSTEM_IS_CASE_INSENSITIVE);
+			if (verdict === null) continue;
+			leftBehindPaths.add(file.relativePath);
+			leftBehindBytes += file.size ?? 0;
+			leftBehindBackups.push({ path: file.relativePath, reason: verdict.reason });
+		}
+		const riding = travels.filter((file) => !leftBehindPaths.has(file.relativePath));
 		const dbStat = await stat(liveDbPath);
 		const walStat = await stat(`${liveDbPath}-wal`).catch(() => null);
 		const snapshotWorkspaceBytes = dbStat.size + (walStat?.size ?? 0);
 		await assertStagingRoom({
 			path: paths.dir,
-			requiredBytes: walk.includedBytes + snapshotWorkspaceBytes + STAGING_SPACE_MARGIN_BYTES,
+			requiredBytes: walk.includedBytes - leftBehindBytes + snapshotWorkspaceBytes + STAGING_SPACE_MARGIN_BYTES,
 			statFree: input.statFree,
 		});
 
@@ -366,7 +390,7 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 		// stale-copy family, refused with the file named).
 		const streamed: StreamedFile[] = [];
 		const streamOne = input.streamFile ?? streamFileToFile;
-		for (const file of travels) {
+		for (const file of riding) {
 			const sourcePath = join(sourceDataDir, ...file.relativePath.split("/"));
 			const stagedPath = join(stagedDataDir, ...file.relativePath.split("/"));
 			await mkdir(join(stagedPath, ".."), { recursive: true });
@@ -394,9 +418,9 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 		// re-read to its streamed digest never ships, and a source file
 		// that changed after it streamed refuses the movement as the stale
 		// copy it would be — the honest refusal, named for the retry.
-		if (streamed.length !== travels.length) {
-			return refused("source_changed_during_copy", `the stream copied ${streamed.length} of ${travels.length} walked files`, {
-				path: travels[streamed.length]?.relativePath ?? "",
+		if (streamed.length !== riding.length) {
+			return refused("source_changed_during_copy", `the stream copied ${streamed.length} of ${riding.length} walked files`, {
+				path: riding[streamed.length]?.relativePath ?? "",
 			});
 		}
 		for (const { file, stagedPath, digest } of streamed) {
@@ -432,14 +456,17 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 		});
 
 		// ── 11. The boundary — the library half and its selection stand;
-		// the claim stays held for the publication.
+		// the claim stays held for the publication. The accounting is the
+		// movement's OWN, net of the left-behind backups (they never
+		// stage): the numbers say what the package holds, not what the
+		// source showed.
 		await recordCopyPhase(target, operationId, {
 			phase: "data-staged",
-			filesWalked: travels.length,
-			walkedBytes: walk.includedBytes,
+			filesWalked: riding.length,
+			walkedBytes: walk.includedBytes - leftBehindBytes,
 			snapshotSha256: snapshotDigest.sha256,
 		});
-		log(`[portable] staged the library half (${travels.length} file(s), ${walk.includedBytes} bytes) with its selection into ${stagedDataDir}`);
+		log(`[portable] staged the library half (${riding.length} file(s), ${walk.includedBytes - leftBehindBytes} bytes, ${leftBehindBackups.length} backup(s) left behind) with its selection into ${stagedDataDir}`);
 
 		return {
 			status: "staged",
@@ -447,8 +474,9 @@ export async function stagePortableData(input: PortableDataInput): Promise<Porta
 			dataDir: stagedDataDir,
 			selectionPath,
 			identity,
-			filesCopied: travels.length,
-			bytesCopied: walk.includedBytes,
+			filesCopied: riding.length,
+			bytesCopied: walk.includedBytes - leftBehindBytes,
+			leftBehindBackups,
 			skipped: walk.skipped,
 			disconnectedPairings,
 		};

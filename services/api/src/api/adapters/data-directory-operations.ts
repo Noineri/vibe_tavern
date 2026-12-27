@@ -5,7 +5,6 @@ import type {
 	DataDirectoryConfirmAnswer,
 	DataDirectoryConfirmRequest,
 	DataDirectoryInspectAction,
-	DataDirectoryLeftBehindBackup,
 	DataDirectoryOperationPhase,
 	DataDirectoryOperationRequest,
 	DataDirectoryOperationStatusAnswer,
@@ -41,7 +40,7 @@ import { stagePortableData, type PortableDataStaged } from "../../domain/data-di
 import { streamFileToFile } from "../../domain/data-directory/copy-stream.js";
 import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "../../domain/data-directory/target-inspection.js";
 import type { DataDirectoryInspectDeps } from "./data-directory-inspect.js";
-import { inspectionInputs, inspectionStorageRefusal } from "./data-directory-inspect.js";
+import { inspectionInputs, inspectionStorageRefusal, wireLeftBehind } from "./data-directory-inspect.js";
 import { consumePreviewBinding } from "./data-directory-preview-binding.js";
 
 /**
@@ -109,9 +108,6 @@ interface DataDirectoryOperationRecord {
 	 *  left-behind rows) — the running arm's bytesTotal; the move's totals
 	 *  come from the journal's own walk instead. Null otherwise. */
 	readonly bytesTotal: number | null;
-	/** The confirmed left-behind rows (the portable's payload) — the
-	 *  completed arm's answer. */
-	readonly leftBehindBackups: readonly DataDirectoryLeftBehindBackup[];
 	filesDone: number;
 	bytesDone: number;
 	settled: DataDirectoryOperationStatusAnswer | null;
@@ -400,7 +396,11 @@ function settlePortableCompleted(record: DataDirectoryOperationRecord, program: 
 		// from the record's target).
 		publishedLocation: published.target,
 		pendingChoiceRefusal: null,
-		leftBehindBackups: [...record.leftBehindBackups],
+		// The STAGE's own left-behind rows — measured when the library was
+		// staged (the owner's 2026-12-27 decision), never the confirmed
+		// preview's: the completed answer names what the package actually
+		// holds out.
+		leftBehindBackups: wireLeftBehind(data.leftBehindBackups),
 		restartRequired: false,
 	});
 }
@@ -462,7 +462,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			target: freshFacts.real,
 			activeLocation: deps.activeRoot,
 			bytesTotal: null,
-			leftBehindBackups: [],
 			filesDone: 0,
 			bytesDone: 0,
 			settled: null,
@@ -521,7 +520,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			target: freshFacts.real,
 			activeLocation: deps.activeRoot,
 			bytesTotal: null,
-			leftBehindBackups: [],
 			filesDone: 0,
 			bytesDone: 0,
 			settled: null,
@@ -544,9 +542,10 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 		return { status: "accepted", action: "connect", operationId, restartRequired: true };
 	}
 
-	// The portable composition: the confirmed rows and byte halves ride the
-	// registry (the completed status names the rows the user confirmed; the
-	// running status' byte total is the confirmed sum).
+	// The portable composition: the confirmed byte halves ride the registry
+	// (the running status' byte total is the confirmed sum). The completed
+	// status's left-behind rows are the data movement's own answer,
+	// measured at the library's staging — never a carried preview copy.
 	if (deps.programDir === undefined) {
 		throw validation("the portable composition needs the distribution's program directory", { reason: "program_dir_missing" });
 	}
@@ -559,7 +558,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			binding.payload.programBytes !== undefined && binding.payload.dataBytes !== undefined
 				? binding.payload.programBytes + binding.payload.dataBytes
 				: null,
-		leftBehindBackups: binding.payload.leftBehindBackups ?? [],
 		filesDone: 0,
 		bytesDone: 0,
 		settled: null,
@@ -712,7 +710,6 @@ export function startFirstUseCopyOperation(input: FirstUseCopyInput): string {
 		target: input.target,
 		activeLocation: input.sourceDataDir,
 		bytesTotal: null,
-		leftBehindBackups: [],
 		filesDone: 0,
 		bytesDone: 0,
 		settled: null,
