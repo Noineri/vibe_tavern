@@ -17,7 +17,7 @@ export async function openDataDir(): Promise<OpenDataDirResult> {
 
 /**
  * `POST /api/fs/open-path` — open ONE given existing directory in the OS
- * file manager (the portable done screen's «Открыть папку копии», DS-13
+ * file manager (the portable done screen's `settings_data_portable_open_copy`, DS-13
  * part 4). Direct-local-gated on the server like its two sisters; the route
  * and adapter are the DS-12.5 backend part and do not exist yet — a 404
  * rides the thrown error, the caller's failed toast (the openDataDir

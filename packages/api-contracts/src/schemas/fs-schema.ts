@@ -5,7 +5,7 @@ import { z } from "zod";
  * contracts' own file — the data-directory schemas live beside this one).
  *
  * `POST /api/fs/open-path` — open the given existing directory in the OS
- * file manager (the portable done screen's «Открыть папку копии», DS-13
+ * file manager (the portable done screen's `settings_data_portable_open_copy`, DS-13
  * part 4). Direct-local-gated like its two sisters (`/api/fs/native-dialog`,
  * `/api/fs/open-data-dir` — the plan's line: direct-local authorization
  * before every host action); the route and adapter are the DS-12.5 backend

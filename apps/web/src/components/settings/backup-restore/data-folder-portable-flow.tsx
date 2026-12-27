@@ -25,7 +25,7 @@
  * - NO finalizing hold: the assembly never stages a switch (restartRequired
  *   false — the source stays), and the lead sentence promises the page can
  *   be closed.
- * - the done screen (the mockup's «Переносная копия готова»): the folder
+ * - the done screen (the mockup's `settings_data_portable_done_title` frame): the folder
  *   line and — when backups stayed behind — the done left-behind line, and
  *   `settings_data_portable_open_copy` through `openPath`. The opened
  *   folder is the published package's own: the live session knows it from
@@ -341,7 +341,7 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 		setState({ kind: "refused", refusal: { code: "preview_unknown" }, target: answer.target.real, retry: "reinspect" });
 	};
 
-	// The done screen's «Открыть папку копии»: open the published package's
+	// The done screen's `settings_data_portable_open_copy`: open the published package's
 	// folder through the open-path seam — the About open's exact failure
 	// idiom (the block's own open button).
 	const onOpenCopy = async (folderPath: string): Promise<void> => {
@@ -420,7 +420,7 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 		);
 	}
 
-	// The done panel (the mockup's «Готово» frame): the check, the title,
+	// The done panel (the mockup's Done frame): the check, the title,
 	// the folder line (the {path} rides empty while the session does not
 	// know the folder — a restored screen before DS-12.5 sends the wire
 	// fact), the left-behind line when backups stayed behind, the
