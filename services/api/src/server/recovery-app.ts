@@ -94,6 +94,8 @@ import { isDirectLocalRequest } from "../domain/mobile-access/direct-local.js";
 import { listRestorableArchives, stageRecoveryRestore } from "../domain/backup/restore-service.js";
 import { shutdownAfterUpdate } from "../domain/update/update-orchestrator.js";
 import { RESTORE_EXIT_GRACE_MS } from "../api/routes/backup.js";
+import { createDataDirectoryRoutes } from "../api/routes/data-directory.js";
+import type { DataDirectoryRuntimeApi } from "../api/contract/data-directory-api.js";
 import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, unprocessable, validation } from "../shared/errors.js";
 
 /**
@@ -152,6 +154,15 @@ export interface RecoveryAppDeps {
 	readonly staticDir?: string;
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
 	readonly actions?: RecoveryActions;
+	/**
+	 * DS-12's pre-store data-directory recovery slice — the boot's NAMED
+	 * location states and their actions (api/routes/data-directory.ts's
+	 * createDataDirectoryRoutes), mounted here when the composition built
+	 * one from the caught failure (server-runtime's catch; any other
+	 * failure mounts nothing). The routes carry their OWN direct-local
+	 * gate — the recovery token is not theirs to demand.
+	 */
+	readonly dataDirectory?: Pick<DataDirectoryRuntimeApi, "readRecoveryStatus" | "runRecoveryAction">;
 }
 
 export const RECOVERY_STATUS_PATH = "/api/recovery/status";
@@ -594,6 +605,14 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		app.get(RECOVERY_RESTORE_PROGRESS_PATH, (c) => {
 			return c.json(readRestoreProgressSnapshot(), 200, { "Cache-Control": "no-store" });
 		});
+	}
+
+	// DS-12: the boot's named location states — mounted when the composition
+	// built the slice from the caught failure (the module doc's
+	// `dataDirectory`). Before the catch-all below, so the recovery status
+	// and action routes are not swallowed by the 503.
+	if (deps.dataDirectory) {
+		app.route("/", createDataDirectoryRoutes(deps.dataDirectory));
 	}
 
 	// Every other API request, any method: the same structured 503 the loading

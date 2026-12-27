@@ -13,7 +13,7 @@
  * fallback consumer is.
  */
 
-import { createRecoveryApp, type RecoveryActions } from "./recovery-app.js";
+import { createRecoveryApp, type RecoveryActions, type RecoveryAppDeps } from "./recovery-app.js";
 import { readApplicationMigrationJournal, readJournalFromFile } from "./migration-journal-file.js";
 import { stopRuntimeServer } from "./runtime-shutdown.js";
 import { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
@@ -92,6 +92,11 @@ export async function startRecoveryMode(input: {
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
 	/** The action seams incl. the retry (SU-11/B2/B3) — absent: the read-only SU-11/A app. */
 	readonly actions?: RecoveryActions;
+	/** DS-12's pre-store data-directory recovery slice, built by the
+	 *  composition from the caught failure (server-runtime's catch) — passed
+	 *  through to the recovery app verbatim; absent: no data-directory
+	 *  routes are mounted (any other failure mounts nothing). */
+	readonly dataDirectory?: RecoveryAppDeps["dataDirectory"];
 	/** The running server's version (SU-11/B3) — the copied error description names it. */
 	readonly appVersion: string | null;
 	/** ISO UTC: when THIS process began its start (SU-11/B3) — how the screen tells a recorded restore outcome belongs to THIS start. */
@@ -107,6 +112,7 @@ export async function startRecoveryMode(input: {
 			staticDir: input.staticDir,
 			embeddedWebFiles: input.embeddedWebFiles,
 			actions: input.actions,
+			dataDirectory: input.dataDirectory,
 		});
 		return (req, server) => app.fetch(req, server);
 	} catch (buildError) {
