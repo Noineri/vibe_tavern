@@ -749,12 +749,16 @@ export {
   dataDirectoryInspectRequestSchema,
   dataDirectoryInspectedTargetSchema,
   dataDirectoryLibraryFactsSchema,
+  DATA_DIRECTORY_LEFT_BEHIND_BACKUP_REASONS,
+  dataDirectoryLeftBehindBackupSchema,
   dataDirectoryInspectAnswerSchema,
   dataDirectoryConfirmRequestSchema,
   dataDirectoryConfirmAnswerSchema,
 } from "./data-directory-schema.js";
-export { DATA_DIRECTORY_OPERATION_PHASES, DATA_DIRECTORY_RECOVERY_ACTIONS, DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS, dataDirectoryOperationPhaseSchema, dataDirectoryOperationRequestSchema, dataDirectoryOperationStatusAnswerSchema, dataDirectoryCancelAnswerSchema, dataDirectorySwitchCancelAnswerSchema, dataDirectoryRecoveryActionSchema, dataDirectoryRecoveryStatusSchema, dataDirectoryRecoveryActionRequestSchema, dataDirectoryRecoveryActionAnswerSchema } from "./data-directory-schema.js";
-export type { DataDirectoryOperationPhase, DataDirectoryOperationRequest, DataDirectoryOperationStatusAnswer, DataDirectoryCancelAnswer, DataDirectorySwitchCancelAnswer, DataDirectoryRecoveryAction, DataDirectoryRecoveryStatus, DataDirectoryRecoveryActionRequest, DataDirectoryRecoveryActionAnswer } from "./data-directory-schema.js";
+export { DATA_DIRECTORY_OPERATION_PHASES, dataDirectoryOperationPhaseSchema, dataDirectoryOperationRequestSchema, dataDirectoryOperationStatusAnswerSchema, dataDirectoryCancelAnswerSchema, dataDirectorySwitchCancelAnswerSchema } from "./data-directory-schema.js";
+export { DATA_DIRECTORY_RECOVERY_ACTIONS, DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS, dataDirectoryRecoveryActionSchema, dataDirectoryRecoveryStatusSchema, dataDirectoryRecoveryActionRequestSchema, dataDirectoryRecoveryActionAnswerSchema } from "./data-directory-recovery-schema.js";
+export type { DataDirectoryOperationPhase, DataDirectoryOperationRequest, DataDirectoryOperationStatusAnswer, DataDirectoryCancelAnswer, DataDirectorySwitchCancelAnswer } from "./data-directory-schema.js";
+export type { DataDirectoryRecoveryAction, DataDirectoryRecoveryStatus, DataDirectoryRecoveryActionRequest, DataDirectoryRecoveryActionAnswer } from "./data-directory-recovery-schema.js";
 export type {
   DataDirectoryInspectAction,
   DataDirectorySafeTargetKind,
@@ -766,6 +770,7 @@ export type {
   DataDirectoryInspectRequest,
   DataDirectoryInspectedTarget,
   DataDirectoryLibraryFacts,
+  DataDirectoryLeftBehindBackup,
   DataDirectoryInspectAnswer,
   DataDirectoryConfirmRequest,
   DataDirectoryConfirmAnswer,

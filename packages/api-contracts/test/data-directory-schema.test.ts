@@ -185,6 +185,7 @@ describe("inspect answer schema", () => {
 			dataBytes: 10_000_000,
 			requiredBytes: 260_000_000,
 			freeBytes: null,
+			leftBehindBackups: [{ path: "backups/notes.txt", reason: "unrecognized_backup_file" }],
 		} as const;
 		expect(dataDirectoryInspectAnswerSchema.parse(answer)).toEqual(answer);
 	});
@@ -245,6 +246,7 @@ const refusalFactSamples: readonly DataDirectoryRefusal[] = [
 	{ code: "files_changed" },
 	{ code: "checksum" },
 	{ code: "access" },
+	{ code: "program_unverified", reason: "payload_manifest_missing" },
 ];
 
 describe("refusal vocabulary", () => {
@@ -386,6 +388,7 @@ describe("operation status answer schema", () => {
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: CHOSEN,
 			pendingChoiceRefusal: null,
+			leftBehindBackups: [],
 			restartRequired: true,
 		} as const;
 		const completedPortable = {
@@ -396,6 +399,7 @@ describe("operation status answer schema", () => {
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
 			pendingChoiceRefusal: null,
+			leftBehindBackups: [{ path: "backups/notes.txt", reason: "unrecognized_backup_file" }],
 			restartRequired: false,
 		} as const;
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedMove)).toEqual(completedMove);
@@ -411,6 +415,7 @@ describe("operation status answer schema", () => {
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
 			pendingChoiceRefusal: { code: "target_occupied" },
+			leftBehindBackups: [],
 			restartRequired: false,
 		} as const;
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(answer)).toEqual(answer);
@@ -562,5 +567,97 @@ describe("recovery action request and answer", () => {
 		expect(dataDirectoryRecoveryActionAnswerSchema.parse(refused)).toEqual(refused);
 		const confirmedRequired = { status: "refused", refusal: { code: "confirmation_required" } } as const;
 		expect(dataDirectoryRecoveryActionAnswerSchema.parse(confirmedRequired)).toEqual(confirmedRequired);
+	});
+});
+
+// ─── DS-12 — the owner's decision of 2026-12-27 ──────────────────────────────
+// The portable copy proceeds WITHOUT the backups the copy inventory cannot
+// vouch for: the portable inspect arm and the completed operation arm carry
+// `leftBehindBackups` (what stays behind / what actually stayed), and a
+// program whose shipped manifest is missing, unreadable or malformed refuses
+// the portable preview with `program_unverified` — the manifest's own reason
+// rides as the fact; the composition's `source_program_refused` maps to the
+// same code at operation time, so the failure screen reads the same sentence.
+
+describe("the owner's 2026-12-27 additions", () => {
+	test("program_unverified parses with each manifest reason and refuses a path or an unknown reason", () => {
+		for (const reason of ["payload_manifest_missing", "payload_manifest_unreadable", "payload_manifest_malformed"] as const) {
+			const refusal = { code: "program_unverified", reason } as const;
+			expect(dataDirectoryRefusalSchema.parse(refusal)).toEqual(refusal);
+		}
+		expect(dataDirectoryRefusalSchema.safeParse({ code: "program_unverified", reason: "payload_manifest_missing", path: CHOSEN }).success).toBe(false);
+		expect(dataDirectoryRefusalSchema.safeParse({ code: "program_unverified", reason: "payload_corrupted" }).success).toBe(false);
+		expect(dataDirectoryRefusalSchema.safeParse({ code: "program_unverified" }).success).toBe(false);
+	});
+
+	test("the portable inspect arm carries the left-behind rows — empty when every backup rides, rows name the three families", () => {
+		const base = {
+			status: "inspected",
+			action: "portable",
+			previewId: "preview-1",
+			target: { spelled: CHOSEN, real: CHOSEN, exists: true, topLevelEntryCount: 3 },
+			kind: "empty",
+			programBytes: 1_000,
+			dataBytes: 40_000,
+			requiredBytes: 60_000,
+			freeBytes: 1_000_000,
+		} as const;
+		expect(dataDirectoryInspectAnswerSchema.parse({ ...base, leftBehindBackups: [] })).toEqual({ ...base, leftBehindBackups: [] });
+		const withRows = {
+			...base,
+			leftBehindBackups: [
+				{ path: "backups/notes.txt", reason: "unrecognized_backup_file" },
+				{ path: "backups/legacy.zip", reason: "unverifiable_backup_archive" },
+				{ path: "backups/carried.vtbackup", reason: "backup_archive_access_material" },
+			],
+		} as const;
+		expect(dataDirectoryInspectAnswerSchema.parse(withRows)).toEqual(withRows);
+		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...base, leftBehindBackups: [{ path: "backups/x", reason: "unmappable_path" }] }).success).toBe(false);
+		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...base, leftBehindBackups: [{ reason: "unrecognized_backup_file" }] }).success).toBe(false);
+		expect(dataDirectoryInspectAnswerSchema.safeParse(base).success).toBe(false);
+	});
+
+	test("the move and connect inspect arms refuse a leftBehindBackups key — the array is the portable arm's fact", () => {
+		const move = {
+			status: "inspected",
+			action: "move",
+			previewId: "p",
+			source: ACTIVE_ROOT,
+			target: { spelled: CHOSEN, real: CHOSEN, exists: true, topLevelEntryCount: 0 },
+			kind: "empty",
+			subfolder: null,
+			library: null,
+			sourceBytes: 1,
+			requiredBytes: 2,
+			freeBytes: null,
+		} as const;
+		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...move, leftBehindBackups: [] }).success).toBe(false);
+		const connect = {
+			status: "inspected",
+			action: "connect",
+			previewId: "p",
+			target: { spelled: CHOSEN, real: CHOSEN, exists: true, topLevelEntryCount: 1 },
+			kind: "vt-library",
+			library: null,
+			parentCandidate: false,
+		} as const;
+		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...connect, leftBehindBackups: [] }).success).toBe(false);
+	});
+
+	test("the completed operation arm carries what actually stayed — the array is required, empty for a move", () => {
+		const completedMove = {
+			status: "completed",
+			action: "move",
+			filesCopied: 1,
+			bytesCopied: 2,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: CHOSEN,
+			pendingChoiceRefusal: null,
+			leftBehindBackups: [],
+			restartRequired: true,
+		} as const;
+		const badMove = { ...completedMove, leftBehindBackups: undefined };
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse(badMove).success).toBe(false);
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedMove)).toEqual(completedMove);
 	});
 });

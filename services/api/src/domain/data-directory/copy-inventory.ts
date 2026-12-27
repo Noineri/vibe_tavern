@@ -80,6 +80,12 @@
  * fact) plus the ONE small margin; a probe that cannot answer never
  * refuses — the need is unknown, never proven absent, and a write that
  * then fails is classified at DS-7's own boundary.
+ *
+ * The collecting answer (owner, 2026-12-27): with `collectBackupProblems`
+ * the three backup-verification families do NOT refuse — they ride the ok
+ * row as `leftBehindBackups` (the portable copy proceeds without them,
+ * the preview says which stay behind and why) and the file and byte
+ * totals are net of them. The default stays DS-6's refusing contract.
  */
 
 import { stat } from "node:fs/promises";
@@ -137,6 +143,24 @@ export interface CopyRefusalOffender {
 	readonly detail: string;
 }
 
+/** Why a backup does not ride the copy — the inventory's three verification
+ *  families under the collecting answer (owner, 2026-12-27: the portable
+ *  copy proceeds WITHOUT the backups it cannot vouch for, and the preview
+ *  names which stay behind and why; a refused backup never fails the
+ *  preview). The same spellings the refusal vocabulary's contract rows
+ *  carry (data-directory-schema.ts DataDirectoryLeftBehindBackup). */
+export type CopyLeftBehindBackupReason =
+	| "unrecognized_backup_file"
+	| "unverifiable_backup_archive"
+	| "backup_archive_access_material";
+
+/** One left-behind backup of the collecting answer — the file's walk path
+ *  and its family. Empty when the copy carries every backup. */
+export interface CopyLeftBehindBackup {
+	readonly path: string;
+	readonly reason: CopyLeftBehindBackupReason;
+}
+
 /** The plan's refusals, decided before publication. Facts and stable
  *  reason codes, never a sentence; wave 4 maps each code to the
  *  owner-agreed text. When several families hold at once the answer
@@ -163,7 +187,8 @@ export interface CopyInventoryOk {
 	readonly mode: CopyMode;
 	/** Files and bytes that ride this mode (content + cache, plus the
 	 *  access state on a same-PC copy) — the copy's own cargo, before the
-	 *  snapshot workspace and the margin are added. */
+	 *  snapshot workspace and the margin are added; NET of the left-behind
+	 *  backups when the answer collects. */
 	readonly includedFiles: number;
 	readonly includedBytes: number;
 	/** Every category accounted, files and bytes, riding or not. */
@@ -171,8 +196,16 @@ export interface CopyInventoryOk {
 	readonly database: CopyDatabasePlan;
 	/** DS-9/DS-10's program payload fact, when the caller supplies one. */
 	readonly programPayloadBytes: number;
+	/** The backups the copy carries out WITHOUT, when the caller asked for
+	 *  the collecting answer (`collectBackupProblems`): the three
+	 *  verification families as left-behind rows, the byte and file totals
+	 *  already net of them. Always empty on the refusing path (the refusal
+	 *  carries the offenders instead) and for a same-PC copy (a move
+	 *  carries every backup). */
+	readonly leftBehindBackups: readonly CopyLeftBehindBackup[];
 	/** includedBytes + the snapshot workspace + the program payload + the
-	 *  staging margin (storage-errors.ts's ONE small margin). */
+	 *  staging margin (storage-errors.ts's ONE small margin) — the included
+	 *  bytes NET of the left-behind backups when the answer collects. */
 	readonly neededBytes: number;
 	/** The destination's free bytes when the probe answered; null when it
 	 *  could not (the probe never refuses — the need is unknown, never
@@ -200,6 +233,14 @@ export interface CopyInventoryInput {
 	/** DS-9/DS-10's verified program payload size, when the copy carries
 	 *  one (the portable clone's distribution); default 0. */
 	readonly programPayloadBytes?: number;
+	/** The collecting answer (owner, 2026-12-27): the three backup
+	 *  verification families do NOT refuse — they land in the ok row's
+	 *  `leftBehindBackups` and leave the byte and file totals, because a
+	 *  portable copy proceeds without them and the preview must say which
+	 *  stay behind and why. Default false: the families refuse as always
+	 *  (the plan's "refuse the clone with a precise explanation"), DS-6's
+	 *  contract unchanged. */
+	readonly collectBackupProblems?: boolean;
 	/** The destination filesystem's per-file limit, when the caller knows
 	 *  one (a FAT32 flash drive holds 4 GiB − 1 byte in one file). Absent —
 	 *  the default — no individual size is refused: the capacity check
@@ -337,6 +378,27 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	};
 	const walk = await walkCopyTree(walkInput);
 	const state = emptyWalkState();
+	// The collecting answer's left-behind rows (owner, 2026-12-27): the
+	// three backup families land here instead of refusing, and their bytes
+	// leave the riding totals — the copy proceeds without them.
+	const backupProblems: CopyLeftBehindBackup[] = [];
+	let leftBehindBytes = 0;
+	let leftBehindFiles = 0;
+	const recordBackupProblem = (
+		family: CopyLeftBehindBackupReason,
+		file: WalkedCopyFile,
+		offender: CopyRefusalOffender,
+	): void => {
+		if (input.collectBackupProblems === true) {
+			backupProblems.push({ path: file.relativePath, reason: family });
+			leftBehindBytes += file.size ?? 0;
+			leftBehindFiles += 1;
+			return;
+		}
+		if (family === "unrecognized_backup_file") state.unrecognized.push(offender);
+		else if (family === "backup_archive_access_material") state.accessMaterial.push(offender);
+		else state.unverifiable.push(offender);
+	};
 
 	/** One portable verification of a file in the app's backups territory:
 	 *  only an artifact this build can vouch for rides. A `.vtbackup` must
@@ -353,7 +415,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		const name = childSegments[childSegments.length - 1];
 		if (isPreUpdateSnapshotName(name)) return;
 		if (!name.toLowerCase().endsWith(".vtbackup")) {
-			state.unrecognized.push({
+			recordBackupProblem("unrecognized_backup_file", file, {
 				path: file.relativePath,
 				detail: "the file is not a Vibe Tavern backup archive or update snapshot",
 			});
@@ -362,7 +424,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		const archivePath = join(dataDir, ...childSegments);
 		const entryNames = await listZipEntryNames(archivePath);
 		if (entryNames === null) {
-			state.unverifiable.push({
+			recordBackupProblem("unverifiable_backup_archive", file, {
 				path: file.relativePath,
 				code: "unreadable_archive",
 				detail: "the archive's zip directory cannot be read",
@@ -371,7 +433,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		}
 		const manifestRaw = await readArchiveManifestJson(archivePath);
 		if (manifestRaw === null) {
-			state.unverifiable.push({
+			recordBackupProblem("unverifiable_backup_archive", file, {
 				path: file.relativePath,
 				code: "no_manifest",
 				detail: "the archive carries no readable backup manifest (a legacy or foreign zip)",
@@ -386,7 +448,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 			// (invalid_manifest, newer_format_version — the validator's
 			// vocabulary, one situation, one code).
 			const reason = error instanceof DomainError && typeof error.details?.reason === "string" ? error.details.reason : "invalid_manifest";
-			state.unverifiable.push({
+			recordBackupProblem("unverifiable_backup_archive", file, {
 				path: file.relativePath,
 				code: reason,
 				detail: error instanceof Error ? error.message : String(error),
@@ -395,7 +457,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		}
 		const carried = manifest.entries.find((entry) => isAccessMaterialEntryPath(entry.path));
 		if (carried !== undefined) {
-			state.accessMaterial.push({
+			recordBackupProblem("backup_archive_access_material", file, {
 				path: file.relativePath,
 				detail: `the archive's manifest lists ${carried.path} — access material no Vibe Tavern backup carries`,
 			});
@@ -406,7 +468,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 			(entryName) => entryName !== "manifest.json" && !entryName.endsWith("/") && !entryName.endsWith("\\") && !listed.has(entryName),
 		);
 		if (unlisted !== undefined) {
-			state.unverifiable.push({
+			recordBackupProblem("unverifiable_backup_archive", file, {
 				path: file.relativePath,
 				code: "unlisted_archive_entry",
 				detail: `the archive carries an entry its manifest does not own (${unlisted})`,
@@ -455,12 +517,15 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		return { kind: "refused", reason: "backup_archive_access_material", offenders: state.accessMaterial };
 	}
 
-	// Capacity: needed bytes are the walk's own totals plus the snapshot
+	// Capacity: needed bytes are the riding totals (the walk's own, net of
+	// the left-behind backups when the answer collects) plus the snapshot
 	// workspace, the optional program payload and the ONE small margin. The
 	// probe follows the staging boundary's discipline: it never refuses
 	// blind — the need is unknown, never proven absent.
+	const ridingBytes = walk.includedBytes - leftBehindBytes;
+	const ridingFiles = walk.includedFiles - leftBehindFiles;
 	const snapshotWorkspaceBytes = dbBytes + walBytes;
-	const neededBytes = walk.includedBytes + snapshotWorkspaceBytes + programPayloadBytes + STAGING_SPACE_MARGIN_BYTES;
+	const neededBytes = ridingBytes + snapshotWorkspaceBytes + programPayloadBytes + STAGING_SPACE_MARGIN_BYTES;
 	let freeBytes: number | null = null;
 	try {
 		freeBytes = await (input.statFree ?? statFreeBytes)(input.destinationPath);
@@ -474,8 +539,8 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	return {
 		kind: "ok",
 		mode: input.mode,
-		includedFiles: walk.includedFiles,
-		includedBytes: walk.includedBytes,
+		includedFiles: ridingFiles,
+		includedBytes: ridingBytes,
 		categories: walk.categories,
 		database: {
 			dbBytes,
@@ -485,6 +550,7 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 			oauthPairings: input.mode === "portable" ? "disconnected" : "carried",
 		},
 		programPayloadBytes,
+		leftBehindBackups: backupProblems,
 		neededBytes,
 		freeBytes,
 		skipped: walk.skipped,

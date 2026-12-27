@@ -623,3 +623,53 @@ describe("buildCopyInventory — the inventory never writes", () => {
 		await expect(buildCopyInventory(inputFor(world, "portable", { dataDir: "relative-data" }))).rejects.toThrow();
 	});
 });
+
+// ─── The collecting answer (owner, 2026-12-27) ────────────────────────────────
+// The portable copy proceeds WITHOUT the backups the inventory cannot vouch
+// for: with `collectBackupProblems` the three verification families do not
+// refuse — they ride the ok row as `leftBehindBackups` and the file and byte
+// totals are net of them (the preview says which stay behind and why). The
+// default stays DS-6's refusing contract.
+
+describe("the collecting answer — the three backup families ride as leftBehindBackups", () => {
+	it("lists every refused backup one to one and nets the totals, without refusing", async () => {
+		const world = await freshWorld("collect");
+		await put(world.dataDir, DB_FILE, "d".repeat(100));
+		await put(world.dataDir, WAL_FILE, "w".repeat(40));
+		const avatar = await put(world.dataDir, "characters/char-1/avatar.png", "p".repeat(80));
+		await writeArchive(join(world.dataDir, "backups", "keep.vtbackup"), [{ path: DB_FILE, bytes: new Uint8Array(8) }]);
+		const keepArchive = await sizeOf(world.dataDir, "backups/keep.vtbackup");
+		const notes = await put(world.dataDir, "backups/notes.txt", "n".repeat(30));
+		// A `.vtbackup` name is what gets verified; a zip whose manifest is
+		// gone answers the unverifiable family, never the unrecognized one.
+		await Bun.write(join(world.dataDir, "backups", "broken.vtbackup"), Buffer.from(zipSync({ "raw.bin": new Uint8Array(16) })));
+		const legacy = await sizeOf(world.dataDir, "backups/broken.vtbackup");
+		await writeArchive(join(world.dataDir, "backups", "carried.vtbackup"), [{ path: "local-provider-auth/secret.json", bytes: new Uint8Array(8) }]);
+		const carried = await sizeOf(world.dataDir, "backups/carried.vtbackup");
+
+		const answer = okOf(await buildCopyInventory(inputFor(world, "portable", { collectBackupProblems: true })));
+		// The walk's own sorted order: every family, one row each, the
+		// verifiable archive NOT among them.
+		expect(answer.leftBehindBackups).toEqual([
+			{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" },
+			{ path: "backups/carried.vtbackup", reason: "backup_archive_access_material" },
+			{ path: "backups/notes.txt", reason: "unrecognized_backup_file" },
+		]);
+		// The riding totals are net of the three left-behind files: the
+		// content (the avatar) plus the verified archive; the db trio rides
+		// as the snapshot's workspace, never as raw files.
+		expect(avatar + keepArchive + notes + legacy + carried).toBeGreaterThan(avatar + keepArchive);
+		expect(answer.includedBytes).toBe(avatar + keepArchive);
+		expect(answer.includedFiles).toBe(2);
+		expect(answer.neededBytes).toBe(answer.includedBytes + 140 + STAGING_SPACE_MARGIN_BYTES);
+	});
+
+	it("the default still refuses — DS-6's contract unchanged, first family in the fixed order", async () => {
+		const world = await freshWorld("collect-refuse");
+		await put(world.dataDir, DB_FILE, "d".repeat(100));
+		await put(world.dataDir, "backups/notes.txt", "n".repeat(30));
+		await Bun.write(join(world.dataDir, "backups", "broken.vtbackup"), Buffer.from(zipSync({ "raw.bin": new Uint8Array(16) })));
+		const refusal = refusalOf(await buildCopyInventory(inputFor(world, "portable")), "unrecognized_backup_file");
+		expect(refusal.offenders.map((offender) => offender.path)).toEqual(["backups/notes.txt"]);
+	});
+});
