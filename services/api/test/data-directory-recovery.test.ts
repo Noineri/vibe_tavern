@@ -36,7 +36,8 @@ import {
 	dataDirectoryRecoveryActionAnswerSchema,
 	dataDirectoryRecoveryStatusSchema,
 } from "@vibe-tavern/api-contracts";
-import { readRecoveryStatus, runRecoveryAction, type DataDirectoryRecoveryDeps, type FolderSelection } from "../src/api/adapters/data-directory-recovery.js";
+import { readRecoveryStatus, requiredBytesOfInventory, runRecoveryAction, type DataDirectoryRecoveryDeps, type FolderSelection } from "../src/api/adapters/data-directory-recovery.js";
+import { buildCopyInventory } from "../src/domain/data-directory/copy-inventory.js";
 import { readOperationStatus, __resetDataDirectoryOperationsForTests } from "../src/api/adapters/data-directory-operations.js";
 import { __resetCopyOperationForTests } from "../src/domain/data-directory/copy-operation.js";
 import { readLocationSelection, newSelectionRecord, writeLocationSelection, mintLibraryIdentity } from "../src/server/data-directory/selection-store.js";
@@ -271,7 +272,7 @@ describe("readRecoveryStatus", () => {
 		expect(dataDirectoryRecoveryStatusSchema.parse(newer)).toEqual(newer);
 	});
 
-	it("first_use: the detected library's facts ride through the ONE preview; requiredBytes not yet probed", async () => {
+	it("first_use: the detected library's facts ride through the ONE preview; requiredBytes is the copy probe's own neededBytes", async () => {
 		const world = await freshWorld();
 		const status = await readRecoveryStatus(recoveryDeps(world, {
 			kind: "first-use-choice",
@@ -279,6 +280,17 @@ describe("readRecoveryStatus", () => {
 			portableDataDir: world.portableDir,
 			settingsFile: world.settingsFile,
 		}));
+		// The SAME derivation the copy_here room probe runs — same source,
+		// same mode, same probe seam: the status must show exactly its
+		// number (DS-12.6's one-derivation requirement).
+		const probe = await buildCopyInventory({
+			dataDir: world.legacyDir,
+			mode: "same-pc",
+			liveDbPath: join(world.legacyDir, DB_FILE),
+			destinationPath: world.portableDir,
+			statFree: async () => world.probeAnswer,
+		});
+		if (probe.kind !== "ok") throw new Error(`the fixture probe refused: ${JSON.stringify(probe)}`);
 		expect(status).toEqual({
 			state: "first_use",
 			legacyDataDir: world.legacyDir,
@@ -295,9 +307,49 @@ describe("readRecoveryStatus", () => {
 				schemaOlder: true,
 				libraryToken: null,
 			},
-			requiredBytes: null,
+			requiredBytes: probe.neededBytes,
 			actions: ["copy_here", "connect_in_place", "start_fresh"],
 		});
+		expect(dataDirectoryRecoveryStatusSchema.parse(status)).toEqual(status);
+	});
+
+	it("first_use: requiredBytes is the copy_here probe's number on the insufficient_capacity arm too", async () => {
+		const world = await freshWorld();
+		world.probeAnswer = 10; // bytes — the room ask fails; the size still answers
+		const firstUse = {
+			kind: "first-use-choice",
+			legacyDataDir: world.legacyDir,
+			portableDataDir: world.portableDir,
+			settingsFile: world.settingsFile,
+		} as const;
+		const status = await readRecoveryStatus(recoveryDeps(world, firstUse));
+		if (status.state !== "first_use") throw new Error("wrong arm");
+		expect(status.requiredBytes).toBeGreaterThan(0);
+		// The equality through the REAL action path: the press's room ask
+		// refuses with the very number the status showed.
+		const answer = await runRecoveryAction({ action: "copy_here", confirm: false }, recoveryDeps(world, firstUse));
+		const parsed = dataDirectoryRecoveryActionAnswerSchema.parse(answer);
+		if (parsed.status !== "refused" || parsed.refusal.code !== "insufficient_space") {
+			throw new Error(`expected the insufficient_space refusal, got ${JSON.stringify(answer)}`);
+		}
+		if (status.requiredBytes === null) throw new Error("the status answered no size where the probe refused for room");
+		expect(parsed.refusal.requiredBytes).toBe(status.requiredBytes);
+	});
+
+	it("first_use: a failed walk answers null and the status still answers", async () => {
+		const world = await freshWorld();
+		const notADir = join(world.root, "not-a-dir");
+		await writeFile(notADir, "a file where the legacy library's folder would be");
+		const status = await readRecoveryStatus(recoveryDeps(world, {
+			kind: "first-use-choice",
+			legacyDataDir: notADir,
+			portableDataDir: world.portableDir,
+			settingsFile: world.settingsFile,
+		}));
+		if (status.state !== "first_use") throw new Error("wrong arm");
+		expect(status.library).toBeNull();
+		expect(status.requiredBytes).toBeNull();
+		expect(status.actions).toEqual(["copy_here", "connect_in_place", "start_fresh"]);
 		expect(dataDirectoryRecoveryStatusSchema.parse(status)).toEqual(status);
 	});
 
@@ -316,6 +368,17 @@ describe("readRecoveryStatus", () => {
 });
 
 // ─── The actions ─────────────────────────────────────────────────────────────
+
+// The mapping's ok arm rides the real status test above (the fixture probe
+// answers ok there); this unit pins the arms a filesystem fixture on this
+// machine cannot compose — the same-pc walk refuses unmappable_path on a
+// name Windows itself refuses to create.
+describe("requiredBytesOfInventory — the status's mapping over the ONE inventory answer", () => {
+	it("insufficient_capacity rides its neededBytes; a refusal that names no size answers null", () => {
+		expect(requiredBytesOfInventory({ kind: "refused", reason: "insufficient_capacity", neededBytes: 1234, freeBytes: 10 })).toBe(1234);
+		expect(requiredBytesOfInventory({ kind: "refused", reason: "unmappable_path", offenders: [] })).toBeNull();
+	});
+});
 
 describe("runRecoveryAction — the two-step confirms", () => {
 	it("start_over without confirm refuses confirmation_required and performs no work", async () => {

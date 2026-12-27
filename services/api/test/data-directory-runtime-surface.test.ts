@@ -274,8 +274,9 @@ describe("the recovery slice from a caught boot failure (DS-12's composition tai
 	// this unit — the entry points now serve the recovery app, and the slice
 	// mounts the first-use state over the resolution's own facts. The status's
 	// library facts read the detected library (an empty fixture answers null —
-	// no database stands there); requiredBytes stays the schema's null (the
-	// room question is copy_here's own first act).
+	// no database stands there); requiredBytes stays null for the same reason —
+	// DS-12.6's size walk needs the database and answers null when it fails
+	// (the room ask at action time stays copy_here's own gate).
 	it("the first-use choice's refusal mounts the first-use state with the resolution's own facts and the exact action tuple", async () => {
 		const world = await freshWorld();
 		const legacyDir = join(world.root, "legacy-library");

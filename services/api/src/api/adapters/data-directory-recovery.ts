@@ -11,7 +11,7 @@ import type {
 import { DomainError, validation } from "../../shared/errors.js";
 import type { ReadRunningMigrationJournal } from "../../domain/backup/backup-validator.js";
 import type { StatFreeBytes } from "../../domain/backup/storage-errors.js";
-import { buildCopyInventory } from "../../domain/data-directory/copy-inventory.js";
+import { buildCopyInventory, type CopyInventory } from "../../domain/data-directory/copy-inventory.js";
 import type { WriteInspectionCopy } from "../../domain/data-directory/library-db-preview.js";
 import { previewLibraryDb } from "../../domain/data-directory/library-db-preview.js";
 import {
@@ -199,6 +199,47 @@ async function legacyLibraryFacts(legacyDataDir: string, deps: DataDirectoryReco
 	}
 }
 
+/** The status's mapping over the ONE inventory answer (DS-12.6):
+ *  `insufficient_capacity` rides the same `neededBytes` the ok arm carries —
+ *  the size the copy needs is known, the destination merely lacks room —
+ *  and every refusal family that names no size answers null (the status
+ *  says nothing rather than inventing a number). */
+export function requiredBytesOfInventory(inventory: CopyInventory): number | null {
+	if (inventory.kind === "ok") return inventory.neededBytes;
+	return inventory.reason === "insufficient_capacity" ? inventory.neededBytes : null;
+}
+
+/** The first-use status's `requiredBytes` (DS-12.6): computed at read time
+ *  through the SAME inventory the `copy_here` room probe runs — same
+ *  source, same mode — so the choice screen shows the number the copy will
+ *  actually ask the room for. The destination path rides only for the
+ *  capacity probe (copy-inventory.ts uses it nowhere else) and the size
+ *  itself is the source walk + the snapshot workspace + the margin, so the
+ *  raw portable location answers exactly what the probe's inspected path
+ *  would. A walk that fails — a missing live database, an unreadable
+ *  source, a refusal that names no size — answers null: the status is
+ *  never refused for the size, and the copy action's own room probe stays
+ *  the gate. No cache: the read-only walk rides the status read and the
+ *  action presses' offer check (`runRecoveryAction` reads the status), the
+ *  recovery screen does not poll it, and a memo could outlive a library
+ *  the user edits between reads.
+ */
+async function firstUseRequiredBytes(legacyDataDir: string, portableDataDir: string, deps: DataDirectoryRecoveryDeps): Promise<number | null> {
+	try {
+		const inventory = await buildCopyInventory({
+			dataDir: legacyDataDir,
+			mode: "same-pc",
+			liveDbPath: join(legacyDataDir, LIBRARY_DB_FILENAME),
+			destinationPath: portableDataDir,
+			statFree: deps.statFree,
+		});
+		return requiredBytesOfInventory(inventory);
+	} catch (error) {
+		console.warn(`[data-directory] the first-use copy's size walk failed (${error instanceof Error ? error.message : String(error)})`);
+		return null;
+	}
+}
+
 // ─── The shared write-failure mapping ────────────────────────────────────────
 
 /**
@@ -267,9 +308,10 @@ export async function readRecoveryStatus(deps: DataDirectoryRecoveryDeps): Promi
 				portableDataDir: named.portableDataDir,
 				settingsFile: named.settingsFile,
 				library: await legacyLibraryFacts(named.legacyDataDir, deps),
-				// Not yet probed — the room question is `copy_here`'s own first
-				// act (the schema's null is exactly this state's fact).
-				requiredBytes: null,
+				// The copy's size, computed at read time through the SAME
+				// inventory the `copy_here` room probe runs (firstUseRequiredBytes
+				// below); the action's own probe stays the gate.
+				requiredBytes: await firstUseRequiredBytes(named.legacyDataDir, named.portableDataDir, deps),
 				actions: ["copy_here", "connect_in_place", "start_fresh"],
 			};
 	}
