@@ -87,6 +87,7 @@ import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
 import { DataFolderBlock } from "./data-folder-block.js";
+import { DataFolderMoveFlow, type DataFolderMoveRequest } from "./data-folder-move-flow.js";
 import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
 import { StorageUsageBlock } from "./storage-usage-block.js";
@@ -199,6 +200,17 @@ export function DataSettingsSection() {
   // its next expand, so a change behind a closed header costs nothing until
   // the user looks).
   const [usageReload, setUsageReload] = useState(0);
+  // The move journey (DS-13 part 2): the block's «Перенести данные…» hands
+  // its request here (a pick, or part 3's pre-picked folder); the flow
+  // consumes it and reports back. The panel slot for its progress and
+  // terminal outcomes stands at the section top — the restore midway
+  // panel's own place, the mockup's "same panel as the restore".
+  const [moveRequest, setMoveRequest] = useState<DataFolderMoveRequest | null>(null);
+  // The journey's finalizing hold (the counted-holds shape): armed while
+  // the operation finalizes (the switching phase onward, through the
+  // completed staged switch), released on stopped/failed — the leave guard
+  // below refuses departure while it stands.
+  const [moveHolds, setMoveHolds] = useState(0);
 
   // The recorded outcome: read once on mount; a failure or a foreign body
   // answers null (the seam's contract) and no notice shows. The read is
@@ -379,13 +391,22 @@ export function DataSettingsSection() {
     setWaitHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
   }, []);
 
+  // The move journey's finalizing hold — the same counted shape as the
+  // staging holds; the flow arms it while the operation finalizes.
+  const handleMoveFinalizing = useCallback((active: boolean) => {
+    setMoveHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
+  }, []);
+
   useSettingsSectionLeaveGuard((continueLeaving) => {
     // The staged restore's restart notice (the server is exiting behind it —
     // nothing to go back to), AND the staging request itself (RV-13): a
     // confirmed staging is in flight, so departure waits until the
-    // operation ends. Close and section change both refuse, exactly like
-    // the About update flow's running/complete states.
-    if (restoreStaged || stagingHolds > 0) return;
+    // operation ends. DS-13 part 2 adds the move journey's finalizing hold:
+    // the switching phase onward, through the completed staged switch (the
+    // plan's line 132 — the leave guard is reused while finalizing). Close
+    // and section change both refuse, exactly like the About update flow's
+    // running/complete states.
+    if (restoreStaged || stagingHolds > 0 || moveHolds > 0) return;
     continueLeaving();
   });
 
@@ -410,6 +431,16 @@ export function DataSettingsSection() {
           page that IS driving the wait keeps its block's own display (the
           wait holds are up) and gets no second one here. */}
       {waitHolds === 0 && <RestoreProgressPanel progress={restoreProgress} />}
+      {/* DS-13 part 2: the move journey's panel slot — its progress and
+          terminal outcomes render here (the restore midway panel's own
+          place); idle, it renders nothing. Its dialogs (the preview, the
+          refusal frame, the recognized-library stage) portal over the
+          section from the same instance. */}
+      <DataFolderMoveFlow
+        request={moveRequest}
+        onRequestConsumed={() => setMoveRequest(null)}
+        onFinalizingChange={handleMoveFinalizing}
+      />
       {restoreOutcome !== null && (
         <RestoreOutcomeNotice outcome={restoreOutcome} />
       )}
@@ -448,7 +479,7 @@ export function DataSettingsSection() {
           corrections' item 1), carrying the same usage re-reads as the bars
           above it: its size line refreshes with them. */}
       <DataBlock label={t("settings_data_location_block")}>
-        <DataFolderBlock reloadKey={usageReload} />
+        <DataFolderBlock reloadKey={usageReload} onMove={() => setMoveRequest({ kind: "pick" })} />
       </DataBlock>
     </section>
   );

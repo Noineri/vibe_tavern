@@ -24,11 +24,25 @@
 
 import {
 	dataDirectoryCapabilitySchema,
+	dataDirectoryCancelAnswerSchema,
+	dataDirectoryConfirmAnswerSchema,
+	dataDirectoryConfirmRequestSchema,
+	dataDirectoryInspectAnswerSchema,
+	dataDirectoryInspectRequestSchema,
+	dataDirectoryOperationRequestSchema,
+	dataDirectoryOperationStatusAnswerSchema,
 	dataDirectoryRemoveOverrideAnswerSchema,
 	dataDirectoryRemoveOverrideRequestSchema,
 	type DataDirectoryCapability,
-	type DataDirectoryRemoveOverrideAnswer,
+	type DataDirectoryCancelAnswer,
+	type DataDirectoryConfirmAnswer,
+	type DataDirectoryConfirmRequest,
+	type DataDirectoryInspectAnswer,
+	type DataDirectoryInspectRequest,
+	type DataDirectoryOperationRequest,
+	type DataDirectoryOperationStatusAnswer,
 	type DataDirectoryRefusal,
+	type DataDirectoryRemoveOverrideAnswer,
 } from "@vibe-tavern/api-contracts";
 import { apiFetch } from "./client.js";
 
@@ -104,4 +118,142 @@ export async function removeDataOverrideVariable(): Promise<DataDirectoryRemoveO
 	return value.status === "accepted"
 		? { kind: "accepted", recordedLocation: value.recordedLocation }
 		: { kind: "refused", refusal: value.refusal };
+}
+
+/**
+ * `POST /api/data-directory/inspect` — a picked folder's preview facts (or
+ * the named refusal), for ONE action at a time. The answer parses through
+ * the ONE schema union — every action's arms ride it, so the move, connect
+ * and portable journeys share this seam and no journey re-zods anything.
+ * Any failure or foreign body answers null — the caller decides what a
+ * dead inspection looks like (the capability read's contract).
+ */
+export async function inspectDataDirectory(request: DataDirectoryInspectRequest): Promise<DataDirectoryInspectAnswer | null> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/data-directory/inspect", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(request),
+		});
+	} catch {
+		return null;
+	}
+	if (!response.ok) return null;
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return null;
+	}
+	const parsed = dataDirectoryInspectAnswerSchema.safeParse(body);
+	return parsed.success ? parsed.data : null;
+}
+
+export type DataDirectoryConfirmOutcome =
+	| {
+			readonly kind: "accepted";
+			readonly action: Extract<DataDirectoryConfirmAnswer, { status: "accepted" }>["action"];
+			readonly operationId: string;
+			readonly restartRequired: boolean;
+	  }
+	| { readonly kind: "refused"; readonly refusal: DataDirectoryRefusal }
+	/** No answer this build could trust — a network error, a non-ok or
+	 *  non-JSON answer, a body that fails the schema. The preview binding is
+	 *  one-shot, so a failed confirm leaves nothing to retry with: the flow
+	 *  re-inspects. */
+	| { kind: "failed" };
+
+/**
+ * `POST /api/data-directory/confirm` — confirm a preview by its id and
+ * NOTHING else (the schema is strict; the binding is one-shot). Accepted
+ * mints the operation id the lifecycle polls by.
+ */
+export async function confirmDataDirectory(request: DataDirectoryConfirmRequest): Promise<DataDirectoryConfirmOutcome> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/data-directory/confirm", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(request),
+		});
+	} catch {
+		return { kind: "failed" };
+	}
+	if (!response.ok) return { kind: "failed" };
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return { kind: "failed" };
+	}
+	const answer = dataDirectoryConfirmAnswerSchema.safeParse(body);
+	if (!answer.success) return { kind: "failed" };
+	const value: DataDirectoryConfirmAnswer = answer.data;
+	return value.status === "accepted"
+		? { kind: "accepted", action: value.action, operationId: value.operationId, restartRequired: value.restartRequired }
+		: { kind: "refused", refusal: value.refusal };
+}
+
+/**
+ * `POST /api/data-directory/operations/status` — one operation's lifecycle
+ * read by id. A failed read answers null and the poller keeps its last
+ * state — a network blip is not an operation failure (the restore
+ * progress poll's own contract), and the process-scoped `unknown` arm
+ * arrives as a parsed answer, so the caller can stand down cleanly.
+ */
+export async function readDataDirectoryOperationStatus(request: DataDirectoryOperationRequest): Promise<DataDirectoryOperationStatusAnswer | null> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/data-directory/operations/status", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(request),
+		});
+	} catch {
+		return null;
+	}
+	if (!response.ok) return null;
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return null;
+	}
+	const parsed = dataDirectoryOperationStatusAnswerSchema.safeParse(body);
+	return parsed.success ? parsed.data : null;
+}
+
+export type DataDirectoryCancelOutcome =
+	| { readonly kind: "cancel_requested" }
+	| { readonly kind: "refused"; readonly refusal: DataDirectoryRefusal }
+	| { readonly kind: "failed" };
+
+/**
+ * `POST /api/data-directory/operations/cancel` — ask the operation to stop
+ * at the next boundary. `cancel_requested` is not the stop itself: the
+ * status poll answers `stopped` when the domain honored it.
+ */
+export async function cancelDataDirectoryOperation(request: DataDirectoryOperationRequest): Promise<DataDirectoryCancelOutcome> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/data-directory/operations/cancel", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(request),
+		});
+	} catch {
+		return { kind: "failed" };
+	}
+	if (!response.ok) return { kind: "failed" };
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return { kind: "failed" };
+	}
+	const answer = dataDirectoryCancelAnswerSchema.safeParse(body);
+	if (!answer.success) return { kind: "failed" };
+	const value: DataDirectoryCancelAnswer = answer.data;
+	return value.status === "cancel_requested" ? { kind: "cancel_requested" } : { kind: "refused", refusal: value.refusal };
 }
