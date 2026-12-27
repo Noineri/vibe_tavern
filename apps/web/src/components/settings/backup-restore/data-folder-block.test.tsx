@@ -180,6 +180,11 @@ describe("managed arm", () => {
 		withDefaults();
 		const view = render(<DataFolderBlock reloadKey={0} />);
 		await waitFor(() => expect(view.getByText(/settings_data_location_kind_default/)).toBeTruthy());
+		// The walk is sequenced BEHIND the managed arm's settle (the block's
+		// OF-10 cost rule), so the call lands a flush after the kind sentence
+		// renders — wait for the call itself before pinning its count (R10:
+		// the invariant is read at the moment it holds).
+		await waitFor(() => expect(calls.some((call) => call.input === "/api/storage/usage")).toBe(true));
 		const usageAsksBefore = calls.filter((call) => call.input === "/api/storage/usage").length;
 		expect(usageAsksBefore).toBe(1);
 		view.rerender(<DataFolderBlock reloadKey={1} />);
