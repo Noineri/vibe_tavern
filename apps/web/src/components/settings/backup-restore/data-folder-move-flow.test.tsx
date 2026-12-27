@@ -33,10 +33,13 @@ import { useDomEnv } from "../../../../test/dom-env.js";
 
 useDomEnv({ failOnNetwork: true });
 
-const { render, fireEvent, waitFor } = await import("@testing-library/react");
+const { render, fireEvent, waitFor, act } = await import("@testing-library/react");
 const { DataFolderMoveFlow, MOVE_FAILURE_CAUSE_KEYS } = await import("./data-folder-move-flow.js");
+const { LocaleProvider } = await import("../../../i18n/context.js");
+const { i18next, initI18n } = await import("../../../i18n/i18n.js");
 
 const originalFetch = globalThis.fetch;
+const originalLanguage = i18next.language;
 
 const DRIVE = "D:";
 const ACTIVE_ROOT = `${DRIVE}/vibe-current`;
@@ -105,7 +108,7 @@ function runningStatus(phase: string, filesDone = 0, filesTotal: number | null =
 	};
 }
 
-type Route = (init?: RequestInit) => Response;
+type Route = (init?: RequestInit) => Response | Promise<Response>;
 
 /** The one fetch boundary: the six routes the journey can ask, each
  *  answering what the test set (or failing loudly when unset — dom-env's
@@ -193,8 +196,11 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 });
 
-afterAll(() => {
+afterAll(async () => {
 	globalThis.fetch = originalFetch;
+	// The RU block initialized the real i18n — the language is restored so
+	// sibling files keep their own i18n expectations (R13).
+	if (i18next.isInitialized) await i18next.changeLanguage(originalLanguage || "en");
 });
 
 /** Render the journey with a pre-picked folder (part 3's entry shape). */
@@ -209,6 +215,35 @@ function renderFlow(path: string) {
 		/>,
 	);
 	return { view, consumed, holds };
+}
+
+/** Render the journey from the block's pick action — the native dialog is
+ *  the entry (the `{kind:"pick"}` request), its route answers per test. */
+function renderPick() {
+	const consumed: number[] = [];
+	const holds: boolean[] = [];
+	const view = render(
+		<DataFolderMoveFlow
+			request={{ kind: "pick" }}
+			onRequestConsumed={() => consumed.push(1)}
+			onFinalizingChange={(active) => holds.push(active)}
+		/>,
+	);
+	return { view, consumed, holds };
+}
+
+/** Render the journey under the REAL ru locale — the unit's self-check that
+ *  the screens render the agreed sentences, not only their keys. `initI18n`
+ *  is idempotent; the afterAll restores the language. */
+async function renderRu(path: string) {
+	initI18n("ru");
+	await i18next.changeLanguage("ru");
+	const view = render(
+		<LocaleProvider initialLocale="ru">
+			<DataFolderMoveFlow request={{ kind: "folder", path }} onRequestConsumed={() => {}} onFinalizingChange={() => {}} />
+		</LocaleProvider>,
+	);
+	return { view };
 }
 
 describe("DataFolderMoveFlow", () => {
@@ -340,5 +375,255 @@ describe("DataFolderMoveFlow", () => {
 		// the switching phase arms the finalizing hold once the poll lands.
 		await waitFor(() => expect(holds).toContain(true));
 		expect(view.baseElement.textContent).toContain("settings_data_move_progress_lead");
+	});
+
+	it("an unrelated-contents destination previews the dedicated subfolder: the sentence, the To suffix, and the subfolder confirm", async () => {
+		const SUBFOLDER_PATH = `${TARGET}/VibeTavern`;
+		const confirmBodies: Array<Record<string, unknown>> = [];
+		inspectRoute = () =>
+			jsonResponse(
+				moveInspected({
+					kind: "unrelated-contents",
+					target: { spelled: TARGET, real: TARGET, exists: true, topLevelEntryCount: 5 },
+					subfolder: { name: "VibeTavern", path: SUBFOLDER_PATH },
+				}),
+			);
+		confirmRoute = (init) => {
+			confirmBodies.push(requestBody(init));
+			return jsonResponse({ status: "accepted", action: "move", operationId: "op-move-4", restartRequired: true });
+		};
+		statusRoute = () => jsonResponse(runningStatus("copying", 5, 10));
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_preview_title"));
+		// The dedicated-child sentence rides as its own point row, and the To
+		// row spells the new subfolder beside the chosen folder (the
+		// corrections' item 3). The suffix key rides ONLY in the To row, so
+		// the substring pin cannot be satisfied without it.
+		expect(view.queryByText("settings_data_move_subfolder", { exact: true })).not.toBeNull();
+		expect(view.baseElement.textContent).toContain("settings_data_move_subfolder_new");
+		expect(view.baseElement.textContent).toContain(SUBFOLDER_PATH);
+		// The confirm names the subfolder destination; the plain label is not
+		// on this dialog.
+		expect(view.queryByText("settings_data_move_confirm", { exact: true })).toBeNull();
+		fireEvent.click(view.getByText("settings_data_move_confirm_subfolder"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_progress_lead"));
+		expect(confirmBodies).toEqual([{ previewId: "move-binding-1" }]);
+		// The stored restart target is the SUBFOLDER the run copies into, so
+		// the reopen restore names the real destination.
+		const stored = JSON.parse(sessionStorage.getItem("vt-data-directory-move-operation") ?? "{}") as Record<string, string>;
+		expect(stored.target).toBe(SUBFOLDER_PATH);
+	});
+
+	it("the pick entry drives the native dialog and inspects the picked path", async () => {
+		const inspectBodies: Array<Record<string, unknown>> = [];
+		nativeDialogRoute = () => jsonResponse({ path: TARGET });
+		inspectRoute = (init) => {
+			inspectBodies.push(requestBody(init));
+			return jsonResponse(moveInspected());
+		};
+		const { view, consumed } = renderPick();
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_preview_title"));
+		expect(inspectBodies).toEqual([{ action: "move", path: TARGET }]);
+		expect(consumed).toEqual([1]);
+	});
+
+	it("a cancelled chooser performs no work: no inspection, the journey stays closed", async () => {
+		// The dialog answer's release lives in a box — a bare `let` narrows
+		// from its null initializer and the route's assignment is invisible
+		// to control flow (the DS-12.2 lesson).
+		const dialog: { release: ((body: Record<string, unknown>) => void) | null } = { release: null };
+		nativeDialogRoute = () =>
+			new Promise<Response>((resolve) => {
+				dialog.release = (body) => resolve(jsonResponse(body));
+			});
+		let inspectCount = 0;
+		inspectRoute = () => {
+			inspectCount += 1;
+			return jsonResponse(moveInspected());
+		};
+		const { view } = renderPick();
+		// The dialog ask is in flight; the journey renders nothing meanwhile.
+		await waitFor(() => expect(dialog.release).not.toBeNull());
+		expect(view.baseElement.textContent).toBe("");
+		// The chooser cancelled — the journey closes the way the recovery
+		// surface's no_selection does: no inspection, both locations
+		// untouched.
+		if (dialog.release === null) throw new Error("the dialog ask never went out");
+		dialog.release({ cancelled: true });
+		await act(async () => {});
+		expect(inspectCount).toBe(0);
+		expect(view.baseElement.textContent).toBe("");
+	});
+
+	it("an unavailable chooser performs no work either", async () => {
+		const dialog: { release: ((body: Record<string, unknown>) => void) | null } = { release: null };
+		nativeDialogRoute = () =>
+			new Promise<Response>((resolve) => {
+				dialog.release = (body) => resolve(jsonResponse(body));
+			});
+		let inspectCount = 0;
+		inspectRoute = () => {
+			inspectCount += 1;
+			return jsonResponse(moveInspected());
+		};
+		const { view } = renderPick();
+		await waitFor(() => expect(dialog.release).not.toBeNull());
+		if (dialog.release === null) throw new Error("the dialog ask never went out");
+		dialog.release({ available: false });
+		await act(async () => {});
+		expect(inspectCount).toBe(0);
+		expect(view.baseElement.textContent).toBe("");
+	});
+
+	it("while the override variable sets the folder, the preview carries the override note", async () => {
+		capabilityRoute = () => jsonResponse({ ...CAPABILITY, override: { source: "user-env" } });
+		// The inspection's release lives in a box (the DS-12.2 lesson — a
+		// bare `let` narrows from its null initializer).
+		const parked: { release: (() => void) | null } = { release: null };
+		inspectRoute = () =>
+			new Promise<Response>((resolve) => {
+				parked.release = () => resolve(jsonResponse(moveInspected()));
+			});
+		// The section mounts the flow idle; the capability read settles first
+		// (the settings section reads it at mount). The user-driven request
+		// arrives in a LATER render — the production order — because the
+		// request effect's closure carries that render's override flag.
+		const view = render(
+			<DataFolderMoveFlow request={null} onRequestConsumed={() => {}} onFinalizingChange={() => {}} />,
+		);
+		await act(async () => {});
+		view.rerender(<DataFolderMoveFlow request={{ kind: "folder", path: TARGET }} onRequestConsumed={() => {}} onFinalizingChange={() => {}} />);
+		await waitFor(() => expect(parked.release).not.toBeNull());
+		if (parked.release === null) throw new Error("the inspection never went out");
+		parked.release();
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_preview_title"));
+		expect(view.queryByText("settings_data_move_override_note", { exact: true })).not.toBeNull();
+	});
+
+	it("the completed panel renders the staged frame, its override sentence included while the variable is set", async () => {
+		capabilityRoute = () => jsonResponse({ ...CAPABILITY, override: { source: "user-env" } });
+		inspectRoute = () => jsonResponse(moveInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-move-5", restartRequired: true });
+		statusRoute = () =>
+			jsonResponse({
+				status: "completed",
+				action: "move",
+				filesCopied: 10,
+				bytesCopied: 200,
+				activeLocation: ACTIVE_ROOT,
+				pendingLocation: TARGET,
+				pendingChoiceRefusal: null,
+				leftBehindBackups: [],
+				restartRequired: true,
+			});
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_confirm"));
+		fireEvent.click(view.getByText("settings_data_move_confirm"));
+		// The ONE staged frame: the title, the body naming the folder the next
+		// start opens, and — while the variable sets the folder — the waiting
+		// switch's sentence (the corrections' item 8).
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_switch_staged_title"));
+		expect(view.baseElement.textContent).toContain("settings_data_switch_staged_body");
+		expect(view.queryByText("settings_data_switch_staged_override_body", { exact: true })).not.toBeNull();
+	});
+});
+
+describe("DataFolderMoveFlow — the RU interface", () => {
+	it("the move preview and the running panel render the agreed RU sentences, the subfolder journey included", async () => {
+		const SUBFOLDER_PATH = `${TARGET}/VibeTavern`;
+		inspectRoute = () =>
+			jsonResponse(
+				moveInspected({
+					kind: "unrelated-contents",
+					target: { spelled: TARGET, real: TARGET, exists: true, topLevelEntryCount: 5 },
+					subfolder: { name: "VibeTavern", path: SUBFOLDER_PATH },
+				}),
+			);
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-ru-1", restartRequired: true });
+		statusRoute = () => jsonResponse(runningStatus("copying", 5, 10));
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Перенести данные в эту папку?"));
+		// The fact labels and the point sentences, verbatim (ui-texts.json):
+		// the dedicated-subfolder journey spells every fact of item 3.
+		expect(view.baseElement.textContent).toContain("Откуда");
+		expect(view.baseElement.textContent).toContain("Куда");
+		expect(view.baseElement.textContent).toContain("Объём:");
+		expect(view.baseElement.textContent).toContain("Понадобится:");
+		expect(view.baseElement.textContent).toContain("свободно на диске");
+		expect(view.baseElement.textContent).toContain("В этой папке есть другие файлы, поэтому Vibe Tavern создаст в ней отдельную подпапку и не тронет остальное.");
+		expect(view.baseElement.textContent).toContain("— новая подпапка внутри D:/vibe-new");
+		expect(view.baseElement.textContent).toContain("Копируются чаты, персонажи, картинки, ключи API и настройки — всё, что есть в текущей папке.");
+		expect(view.baseElement.textContent).toContain("Текущая папка остаётся на месте: место на диске D: не освобождается.");
+		expect(view.baseElement.textContent).toContain("Когда копирование закончится, Vibe Tavern перезапустится, и новой папкой данных станет D:/vibe-new/VibeTavern.");
+		fireEvent.click(view.getByText("Скопировать в подпапку"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Копирую данные — это идёт в самом приложении; страницу можно закрыть."));
+		expect(view.baseElement.textContent).toContain("Когда всё будет готово, Vibe Tavern закроется сама — запустите её заново, и откроется новая папка.");
+		expect(view.baseElement.textContent).toContain("Если остановить сейчас, ничего не изменится — обе папки останутся как были.");
+		expect(view.baseElement.textContent).toContain("Снимок базы данных");
+		expect(view.baseElement.textContent).toContain("Подготовка файлов");
+		expect(view.baseElement.textContent).toContain("Копирование файлов");
+		expect(view.baseElement.textContent).toContain("Проверка копии");
+		expect(view.baseElement.textContent).toContain("Подготовка переключения");
+		expect(view.baseElement.textContent).toContain("Остановить");
+	});
+
+	it("the failed panel names the cause and its hint in RU", async () => {
+		inspectRoute = () => jsonResponse(moveInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-ru-2", restartRequired: true });
+		statusRoute = () =>
+			jsonResponse({ status: "failed", action: "move", refusal: { code: "disk_full", requiredBytes: 1200, freeBytes: 300 }, partialCopyPath: null });
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Скопировать и переключиться"));
+		fireEvent.click(view.getByText("Скопировать и переключиться"));
+		// The {cause} slot interpolates under the real locale: the title reads
+		// as the agreed sentence with its agreed cause.
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Перенести данные не удалось: на диске не хватает места"));
+		expect(view.baseElement.textContent).toContain("Освободите место или выберите другой диск.");
+		expect(view.baseElement.textContent).toContain("Текущая папка не изменена, недописанная копия удалена.");
+		expect(view.baseElement.textContent).toContain("Попробовать снова");
+		expect(view.baseElement.textContent).toContain("Закрыть");
+	});
+
+	it("the completed panel renders the staged frame in RU, the override sentence included", async () => {
+		capabilityRoute = () => jsonResponse({ ...CAPABILITY, override: { source: "user-env" } });
+		inspectRoute = () => jsonResponse(moveInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-ru-3", restartRequired: true });
+		statusRoute = () =>
+			jsonResponse({
+				status: "completed",
+				action: "move",
+				filesCopied: 10,
+				bytesCopied: 200,
+				activeLocation: ACTIVE_ROOT,
+				pendingLocation: TARGET,
+				pendingChoiceRefusal: null,
+				leftBehindBackups: [],
+				restartRequired: true,
+			});
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Скопировать и переключиться"));
+		fireEvent.click(view.getByText("Скопировать и переключиться"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Переключение подготовлено"));
+		expect(view.baseElement.textContent).toContain("После перезапуска Vibe Tavern откроет папку D:/vibe-new. Vibe Tavern сейчас закроется — запустите VT заново, чтобы переключиться.");
+		expect(view.baseElement.textContent).toContain("Но папку данных задаёт переменная окружения — после перезапуска откроется прежняя папка, пока переменная на месте.");
+	});
+
+	it("the stopped panel and the stop ask render in RU", async () => {
+		let stopped = false;
+		inspectRoute = () => jsonResponse(moveInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-ru-4", restartRequired: true });
+		statusRoute = () => jsonResponse(stopped ? { status: "stopped", action: "move" } : runningStatus("copying", 5, 10));
+		cancelRoute = () => {
+			stopped = true;
+			return jsonResponse({ status: "cancel_requested" });
+		};
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Скопировать и переключиться"));
+		fireEvent.click(view.getByText("Скопировать и переключиться"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановить"));
+		fireEvent.click(view.getByText("Остановить"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановлено"));
+		expect(view.baseElement.textContent).toContain("Обе папки не изменены.");
+		expect(view.baseElement.textContent).toContain("Закрыть");
 	});
 });
