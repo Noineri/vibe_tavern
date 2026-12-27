@@ -609,6 +609,10 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 				folderPath={state.folder}
 				override={override ?? false}
 				onMoveHere={(folderPath) => void inspectFolder(folderPath)}
+				onPickAgain={() => {
+					setState({ kind: "idle" });
+					void pickAndInspect();
+				}}
 				onClose={() => setState({ kind: "idle" })}
 				onStaged={() => {
 					// The staged switch rides the stage's own frame; the journey

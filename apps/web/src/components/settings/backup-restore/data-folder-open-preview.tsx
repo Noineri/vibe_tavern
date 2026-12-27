@@ -25,6 +25,23 @@
  *   the move journey's completed panel through the same export.
  *
  * Every sentence is ui-texts.json verbatim; no key here is invented.
+ *
+ * DS-13 part 3 (the connect journey, the mockup's section 3 — the binding
+ * screens for exactly these frames) extended the stage in place, per the
+ * supervisor's part-3 note: the frames' way forward lives here too, never a
+ * second copy —
+ * - every refusal frame carries Back (the reuse key `back`) back to the
+ *   caller's picker, plus the code's own action where its sentence names
+ *   one (`folder_in_use` → try again, `folder_unavailable` → retry, with
+ *   the back slot spelled choose-another, `folder_changed` → check
+ *   again); the re-inspection re-runs the CONNECT inspection for a fresh
+ *   binding;
+ * - the empty frame's way back is choose-another (`settings_data_choose_
+ *   another`), not Cancel — the mockup's empty frame offers the next
+ *   folder, not a bare dismissal;
+ * - the preview renders the upgrade note (`settings_data_open_older_note`)
+ *   when the recognized library's `schemaOlder` fact stands — an upgrade
+ *   notice, not a refusal (the contract's own doc).
  */
 
 import { useEffect, useState } from "react";
@@ -175,6 +192,10 @@ interface OpenPreviewStageProps {
 	 *  move journey's entry; the move journey passes its own preview
 	 *  opener). */
 	readonly onMoveHere: (folderPath: string) => void;
+	/** The frames' way back to the caller's picker (the mockup's Back
+	 *  button, and the empty frame's choose-another): the caller closes the
+	 *  stage and re-opens its own pick — nothing has happened. */
+	readonly onPickAgain: () => void;
 	/** Close the stage — nothing has happened (both locations untouched). */
 	readonly onClose: () => void;
 	/** The connect confirm's acceptance — the staged switch rides the
@@ -188,9 +209,14 @@ interface OpenPreviewStageProps {
  * display's waiting shape); every settled state renders inside the same
  * panel, so the folder the user picked never leaves the screen.
  */
-export function OpenPreviewStage({ folderPath, override, onMoveHere, onClose, onStaged }: OpenPreviewStageProps) {
+export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain, onClose, onStaged }: OpenPreviewStageProps) {
 	const { t, locale } = useT();
 	const [state, setState] = useState<OpenPreviewState>({ kind: "inspecting" });
+	// The inspection's attempt counter — the refusal frames' code actions
+	// (try again / retry / check again) re-run the CONNECT inspection for a
+	// fresh binding through it; the stage still inspects once per mount on
+	// its own.
+	const [attempt, setAttempt] = useState(0);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -225,10 +251,39 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onClose, on
 		return () => {
 			cancelled = true;
 		};
-		// The stage inspects ONCE per mount — the folder is fixed by the prop
-		// and the callbacks are the caller's stable handlers.
+		// The stage inspects once per mount AND once per re-inspection (the
+		// refusal frames' way-forward actions) — the folder is fixed by the
+		// prop and the callbacks are the caller's stable handlers.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [folderPath]);
+	}, [folderPath, attempt]);
+
+	/** The refusal frames' code action: the same folder re-inspected — a
+	 *  fresh CONNECT inspection and binding. */
+	const reinspect = (): void => {
+		setState({ kind: "inspecting" });
+		setAttempt((count) => count + 1);
+	};
+
+	/** The refusal frame's way forward — the mockup's section 3: Back on
+	 *  every refusal (the caller's picker again; the unavailable panel
+	 *  spells it choose-another and puts its Retry first), plus the
+	 *  code's own action where its sentence names one. Both end in the same
+	 *  two places: the caller's picker, or this folder re-inspected. */
+	const refusalActions = (refusal: DataDirectoryRefusal): readonly { readonly key: Parameters<TFunc>[0]; readonly onClick: () => void }[] => {
+		const back: Parameters<TFunc>[0] = refusal.code === "folder_unavailable" ? "settings_data_choose_another" : "back";
+		const extra: Parameters<TFunc>[0] | null =
+			refusal.code === "folder_in_use"
+				? "settings_data_try_again"
+				: refusal.code === "folder_unavailable"
+					? "retry"
+					: refusal.code === "folder_changed"
+						? "settings_data_check_again"
+						: null;
+		if (extra === null) return [{ key: back, onClick: onPickAgain }];
+		const backAction = { key: back, onClick: onPickAgain };
+		const extraAction = { key: extra, onClick: reinspect };
+		return refusal.code === "folder_unavailable" ? [extraAction, backAction] : [backAction, extraAction];
+	};
 
 	// The connect confirm: the preview's ONE binding, sent once — the flag
 	// disables the button while the request waits, and a settled answer
@@ -263,7 +318,10 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onClose, on
 					</div>
 				)}
 				{(state.kind === "refused" || state.kind === "confirmRefused") && (
-					<StageRefusalBody refusal={state.refusal} actions={[{ label: t("close"), onClick: onClose }]} />
+					<StageRefusalBody
+						refusal={state.refusal}
+						actions={refusalActions(state.refusal).map((action) => ({ label: t(action.key), onClick: action.onClick }))}
+					/>
 				)}
 				{state.kind === "empty" && (
 					<div className="flex min-w-0 flex-col gap-4">
@@ -274,8 +332,10 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onClose, on
 							{t("settings_data_open_empty_body")}
 						</div>
 						<div className="flex flex-wrap justify-center gap-2.5">
-							<button type="button" className={STAGE_CANCEL_CLS} onClick={onClose}>
-								{t("cancel")}
+							{/* The way back is choose-another — the mockup's empty
+								frame offers the next folder, not a bare dismissal. */}
+							<button type="button" className={STAGE_CANCEL_CLS} onClick={onPickAgain}>
+								{t("settings_data_choose_another")}
 							</button>
 							<button
 								type="button"
@@ -322,6 +382,14 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onClose, on
 							<PointRow text={t("settings_data_open_no_copy")} />
 							<PointRow text={t("settings_data_open_own_state")} />
 							<PointRow text={t("settings_data_open_restarts")} />
+							{state.answer.library?.schemaOlder === true && (
+								// The upgrade note — an upgrade notice, not a refusal
+								// (the contract's own doc); the mockup draws it as the
+								// quieter info tone, a step down from the points above.
+								<li className="break-words text-[calc(var(--ui-fs)-2px)] text-t3">
+									{t("settings_data_open_older_note")}
+								</li>
+							)}
 						</ul>
 						<div className="flex flex-wrap justify-center gap-2.5">
 							<button type="button" className={STAGE_CANCEL_CLS} onClick={onClose}>

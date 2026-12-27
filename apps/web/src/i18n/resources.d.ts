@@ -3919,6 +3919,7 @@ export default interface Resources {
     "settings_data_open_folder": "Folder",
     "settings_data_open_last_changed": "Last changed: {date}",
     "settings_data_open_no_copy": "Nothing is copied or merged — the current folder stays where it is.",
+    "settings_data_open_older_note": "This data was made by an older version. It is upgraded on first open — Vibe Tavern saves a backup first.",
     "settings_data_open_own_state": "This folder's own data and settings open. API keys and sign-ins from the current folder are not carried over.",
     "settings_data_open_preview_title": "Open this data folder?",
     "settings_data_open_refused_changed": "The folder changed after it was checked. Check it again.",

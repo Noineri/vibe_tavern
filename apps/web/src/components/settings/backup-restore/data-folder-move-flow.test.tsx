@@ -526,6 +526,115 @@ describe("DataFolderMoveFlow", () => {
 		expect(view.baseElement.textContent).toContain("settings_data_switch_staged_body");
 		expect(view.queryByText("settings_data_switch_staged_override_body", { exact: true })).not.toBeNull();
 	});
+
+	// ── DS-13 part 3: the stage's way forward (the mockup's section 3) ──
+
+	it("the stage's refusal frame carries «Back» and the code's action; try again re-inspects the folder", async () => {
+		let inspectCount = 0;
+		const connectActions: string[] = [];
+		inspectRoute = (init) => {
+			inspectCount += 1;
+			const action = requestAction(init);
+			if (action === "connect") connectActions.push(action);
+			return jsonResponse(
+				action === "move"
+					? moveInspected({ kind: "vt-library", library: connectInspected("x").library })
+					: { status: "refused", action: "connect", refusal: { code: "folder_in_use", path: TARGET } },
+			);
+		};
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_open_refused_title"));
+		expect(view.baseElement.textContent).toContain("settings_data_open_refused_in_use");
+		// The mockup's caption: «Back» on every refusal, plus the code's own
+		// action — in_use names "try again". No bare Close remains.
+		expect(view.queryByText("back", { exact: true })).not.toBeNull();
+		expect(view.queryByText("settings_data_try_again", { exact: true })).not.toBeNull();
+		expect(view.queryByText("close", { exact: true })).toBeNull();
+		// «Try again» re-runs the CONNECT inspection — a fresh binding, the
+		// frame stays on the same folder.
+		const before = inspectCount;
+		fireEvent.click(view.getByText("settings_data_try_again"));
+		await waitFor(() => expect(inspectCount).toBe(before + 1));
+		expect(connectActions).toEqual(["connect", "connect"]);
+		expect(view.baseElement.textContent).toContain("settings_data_open_refused_in_use");
+	});
+
+	it("the unavailable refusal puts «Retry» first and spells the way back «Choose another», which re-opens the picker", async () => {
+		let dialogAsks = 0;
+		nativeDialogRoute = () => {
+			dialogAsks += 1;
+			return jsonResponse({ cancelled: true });
+		};
+		inspectRoute = (init) =>
+			jsonResponse(
+				requestAction(init) === "move"
+					? moveInspected({ kind: "vt-library", library: connectInspected("x").library })
+					: { status: "refused", action: "connect", refusal: { code: "folder_unavailable", path: TARGET } },
+			);
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_open_refused_unavailable"));
+		// The mockup's unavailable panel: «Retry» (re-inspect) left of the
+		// ghost «Choose another» that takes the back slot.
+		expect(view.queryByText("retry", { exact: true })).not.toBeNull();
+		expect(view.queryByText("settings_data_choose_another", { exact: true })).not.toBeNull();
+		// «Choose another» re-opens the caller's picker; the cancelled chooser
+		// performs no work — the journey stands down, nothing re-inspected.
+		fireEvent.click(view.getByText("settings_data_choose_another"));
+		await waitFor(() => expect(dialogAsks).toBe(1));
+		expect(view.baseElement.textContent).toBe("");
+	});
+
+	it("the empty frame's way back is «Choose another», and «Move here» hands the folder to the move preview", async () => {
+		const inspectBodies: Array<{ action: string }> = [];
+		let moveAsks = 0;
+		inspectRoute = (init) => {
+			const action = requestAction(init);
+			inspectBodies.push({ action });
+			if (action === "move") {
+				// The first move ask detects the folder as a library (the stage
+				// opens); the hand-off's second ask finds it empty — the move
+				// preview opens for it.
+				moveAsks += 1;
+				return jsonResponse(
+					moveAsks === 1
+						? moveInspected({ kind: "vt-library", library: connectInspected("x").library })
+						: moveInspected(),
+				);
+			}
+			return jsonResponse({
+				status: "inspected",
+				action: "connect",
+				previewId: "connect-empty-1",
+				target: { spelled: TARGET, real: TARGET, exists: true, topLevelEntryCount: 0 },
+				kind: "empty",
+				library: null,
+				parentCandidate: false,
+			});
+		};
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_open_empty_title"));
+		expect(view.queryByText("settings_data_choose_another", { exact: true })).not.toBeNull();
+		// «Move here» closes the stage and runs the move arm's inspection of
+		// the same folder — the corrections' item 4 move preview opens.
+		fireEvent.click(view.getByText("settings_data_open_empty_move_here"));
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_preview_title"));
+		expect(inspectBodies).toEqual([{ action: "move" }, { action: "connect" }, { action: "move" }]);
+	});
+
+	it("the preview renders the upgrade note when the recognized library's schema is older", async () => {
+		inspectRoute = (init) =>
+			jsonResponse(
+				requestAction(init) === "move"
+					? moveInspected({ kind: "vt-library", library: connectInspected("x").library })
+					: {
+							...connectInspected("connect-older-1"),
+							library: { chatCount: 3, characterCount: 4, lastActivityAt: null, version: null, schemaOlder: true, libraryToken: null },
+						},
+			);
+		const { view } = renderFlow(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_open_preview_title"));
+		expect(view.baseElement.textContent).toContain("settings_data_open_older_note");
+	});
 });
 
 describe("DataFolderMoveFlow — the RU interface", () => {
@@ -625,5 +734,22 @@ describe("DataFolderMoveFlow — the RU interface", () => {
 		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановлено"));
 		expect(view.baseElement.textContent).toContain("Обе папки не изменены.");
 		expect(view.baseElement.textContent).toContain("Закрыть");
+	});
+
+	it("the stage's refusal frame carries its way forward in RU: «← Назад» and the code's action", async () => {
+		inspectRoute = (init) =>
+			jsonResponse(
+				requestAction(init) === "move"
+					? moveInspected({ kind: "vt-library", library: connectInspected("x").library })
+					: { status: "refused", action: "connect", refusal: { code: "folder_in_use", path: TARGET } },
+			);
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Открыть не получится"));
+		// The refusal's sentence and the way-forward pair, verbatim:
+		// «Назад» rides the app's own back key (its arrow included — the
+		// corrections' reuse list), the action is ui-texts' try-again.
+		expect(view.baseElement.textContent).toContain("Эта папка сейчас открыта в другом работающем Vibe Tavern. Закройте его и попробуйте снова.");
+		expect(view.queryByText("← Назад", { exact: true })).not.toBeNull();
+		expect(view.queryByText("Попробовать снова", { exact: true })).not.toBeNull();
 	});
 });

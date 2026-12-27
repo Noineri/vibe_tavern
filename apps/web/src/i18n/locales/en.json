@@ -262,6 +262,7 @@
   "settings_data_open_refused_unavailable": "The folder is not available — the drive may be disconnected. Reconnect it or choose another folder.",
   "settings_data_open_refused_unwritable": "This folder cannot be written to. Allow writing to it or choose another folder.",
   "settings_data_open_refused_changed": "The folder changed after it was checked. Check it again.",
+  "settings_data_open_older_note": "This data was made by an older version. It is upgraded on first open — Vibe Tavern saves a backup first.",
   "settings_data_open_busy": "Wait for the restore or the other switch to finish.",
   "settings_data_target_refused_program_folder": "This is the program's own folder. Choose a separate folder for the data.",
   "settings_data_target_refused_rollback_folder": "This folder holds the program's previous versions after an update. Choose a separate folder for the data.",
