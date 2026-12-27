@@ -102,7 +102,12 @@ function wireTarget(facts: InspectedTargetFacts): { spelled: string; real: strin
  *  `path` is the folder's REAL resolved path — the same fact the preview
  *  rendered. The domain's nesting direction stays in the logs: both
  *  sentences say "inside or contains". */
-function refusalOfUnsafe(inspection: Extract<TargetInspection, { kind: "unsafe" }>): DataDirectoryRefusal {
+/** Exported for the recovery surface's `copy_here` (data-directory-
+ *  recovery.ts): the first-use copy inspects its destination at action
+ *  time through the same inputs and owes the SAME one-to-one mapping —
+ *  a second spelling of the unsafe families would be a fork of this
+ *  vocabulary. */
+export function refusalOfUnsafe(inspection: Extract<TargetInspection, { kind: "unsafe" }>): DataDirectoryRefusal {
 	const path = inspection.real;
 	switch (inspection.reason) {
 		case "self_copy":
@@ -124,7 +129,10 @@ function refusalOfUnsafe(inspection: Extract<TargetInspection, { kind: "unsafe" 
  *  not_vt_database are one wire cause (damaged_data); schema_newer is
  *  `newer_version` with `version: null` today — no library surface writes
  *  an app version (the contract's own doc: the fact's producer is unset). */
-function refusalOfDbRejection(targetReal: string, reason: Extract<LibraryDbPreview, { status: "rejected" }>["reason"]): DataDirectoryRefusal {
+/** Exported beside refusalOfUnsafe for the same consumer: the recovery
+ *  surface's first-use copy maps a rejected destination database through
+ *  this ONE mapping, never a second spelling. */
+export function refusalOfDbRejection(targetReal: string, reason: Extract<LibraryDbPreview, { status: "rejected" }>["reason"]): DataDirectoryRefusal {
 	if (reason === "schema_newer") {
 		return { code: "newer_version", path: targetReal, version: null };
 	}

@@ -19,6 +19,8 @@ import {
 } from "../../server/data-directory/switch-activation.js";
 import { identityForLibraryToken, mintLibraryIdentity, stagePendingChoice } from "../../server/data-directory/selection-store.js";
 import { readLibraryIdentity } from "../../server/data-directory/library-stamp.js";
+import { runFirstUseTransaction } from "../../server/data-directory/first-use.js";
+import { DataLocationRefusedError } from "../../server/data-directory/location-refusal.js";
 import { copyOperationPaths, isPublishedCopyPhase, readCopyJournal, type CopyOperationPhase } from "../../domain/data-directory/copy-journal.js";
 import {
 	getActiveCopyOperation,
@@ -36,7 +38,7 @@ import {
 } from "../../domain/data-directory/portable-package.js";
 import { stagePortableData, type PortableDataStaged } from "../../domain/data-directory/portable-package-data.js";
 import { streamFileToFile } from "../../domain/data-directory/copy-stream.js";
-import { inspectTarget, sameTargetPreview, type TargetInspection } from "../../domain/data-directory/target-inspection.js";
+import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "../../domain/data-directory/target-inspection.js";
 import type { DataDirectoryInspectDeps } from "./data-directory-inspect.js";
 import { inspectionInputs, inspectionStorageRefusal } from "./data-directory-inspect.js";
 import { consumePreviewBinding } from "./data-directory-preview-binding.js";
@@ -633,4 +635,140 @@ export async function cancelPendingSwitch(request: DataDirectoryOperationRequest
 		return { status: "cancelled" };
 	}
 	return { status: "refused", refusal: { code: "switch_unknown" } };
+}
+
+// ─── The recovery surface's shared mappings and the first-use copy ───────────
+
+/**
+ * The boot's typed location refusal (DS-8, location-refusal.ts) onto the
+ * recovery vocabulary — the ONE mapping for every recovery surface that
+ * runs the first-use transaction (`settings_unwritable` was the refused
+ * RECORD write → `folder_unwritable` at the settings file;
+ * `library_unwritable` was the refused STAMP write → `folder_unwritable`
+ * at the library). The recovery adapter and the first-use copy's tail
+ * below both read it, so the sentences' facts cannot drift between the
+ * accepted action and the settled operation.
+ */
+export function refusalOfLocationWriteRefusal(error: DataLocationRefusedError): DataDirectoryRefusal {
+	return error.code === "settings_unwritable"
+		? { code: "folder_unwritable", path: error.facts.settingsFile }
+		: { code: "folder_unwritable", path: error.facts.dataDir };
+}
+
+/** The first-use copy's input — the accepted `copy_here` action's facts
+ *  (the recovery adapter has already inspected the destination and asked
+ *  the room question; this starts the operation and nothing else). */
+export interface FirstUseCopyInput {
+	/** The detected legacy library — the copy's source and the answers'
+	 *  active location (the running install's only known library root). */
+	readonly sourceDataDir: string;
+	/** The legacy library's own database file — the snapshot's live source. */
+	readonly liveDbPath: string;
+	/** The REAL resolved destination (the inspection's answer). */
+	readonly target: string;
+	/** The destination's inspected baseline facts — the operation's recheck
+	 *  compares against exactly these. */
+	readonly preview: InspectedTargetFacts;
+	/** The inspection inputs the operation's rechecks re-run. */
+	readonly inspection: TargetInspectionInput;
+	/** The settings file the completion record lands in (the first-use
+	 *  transaction at the copy's tail). */
+	readonly settingsFile: string;
+	readonly statFree?: DataDirectoryOperationsDeps["statFree"];
+	readonly serverBusy?: DataDirectoryOperationsDeps["serverBusy"];
+	readonly updateInFlight?: DataDirectoryOperationsDeps["updateInFlight"];
+	readonly streamFile?: DataDirectoryOperationsDeps["streamFile"];
+}
+
+/**
+ * Start the first-use copy (`copy_here`, the recovery surface): the SAME
+ * registry, the SAME detached runner discipline and the SAME vocabulary
+ * mappings as the confirmed moves above — but the tail is the FIRST-USE
+ * completion, not a staged switch: a first-use install has no record yet
+ * (the choice the machine never made is being made now), so at
+ * publication the durable first-use transaction records the copy as the
+ * install's library and the next boot opens it. The accepted answer's
+ * operationId rides the SAME lifecycle (`readOperationStatus`).
+ */
+export function startFirstUseCopyOperation(input: FirstUseCopyInput): string {
+	const operationId = randomUUID();
+	const record: DataDirectoryOperationRecord = {
+		operationId,
+		action: "move",
+		target: input.target,
+		activeLocation: input.sourceDataDir,
+		bytesTotal: null,
+		leftBehindBackups: [],
+		filesDone: 0,
+		bytesDone: 0,
+		settled: null,
+	};
+	operations.set(operationId, record);
+	void runFirstUseCopy(record, input, operationId);
+	return operationId;
+}
+
+/** The first-use copy's detached runner — every settle path computed,
+ *  never thrown (the registry's own header rule). */
+async function runFirstUseCopy(record: DataDirectoryOperationRecord, input: FirstUseCopyInput, operationId: string): Promise<void> {
+	try {
+		const result = await runCopyOperation({
+			mode: "same-pc",
+			sourceDataDir: input.sourceDataDir,
+			liveDbPath: input.liveDbPath,
+			target: input.target,
+			preview: input.preview,
+			inspection: input.inspection,
+			operationId,
+			settingsFile: input.settingsFile,
+			serverBusy: input.serverBusy,
+			updateInFlight: input.updateInFlight,
+			statFree: input.statFree,
+			streamFile: input.streamFile,
+			onFileStreamed: progressOf(record),
+		});
+		if (result.status === "refused") {
+			await settleRefused(record, refusalOfCopyRefusal(result, record.target));
+			return;
+		}
+		if (result.status === "cancelled") {
+			settle(record, { status: "stopped", action: "move" });
+			return;
+		}
+		// The copy stands published — the first-use completion records it as
+		// THIS install's library (a same-PC copy's own staging refused for a
+		// missing record; the journal's `staging-refused` row is expected
+		// here, the record write below is the tail that matters).
+		try {
+			await runFirstUseTransaction(input.settingsFile, result.target);
+		} catch (error) {
+			if (error instanceof DataLocationRefusedError) {
+				await settleRefused(record, refusalOfLocationWriteRefusal(error));
+				return;
+			}
+			if (isStagingConflict(error) && error.details?.reason === "newer_stamp_unreadable") {
+				await settleRefused(record, { code: "newer_stamp_unreadable" });
+				return;
+			}
+			throw error;
+		}
+		settle(record, {
+			status: "completed",
+			action: "move",
+			filesCopied: result.filesCopied,
+			bytesCopied: result.bytesCopied,
+			activeLocation: record.activeLocation,
+			pendingLocation: result.target,
+			pendingChoiceRefusal: null,
+			leftBehindBackups: [],
+			restartRequired: true,
+		});
+	} catch (error) {
+		const storageRefusal = inspectionStorageRefusal(error);
+		if (storageRefusal !== null) {
+			await settleRefused(record, storageRefusal);
+			return;
+		}
+		settleUnexpected(record, error);
+	}
 }

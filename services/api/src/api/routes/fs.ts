@@ -218,7 +218,13 @@ export function _resetLinuxDialogCacheForTests(): void {
 	cachedLinuxTool = undefined;
 }
 
-async function openNativeFolderDialog(platform: string = process.platform): Promise<NativeDialogResult> {
+/**
+ * The ONE native folder selection (DS-12's reuse: the recovery surface's
+ * `find_folder` runs THIS picker through its composition's seam — never a
+ * second dialog implementation). Exported for the data-directory recovery
+ * composition; the route below stays its only in-process caller.
+ */
+export async function openNativeFolderDialog(platform: string = process.platform): Promise<NativeDialogResult> {
 	if (platform === "win32") {
 		// Run via `cmd /c start /WAIT` + temp file (see windowsCmd doc comment).
 		// The temp file carries the selected path because `start` detaches the
@@ -324,7 +330,9 @@ export const HOST_ACTIONS_LOCAL_MESSAGE =
   "Filesystem actions on the host run only on the machine running Vibe Tavern.";
 
 /**
- * The ONE direct-local derivation (direct-local.ts) as a route gate — the
+ * The ONE direct-local derivation (direct-local.ts) as a route gate —
+ * forks: 1 — data-directory.ts (the same gate over that module's own
+ * paths). The
  * same authorization the recovery app and provider-oauth put before their
  * host actions. DS-12: these two routes carried no gate, so a remote token
  * holder over the LAN could open a host dialog or the data folder; a valid

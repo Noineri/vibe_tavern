@@ -245,7 +245,16 @@ async function legacyLibraryPresentAt(osDefaultDataDir: string): Promise<boolean
  * `library_unwritable` (a write-locked drive). Only access-class errnos
  * re-type — the store's own typed conflicts pass through untouched.
  */
-async function runFirstUseTransaction(
+/**
+ * Exported for the recovery surface's writers (DS-12.2): the first-use
+ * choices (`connect_in_place`, `start_fresh`) and the start-over run this
+ * ONE durable initialization at their chosen location, and the first-use
+ * copy's tail (`startFirstUseCopyOperation` in
+ * data-directory-operations.ts) completes through it at the copy — the
+ * transaction stays the only writer of a first library, wherever an
+ * action names the location.
+ */
+export async function runFirstUseTransaction(
 	settingsFile: string,
 	dataDir: string,
 ): Promise<LocationSelectionRecord> {
