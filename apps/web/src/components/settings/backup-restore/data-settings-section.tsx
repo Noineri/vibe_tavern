@@ -86,6 +86,7 @@ import { fetchRestoreProgress } from "../../../api/restore-progress-api.js";
 import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
+import { DataFolderBlock } from "./data-folder-block.js";
 import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
 import { StorageUsageBlock } from "./storage-usage-block.js";
@@ -442,6 +443,12 @@ export function DataSettingsSection() {
       </DataBlock>
       <DataBlock label={t("settings_data_cleanup_block")}>
         <TraceCleanupBlock onChanged={() => setUsageReload((count) => count + 1)} />
+      </DataBlock>
+      {/* DS-13 part 1: the data-folder block — after the backup blocks (the
+          corrections' item 1), carrying the same usage re-reads as the bars
+          above it: its size line refreshes with them. */}
+      <DataBlock label={t("settings_data_location_block")}>
+        <DataFolderBlock reloadKey={usageReload} />
       </DataBlock>
     </section>
   );
