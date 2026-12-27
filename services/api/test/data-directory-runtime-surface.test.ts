@@ -34,9 +34,11 @@ import type { DataDirectoryRecoveryStatus } from "@vibe-tavern/api-contracts";
 import {
 	mintLibraryIdentity,
 	newSelectionRecord,
+	readLocationSelection,
 	stagePendingChoice,
 	writeLocationSelection,
 } from "../src/server/data-directory/selection-store.js";
+import { OVERRIDE_ENV_VARIABLE } from "../src/server/data-directory/override-removal.js";
 import { DomainError } from "../src/shared/errors.js";
 
 const SOURCE_ROOT = join(import.meta.dir, "..", "src");
@@ -97,6 +99,7 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 			serverBusy: () => false,
 			updateInFlight: () => false,
 			overrideSource: () => "user-env",
+			removeUserEnvVariable: async () => {},
 		});
 		const operationId = randomUUID();
 		await stagePendingChoice(world.settingsFile, { location: world.pendingDir, operationId });
@@ -122,6 +125,7 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 			serverBusy: () => false,
 			updateInFlight: () => false,
 			overrideSource: () => null,
+			removeUserEnvVariable: async () => {},
 		});
 		const operationId = randomUUID();
 		await stagePendingChoice(world.settingsFile, { location: world.pendingDir, operationId });
@@ -156,6 +160,7 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 			serverBusy: () => false,
 			updateInFlight: () => false,
 			overrideSource: () => null,
+			removeUserEnvVariable: async () => {},
 		});
 		expect(await surface.cancelPendingSwitch({ operationId: randomUUID() })).toEqual({
 			status: "refused",
@@ -183,6 +188,7 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 		// closure) — asserted as a function throw, never as a rejected
 		// promise.
 		expect(() => surface.readOperationStatus({ operationId: randomUUID() })).toThrow(DomainError);
+		expect(() => surface.removeOverrideVariable({})).toThrow(DomainError);
 	});
 
 	it("a managed kind reaching the channel-unavailable surface is a wiring bug, thrown loudly", () => {
@@ -192,6 +198,45 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 
 	it("the production scratch is exported as the ONE spelling, outside the movable tree", () => {
 		expect(PRODUCTION_INSPECTION_SCRATCH_DIR).toBe(join(tmpdir(), "vibe-tavern-inspection"));
+	});
+});
+
+describe("the remove-override action over the surface (DS-12.4)", () => {
+	it("the surface's removal records the booted root FIRST, then runs the injected seam — accepted carries the recorded location", async () => {
+		const world = await freshWorld();
+		// The record starts at ANOTHER location: the anchor must rewrite it
+		// to the booted root BEFORE the seam runs — the owner's order is the
+		// requirement (the corrections' item 8).
+		const otherRoot = join(world.root, "channel-default");
+		await writeLocationSelection(
+			world.settingsFile,
+			newSelectionRecord({ activeLocation: otherRoot, activeIdentity: mintLibraryIdentity(), completedInitialization: true }),
+		);
+		const removals: Array<{ variable: string; recordAtCall: string | null }> = [];
+		const surface = createDataDirectoryRuntimeSurface({
+			facts: factsOf(world),
+			activeRoot: world.activeRoot,
+			liveDbPath: join(world.activeRoot, "vibe-tavern.db"),
+			inspectionScratchDir: world.scratch,
+			serverBusy: () => false,
+			updateInFlight: () => false,
+			overrideSource: () => "user-env",
+			removeUserEnvVariable: async (variable) => {
+				const read = await readLocationSelection(world.settingsFile);
+				removals.push({ variable, recordAtCall: read.status === "ok" ? read.record.activeLocation : null });
+			},
+		});
+		const answer = await surface.removeOverrideVariable({});
+		expect(answer).toEqual({ status: "accepted", recordedLocation: world.activeRoot });
+		// Exactly one removal call, naming the exact variable; at the moment
+		// it ran, the record already named the override's root.
+		expect(removals).toEqual([{ variable: OVERRIDE_ENV_VARIABLE, recordAtCall: world.activeRoot }]);
+		// The record now names the booted root, the displaced location kept
+		// as the previous working location (the anchor's own contract).
+		const record = await readLocationSelection(world.settingsFile);
+		if (record.status !== "ok") throw new Error(`the anchored record reads ${record.status}`);
+		expect(record.record.activeLocation).toBe(world.activeRoot);
+		expect(record.record.previousWorkingLocation?.location).toBe(otherRoot);
 	});
 });
 
@@ -238,6 +283,10 @@ describe("the boot composition (DS-12's composition tail)", () => {
 		expect(runtimeSource.indexOf("new RuntimeApiAdapter(")).toBeLessThan(
 			runtimeSource.indexOf("runtime.dataDirectory = await composeBootDataDirectorySurface("),
 		);
+		// The production surface binds the ONE real removal mechanism
+		// (DS-12.4) — no fake default exists that could reach the registry.
+		const surfaceSource = await readSource(join(SOURCE_ROOT, "server", "data-directory", "runtime-surface.ts"));
+		expect(surfaceSource).toContain("removeUserEnvVariable: removeUserEnvVariableFromWindowsEnvironment");
 		const seedSource = await readSource(join(SOURCE_ROOT, "server", "startup-data-migrations.ts"));
 		expect(seedSource).toContain("export async function ensureStartupSeedData");
 		expect(seedSource).toContain("stores.uiSettings.ensureDefaults()");

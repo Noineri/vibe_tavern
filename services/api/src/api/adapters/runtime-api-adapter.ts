@@ -396,6 +396,7 @@ export function createUnavailableDataDirectoryApi(reason: string): RuntimeApi["d
 		readOperationStatus: () => refuse(),
 		cancelOperation: () => refuse(),
 		cancelPendingSwitch: () => refuse(),
+		removeOverrideVariable: () => refuse(),
 	};
 }
 

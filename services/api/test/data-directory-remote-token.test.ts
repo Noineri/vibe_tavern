@@ -37,6 +37,7 @@ import {
 	DATA_DIRECTORY_INSPECT_PATH,
 	DATA_DIRECTORY_OPERATION_CANCEL_PATH,
 	DATA_DIRECTORY_OPERATION_STATUS_PATH,
+	DATA_DIRECTORY_OVERRIDE_REMOVE_PATH,
 	DATA_DIRECTORY_RECOVERY_ACTION_PATH,
 	DATA_DIRECTORY_RECOVERY_STATUS_PATH,
 	DATA_DIRECTORY_SWITCH_CANCEL_PATH,
@@ -48,7 +49,13 @@ import type { DataDirectoryRecoveryStatus } from "@vibe-tavern/api-contracts";
 
 type ActionSurface = Pick<
 	DataDirectoryRuntimeApi,
-	"readCapability" | "inspectDataDirectory" | "confirmDataDirectory" | "readOperationStatus" | "cancelOperation" | "cancelPendingSwitch"
+	| "readCapability"
+	| "inspectDataDirectory"
+	| "confirmDataDirectory"
+	| "readOperationStatus"
+	| "cancelOperation"
+	| "cancelPendingSwitch"
+	| "removeOverrideVariable"
 >;
 
 const TOKEN = "vt-ds12-valid-remote-token";
@@ -65,6 +72,7 @@ function countingSurface(): { calls: Record<string, number>; surface: ActionSurf
 		status: 0,
 		cancelOperation: 0,
 		cancelSwitch: 0,
+		remove: 0,
 	};
 	const surface: ActionSurface = {
 		readCapability: () => {
@@ -94,6 +102,10 @@ function countingSurface(): { calls: Record<string, number>; surface: ActionSurf
 		cancelPendingSwitch: () => {
 			calls.cancelSwitch += 1;
 			return Promise.resolve({ status: "refused", refusal: { code: "switch_unknown" } } as const);
+		},
+		removeOverrideVariable: () => {
+			calls.remove += 1;
+			return Promise.resolve({ status: "accepted", recordedLocation: join(tmpdir(), "vt-ds12-token-recorded") } as const);
 		},
 	};
 	return { calls, surface };
@@ -149,6 +161,9 @@ describe("a valid remote mobile token through the production composition (DS-12)
 			[DATA_DIRECTORY_OPERATION_STATUS_PATH, { operationId: "531b4d68-9b53-4c66-9d92-10f8b7c01234" }],
 			[DATA_DIRECTORY_OPERATION_CANCEL_PATH, { operationId: "531b4d68-9b53-4c66-9d92-10f8b7c01234" }],
 			[DATA_DIRECTORY_SWITCH_CANCEL_PATH, { operationId: "531b4d68-9b53-4c66-9d92-10f8b7c01234" }],
+			// DS-12.4's removal joins the gated host actions: a valid token
+			// removes no variable either.
+			[DATA_DIRECTORY_OVERRIDE_REMOVE_PATH, {}],
 		];
 		for (const [path, body] of requests) {
 			const res = await app.request(path, json(body));
@@ -159,6 +174,7 @@ describe("a valid remote mobile token through the production composition (DS-12)
 		expect(calls.status).toBe(0);
 		expect(calls.cancelOperation).toBe(0);
 		expect(calls.cancelSwitch).toBe(0);
+		expect(calls.remove).toBe(0);
 	});
 
 	it("the capability answers ONLY the remote arm — the block's remote line and nothing else of the feature", async () => {

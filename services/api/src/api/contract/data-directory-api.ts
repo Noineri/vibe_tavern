@@ -117,6 +117,21 @@ export interface DataDirectoryRuntimeApi {
 	 */
 	cancelPendingSwitch: (request: DataDirectoryOperationRequest) => Promise<DataDirectorySwitchCancelAnswer>;
 	/**
+	 * The override variable's removal (settings_data_location_override_
+	 * remove, DATA_DIRECTORY_SWITCH_PLAN DS-12.4; the corrections' item 8):
+	 * the request takes NOTHING — the action is bound to this
+	 * installation's own override (the capability arm's `override`), never
+	 * to a path, and the strict empty schema refuses any key on the wire.
+	 * The owner's order of 2026-12-25: FIRST the override's root is
+	 * recorded as the active location (`anchorRecordToBootedRoot`, the
+	 * identity read from the library's stamp) — its refusal is the answer
+	 * and the variable stays — THEN `VIBE_TAVERN_DATA_DIR` leaves the
+	 * USER-level Windows environment; a machine-level variable refuses
+	 * `override_machine_env` and is never touched. `accepted` carries the
+	 * recorded location — the root the record names now.
+	 */
+	removeOverrideVariable: (request: DataDirectoryRemoveOverrideRequest) => Promise<DataDirectoryRemoveOverrideAnswer>;
+	/**
 	 * The pre-store location recovery status (DS-11 part 2; DS-14 renders
 	 * it, DS-12 wires it with process-scoped authorization): the named
 	 * state the boot refused with (missing / changed / unwritable /

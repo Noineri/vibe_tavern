@@ -56,6 +56,8 @@ import {
 	confirmDataDirectory,
 	readOperationStatus,
 } from "../../api/adapters/data-directory-operations.js";
+import { removeOverrideVariable } from "../../api/adapters/data-directory-override-removal.js";
+import { removeUserEnvVariableFromWindowsEnvironment, type RemoveUserEnvVariable } from "./override-removal.js";
 import { statFreeBytes, type StatFreeBytes } from "../../domain/backup/storage-errors.js";
 import { detectInstallKind, type InstallKind } from "../../domain/update/install-kind.js";
 import { getUpdateOrchestrator } from "../../domain/update/update-orchestrator.js";
@@ -111,6 +113,12 @@ export interface DataDirectorySurfaceInput {
 	/** The override's provenance — the boot-primed answer of the ONE
 	 *  detector (override-provenance.ts). */
 	readonly overrideSource: () => CapabilityOverrideSource | null;
+	/** The USER-level environment removal seam (DS-12.4) — production binds
+	 *  the ONE real mechanism (override-removal.ts); a test injects a fake
+	 *  that records its calls. REQUIRED, no default: an absent seam must
+	 *  never fall through to the real registry write (the batch's hazard
+	 *  rule), so the composition fails loudly without one. */
+	readonly removeUserEnvVariable: RemoveUserEnvVariable;
 	/** RV-5b's free-space probe — production binds the ONE real probe; a
 	 *  test injects its own answer. */
 	readonly statFree?: StatFreeBytes;
@@ -173,6 +181,13 @@ export function createDataDirectoryRuntimeSurface(input: DataDirectorySurfaceInp
 		readOperationStatus: (request) => readOperationStatus(request),
 		cancelOperation: (request) => cancelOperation(request),
 		cancelPendingSwitch: (request) => cancelPendingSwitch(request, { settingsFile: input.facts.settingsFile }),
+		removeOverrideVariable: (request) =>
+			removeOverrideVariable(request, {
+				settingsFile: input.facts.settingsFile,
+				activeRoot: input.activeRoot,
+				overrideSource: input.overrideSource,
+				removeUserEnvVariable: input.removeUserEnvVariable,
+			}),
 	};
 }
 
@@ -199,6 +214,7 @@ export function createChannelUnavailableSurface(installKind: InstallKind): DataD
 		readOperationStatus: refuse,
 		cancelOperation: refuse,
 		cancelPendingSwitch: refuse,
+		removeOverrideVariable: refuse,
 	};
 }
 
@@ -230,6 +246,7 @@ export async function composeBootDataDirectorySurface(input: {
 		serverBusy: input.serverBusy,
 		updateInFlight: () => getUpdateOrchestrator().isRunning(),
 		overrideSource: () => overrideSource,
+		removeUserEnvVariable: removeUserEnvVariableFromWindowsEnvironment,
 	});
 }
 

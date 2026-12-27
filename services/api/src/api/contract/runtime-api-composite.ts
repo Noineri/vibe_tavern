@@ -87,6 +87,12 @@ export interface RuntimeApi extends TrackerTemplateApi {
    *  routes), never on the main app. */
   dataDirectory: Pick<
     DataDirectoryRuntimeApi,
-    "readCapability" | "inspectDataDirectory" | "confirmDataDirectory" | "readOperationStatus" | "cancelOperation" | "cancelPendingSwitch"
+    | "readCapability"
+    | "inspectDataDirectory"
+    | "confirmDataDirectory"
+    | "readOperationStatus"
+    | "cancelOperation"
+    | "cancelPendingSwitch"
+    | "removeOverrideVariable"
   >;
 }
