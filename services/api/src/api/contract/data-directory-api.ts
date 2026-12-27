@@ -65,8 +65,11 @@ export interface DataDirectoryRuntimeApi {
 	 * target — the inspection copy and every sidecar live in the caller's
 	 * scratch. A safe kind mints the opaque `previewId`, bound server-side
 	 * to THIS action and the target's baseline facts; a refused target
-	 * answers the named code (the current/nested/in-use/unavailable/
-	 * damaged/newer/unwritable families).
+	 * answers the named code (the current/nested/in-use/application/
+	 * link-escape/unavailable/damaged/newer/unwritable families — the
+	 * three target-safety codes joined the vocabulary in DS-12, the
+	 * supervisor's ruling of 2026-12-27: never folded, each names its own
+	 * cause).
 	 */
 	inspectDataDirectory: (request: DataDirectoryInspectRequest) => Promise<DataDirectoryInspectAnswer>;
 	/**

@@ -223,6 +223,9 @@ const refusalFactSamples: readonly DataDirectoryRefusal[] = [
 	{ code: "current_folder", path: ACTIVE_ROOT },
 	{ code: "nested_folder", path: CHOSEN },
 	{ code: "folder_in_use", path: ACTIVE_ROOT },
+	{ code: "application_directory", path: CHOSEN },
+	{ code: "application_rollback_directory", path: CHOSEN },
+	{ code: "link_escape", path: CHOSEN },
 	{ code: "folder_unavailable", path: CHOSEN },
 	{ code: "damaged_data", path: CHOSEN },
 	{ code: "newer_version", path: CHOSEN, version: null },
@@ -260,7 +263,7 @@ describe("refusal vocabulary", () => {
 	});
 
 	test("every path-carrying code refuses an empty path", () => {
-		for (const code of ["current_folder", "nested_folder", "folder_in_use", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed"] as const) {
+		for (const code of ["current_folder", "nested_folder", "folder_in_use", "application_directory", "application_rollback_directory", "link_escape", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed"] as const) {
 			expect(dataDirectoryRefusalSchema.safeParse({ code, path: "" }).success).toBe(false);
 		}
 	});

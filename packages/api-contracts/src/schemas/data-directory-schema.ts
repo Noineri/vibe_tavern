@@ -93,6 +93,24 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
     /** an in-use root (target-safety.ts: the active/pending/previous
      *  locations the caller supplied). */
     z.object({ code: z.literal("folder_in_use"), path: z.string().min(1) }).strict(),
+    /** at or inside the distribution's own program directory (target-
+     *  safety.ts's application_directory family; the distribution's own
+     *  `data/` child is the ONE sanctioned exception and answers safe).
+     *  station: no agreed sentence yet — the supervisor is putting the
+     *  three target-safety codes to the owner; their sentences land in
+     *  ui-texts.json before the interface parts run. */
+    z.object({ code: z.literal("application_directory"), path: z.string().min(1) }).strict(),
+    /** at or inside one of the updater's rollback directories
+     *  (target-safety.ts's application_rollback_directory family,
+     *  update-rollback-names.ts's ONE list). Same station as
+     *  application_directory. */
+    z.object({ code: z.literal("application_rollback_directory"), path: z.string().min(1) }).strict(),
+    /** the target's existing chain contains a symbolic link or junction
+     *  (target-safety.ts's link_escape family: a link's destination can
+     *  change under the recorded absolute location, so a link-mediated
+     *  target is refused however safe its real end looks). Same station
+     *  as application_directory. */
+    z.object({ code: z.literal("link_escape"), path: z.string().min(1) }).strict(),
     /** cannot be reached at all (target-inspection.ts's unavailable family:
      *  missing_ancestor, not_a_directory, unreadable, broken_link). */
     z.object({ code: z.literal("folder_unavailable"), path: z.string().min(1) }).strict(),
