@@ -298,9 +298,9 @@ describe("ProviderModal follow-the-active-model", () => {
     // follow effect saw an unchanged followKey and SKIPPED the hydrate —
     // the badge claimed "Base settings (model not in favorites)" for a
     // model that IS starred.
-    overlayStore.set("prof1::m-fav", { temperature: 0.123, samplerSetId: "sset_x" });
-    let profile = makeProfile({ bindPerModel: false });
-    const favorites = makeFavorites(["m-fav"]);
+    overlayStore.set("prof1::alpha/shared", { temperature: 0.123, samplerSetId: "sset_x" });
+    let profile = makeProfile({ bindPerModel: false, defaultModel: "alpha/shared" });
+    const favorites = makeFavorites(["alpha/shared"]);
     const props = {
       ...makeProps(profile, favorites),
       onSaveProfile: async (form: FormState): Promise<ProviderProfileRecord | null> => {
@@ -312,7 +312,7 @@ describe("ProviderModal follow-the-active-model", () => {
     act(() => useModalStore.setState({ isProviderModalOpen: true }));
     await waitFor(() => expect(view.getAllByText("Follow Test Profile")).toHaveLength(2));
     act(() => fireEvent.click(view.getByRole("switch", { name: "Bind settings per model" })));
-    await waitFor(() => expect(view.getByText("Editing: m-fav")).toBeTruthy());
+    await waitFor(() => expect(view.getByText("Editing: alpha/shared")).toBeTruthy());
     // Exit without pressing Save, then reopen on the persisted state
     // (bindPerModel: true — the autosave above wrote it).
     act(() => useModalStore.setState({ isProviderModalOpen: false }));
@@ -321,7 +321,7 @@ describe("ProviderModal follow-the-active-model", () => {
     await waitFor(() => expect(view.getAllByText("Follow Test Profile")).toHaveLength(2));
     // The follow must re-hydrate on open: the favorited model's badge is
     // back — not the base-settings lie.
-    await waitFor(() => expect(view.getByText("Editing: m-fav")).toBeTruthy());
+    await waitFor(() => expect(view.getByText("Editing: alpha/shared")).toBeTruthy());
     expect(view.queryByText("Base settings (model not in favorites)")).toBeNull();
   });
 });

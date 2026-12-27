@@ -103,6 +103,38 @@ describe("POST /api/coauthor/skills/import — multipart", () => {
   });
 });
 
+describe("special characters in imported skill IDs", () => {
+  test("reads, updates and deletes the intended skill without touching neighbors", async () => {
+    const identifiers = ["notes", "notes#2", "notes v2", "notes%20v2"];
+    for (const identifier of identifiers) {
+      await mkdir(join(userRoot, identifier), { recursive: true });
+      await Bun.write(join(userRoot, identifier, "SKILL.md"), manifest(identifier, `Original ${identifier}`));
+    }
+    const app = await makeApp();
+    for (const identifier of identifiers) {
+      const segment = encodeURIComponent(identifier);
+      const metadata = await app.request(`/api/coauthor/skills/${segment}`);
+      expect(metadata.status).toBe(200);
+      expect((await metadata.json() as { id: string }).id).toBe(identifier);
+      const content = await app.request(`/api/coauthor/skills/${segment}/content`);
+      expect(content.status).toBe(200);
+      expect((await content.json() as { content: string }).content).toContain(`Original ${identifier}`);
+    }
+    const updated = await app.request(`/api/coauthor/skills/${encodeURIComponent("notes#2")}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Edited", description: "Updated", body: "# Updated" }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await Bun.file(join(userRoot, "notes#2", "SKILL.md")).text()).toContain("Updated");
+    const deleted = await app.request(`/api/coauthor/skills/${encodeURIComponent("notes%20v2")}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect(await listTopLevelDirs(userRoot)).toEqual(["notes", "notes v2", "notes#2"]);
+    expect(await Bun.file(join(userRoot, "notes", "SKILL.md")).text()).toContain("Original notes");
+    expect(await Bun.file(join(userRoot, "notes v2", "SKILL.md")).text()).toContain("Original notes v2");
+  });
+});
+
 describe("DELETE /api/coauthor/skills/:id", () => {
   test("deletes an imported user skill → 200", async () => {
     const app = await makeApp();

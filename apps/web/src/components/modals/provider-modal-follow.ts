@@ -46,12 +46,14 @@ export function useProviderBindingFollow({
   latestFormRef: RefObject<FormState | null>;
 }): () => void {
   const bindingFollowKeyRef = useRef<string>("");
+  const bindingFollowGenerationRef = useRef(0);
 
   const resetBindingFollow = useCallback(() => {
     bindingFollowKeyRef.current = "";
+    bindingFollowGenerationRef.current += 1;
   }, []);
 
-  const hydrateForActiveModel = async (modelId: string | null, followKey: string) => {
+  const hydrateForActiveModel = async (modelId: string | null, followKey: string, generation: number) => {
     if (!form) return;
     const baseProfile = providerProfiles.find((p) => p.id === form.id);
     if (!baseProfile) return;
@@ -71,7 +73,7 @@ export function useProviderBindingFollow({
     const ov = overlay?.settings ?? null;
     // A faster model switch may have re-keyed the follow while the overlay
     // fetch was in flight — a stale hydrate must never overwrite the fresh one.
-    if (bindingFollowKeyRef.current !== followKey) return;
+    if (bindingFollowKeyRef.current !== followKey || bindingFollowGenerationRef.current !== generation) return;
     const pick = <K extends keyof typeof effectiveFields>(k: K): (typeof effectiveFields)[K] =>
       (ov && ov[k] != null ? ov[k] : effectiveFields[k]) as (typeof effectiveFields)[K];
     const effectiveFields = {
@@ -193,10 +195,16 @@ export function useProviderBindingFollow({
     // editingModelId to null) be skipped when the key matched a previous
     // visit — the reopened modal showed the base badge for a favorited
     // model (owner bug 2026-11-01).
-    if (target === form.editingModelId) return;
+    if (target === form.editingModelId) {
+      // Invalidate a pending request when the user returns to the displayed model.
+      bindingFollowKeyRef.current = "";
+      bindingFollowGenerationRef.current += 1;
+      return;
+    }
     if (bindingFollowKeyRef.current === followKey) return;
     bindingFollowKeyRef.current = followKey;
-    void hydrateForActiveModel(target, followKey);
+    const generation = ++bindingFollowGenerationRef.current;
+    void hydrateForActiveModel(target, followKey, generation);
   }, [form, favoriteModelsByProfile, hydrateForActiveModel]);
 
   return resetBindingFollow;

@@ -1,3 +1,4 @@
+import { opaquePathSegment } from "./path-segment.js";
 import type { ChatId, ChatMode, ObjectiveMode, ObjectiveTaskStatus, SceneTrackerConfig, ChatBranchId, MessageVariantId } from "@vibe-tavern/domain";
 import { chatSummaryBudgetSchema, type ChatSummaryBudget, type EstimateChatSummaryBudgetInput, type CoauthorApplyRequest, type CoauthorCorrection, type RegenerateOverride, type ManualSummaryRunState, type ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
 import type { AppSnapshot, AppPromptTrace, ChatListItem, ChatSummaryRecord, AutoSummaryConfig, InsightsConfigPatch, InsightsCompletionPatchResponse, InsightsCompletionTarget, ScenePreviewResponse, SceneTargetResponse, SceneStatusResponse, SceneBackfillMode, SceneBackfillStatusResponse, ContextPreviewResponse, DiceMode } from "./types.js";
@@ -260,7 +261,7 @@ export async function updateAttachmentDescription(
 ): Promise<{ ok: boolean }> {
   const baseUrl = getGatewayBaseUrl();
   const response = await fetch(
-    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${attachmentId}/description`),
+    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${opaquePathSegment(attachmentId)}/description`),
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -282,7 +283,7 @@ export async function updateAttachmentIncludeInPrompt(
 ): Promise<{ ok: boolean }> {
   const baseUrl = getGatewayBaseUrl();
   const response = await fetch(
-    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${attachmentId}/include-in-prompt`),
+    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${opaquePathSegment(attachmentId)}/include-in-prompt`),
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -304,7 +305,7 @@ export async function updateAttachmentPrompt(
 ): Promise<{ ok: boolean }> {
   const baseUrl = getGatewayBaseUrl();
   const response = await fetch(
-    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${attachmentId}/prompt`),
+    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${opaquePathSegment(attachmentId)}/prompt`),
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -325,7 +326,7 @@ export async function deleteAttachment(
 ): Promise<{ ok: boolean }> {
   const baseUrl = getGatewayBaseUrl();
   const response = await fetch(
-    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${attachmentId}`),
+    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${opaquePathSegment(attachmentId)}`),
     { method: "DELETE" },
   );
   if (!response.ok) throw new Error(`Failed to delete attachment: ${response.status}`);
@@ -340,7 +341,7 @@ export async function regenerateAttachmentDescription(
 ): Promise<{ description: string }> {
   const baseUrl = getGatewayBaseUrl();
   const response = await fetch(
-    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${attachmentId}/regenerate-description`),
+    appendTokenQuery(`${baseUrl}/api/chats/${chatId}/messages/${messageId}/attachments/${opaquePathSegment(attachmentId)}/regenerate-description`),
     { method: "POST", signal: options?.signal },
   );
   if (!response.ok) throw new Error(`Failed to regenerate description: ${response.status}`);
@@ -686,7 +687,7 @@ export async function addObjectiveTask(chatId: ChatId, description: string): Pro
 }
 
 export async function updateObjectiveTask(chatId: ChatId, taskId: string, input: { description?: string; status?: ObjectiveTaskStatus }): Promise<AppSnapshot> {
-  const response = await client.api.chats[":chatId"].insights.objective.tasks[":taskId"].$patch({ param: { chatId, taskId }, json: input });
+  const response = await client.api.chats[":chatId"].insights.objective.tasks[":taskId"].$patch({ param: { chatId, taskId: opaquePathSegment(taskId) }, json: input });
   return unwrapRpc(response);
 }
 
@@ -696,7 +697,7 @@ export async function reorderObjectiveTasks(chatId: ChatId, taskIds: string[]): 
 }
 
 export async function deleteObjectiveTask(chatId: ChatId, taskId: string): Promise<AppSnapshot> {
-  const response = await client.api.chats[":chatId"].insights.objective.tasks[":taskId"].$delete({ param: { chatId, taskId } });
+  const response = await client.api.chats[":chatId"].insights.objective.tasks[":taskId"].$delete({ param: { chatId, taskId: opaquePathSegment(taskId) } });
   return unwrapRpc(response);
 }
 
@@ -721,12 +722,12 @@ export async function addObjectiveShortTermGoal(chatId: ChatId, description: str
 }
 
 export async function updateObjectiveShortTermGoal(chatId: ChatId, goalId: string, input: { description?: string; status?: ObjectiveTaskStatus }): Promise<AppSnapshot> {
-  const response = await client.api.chats[":chatId"].insights.objective["short-term"][":goalId"].$patch({ param: { chatId, goalId }, json: input });
+  const response = await client.api.chats[":chatId"].insights.objective["short-term"][":goalId"].$patch({ param: { chatId, goalId: opaquePathSegment(goalId) }, json: input });
   return unwrapRpc(response);
 }
 
 export async function deleteObjectiveShortTermGoal(chatId: ChatId, goalId: string): Promise<AppSnapshot> {
-  const response = await client.api.chats[":chatId"].insights.objective["short-term"][":goalId"].$delete({ param: { chatId, goalId } });
+  const response = await client.api.chats[":chatId"].insights.objective["short-term"][":goalId"].$delete({ param: { chatId, goalId: opaquePathSegment(goalId) } });
   return unwrapRpc(response);
 }
 
