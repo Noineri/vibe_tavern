@@ -731,7 +731,11 @@ describe("DataFolderMoveFlow — the RU interface", () => {
 		fireEvent.click(view.getByText("Скопировать и переключиться"));
 		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановить"));
 		fireEvent.click(view.getByText("Остановить"));
-		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановлено"));
+		// The stop only requests the cancellation; the panel flips when the
+		// status poll answers `stopped` (RESTORE_PROGRESS_POLL_INTERVAL_MS =
+		// 1s — the flow's own documented shape), so the wait must cover a
+		// full poll cadence like the section's other poll-driven waits.
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Остановлено"), { timeout: 3000 });
 		expect(view.baseElement.textContent).toContain("Обе папки не изменены.");
 		expect(view.baseElement.textContent).toContain("Закрыть");
 	});
