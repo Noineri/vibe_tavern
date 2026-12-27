@@ -487,7 +487,13 @@ describe("runRecoveryAction — find_folder", () => {
 });
 
 describe("runRecoveryAction — the first-use choices", () => {
-	const firstUseState = (world: World): DataDirectoryRecoveryDeps["state"] => ({
+	// The NARROWED arm, not the whole union: the override literal below
+	// spreads this and rewrites `legacyDataDir` — spread of the union would
+	// carry the location-refused arm too, and the rewritten key would be an
+	// excess property there (the type gate's TS2353, fixed 2026-12-27).
+	const firstUseState = (
+		world: World,
+	): Extract<DataDirectoryRecoveryDeps["state"], { kind: "first-use-choice" }> => ({
 		kind: "first-use-choice",
 		legacyDataDir: world.legacyDir,
 		portableDataDir: world.portableDir,
