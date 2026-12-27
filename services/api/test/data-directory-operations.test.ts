@@ -321,9 +321,12 @@ describe("the move lifecycle", () => {
 
 	it("the running arm maps the journal's phase and the wiring's counters; the cancel stops at the next file", async () => {
 		const world = await freshWorld();
-		let release: (() => void) | null = null;
+		// The release lives in a box: a bare `let` narrows from its null
+		// initializer and the executor's assignment is invisible to control
+		// flow — `release?.()` would be "calling null" (TS2349).
+		const parked: { release: (() => void) | null } = { release: null };
 		const gate = new Promise<void>((resolveGate) => {
-			release = resolveGate;
+			parked.release = resolveGate;
 		});
 		world.streamFile = async (source, staged) => {
 			await gate;
@@ -354,7 +357,7 @@ describe("the move lifecycle", () => {
 		// The cancel is requested; the operation stops at the next file
 		// boundary with both folders unchanged.
 		expect(await cancelOperation({ operationId: accepted.operationId })).toEqual({ status: "cancel_requested" });
-		release?.();
+		parked.release?.();
 		const stopped = await waitForTerminal(accepted.operationId);
 		expect(stopped).toEqual({ status: "stopped", action: "move" });
 
@@ -372,9 +375,9 @@ describe("the move lifecycle", () => {
 
 	it("a second confirm while the copy holds the stage is busy", async () => {
 		const world = await freshWorld();
-		let release: (() => void) | null = null;
+		const parked: { release: (() => void) | null } = { release: null };
 		const gate = new Promise<void>((resolveGate) => {
-			release = resolveGate;
+			parked.release = resolveGate;
 		});
 		world.streamFile = async (source, staged) => {
 			await gate;
@@ -389,7 +392,7 @@ describe("the move lifecycle", () => {
 		// Release the parked stream and stop the operation cleanly — no
 		// process-global state carries past the test.
 		await cancelOperation({ operationId: first.operationId });
-		release?.();
+		parked.release?.();
 		await waitForTerminal(first.operationId);
 	});
 
@@ -503,9 +506,9 @@ describe("the portable composition", () => {
 
 		// Park the first program entry's stream so the running arm's pinned
 		// facts stand still, then release the composition through.
-		let release: (() => void) | null = null;
+		const parked: { release: (() => void) | null } = { release: null };
 		const gate = new Promise<void>((resolveGate) => {
-			release = resolveGate;
+			parked.release = resolveGate;
 		});
 		world.streamFile = async (source, staged) => {
 			await gate;
@@ -528,7 +531,7 @@ describe("the portable composition", () => {
 		expect(running.filesTotal).toBeNull();
 		expect(running.bytesTotal).toBe(inspected.dataBytes + inspected.programBytes);
 
-		release?.();
+		parked.release?.();
 		const completed = await waitForTerminal(accepted.operationId);
 		if (completed.status !== "completed" || completed.action !== "portable") throw new Error(`expected a completed portable; got ${JSON.stringify(completed)}`);
 		// The program's entries + the library's three travelling files
