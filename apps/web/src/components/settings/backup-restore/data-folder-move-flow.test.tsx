@@ -334,7 +334,11 @@ describe("DataFolderMoveFlow", () => {
 		fireEvent.click(view.getByText("settings_data_move_confirm"));
 		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stop"));
 		fireEvent.click(view.getByText("settings_data_move_stop"));
-		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stopped_title"));
+		// The stop only requests the cancellation; the panel flips when the
+		// status poll answers `stopped` (RESTORE_PROGRESS_POLL_INTERVAL_MS =
+		// 1s — the flow's own documented shape), so the wait must cover a
+		// full poll cadence like the section's other poll-driven waits.
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stopped_title"), { timeout: 3000 });
 		expect(view.baseElement.textContent).toContain("settings_data_move_stopped_body");
 	});
 
