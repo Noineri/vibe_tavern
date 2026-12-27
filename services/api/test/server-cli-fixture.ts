@@ -98,6 +98,7 @@ export function rememberBootedStorePaths(paths) {
 	console.log(\`stub:remember-booted \${paths.dataDir}/\${paths.dbPath}\`);
 }
 export function standaloneListenPort(): number { return 9999; }
+export function refusedBootChannelDefault() { return "stub-channel-default"; }
 let resolveCalls = 0;
 export async function resolveStandalonePaths() {
 	resolveCalls += 1;
@@ -125,10 +126,12 @@ export async function startServerRuntime(config: {
 	readonly dataDir?: string;
 	readonly staticEnabled?: boolean;
 	readonly activeLocation?: string;
+	readonly refusedBootChannelDefault?: string;
 	readonly resolveBoot?: () => Promise<{ readonly dataDir: string }>;
 }) {
 	console.log(\`stub:runtime \${config.mode} \${config.host}:\${config.port}\`);
 	console.log(\`stub:runtime-data \${config.dataDir} static=\${config.staticEnabled}\`);
+	console.log(\`stub:runtime-default \${config.refusedBootChannelDefault}\`);
 	if (config.activeLocation === undefined && typeof config.resolveBoot === "function") {
 		// The refused boot carries no resolved location and threads its
 		// resolver for the recovery retry — model that retry's call (the real

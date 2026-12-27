@@ -125,7 +125,7 @@ import { runStartupFileChecks } from "./startup-checks.js";
 // the store seed joined it at DS-12's wiring (startup-data-migrations.ts).
 import { ensureStartupSeedData, runOneTimeDataMigrations } from "./startup-data-migrations.js";
 // DS-12: the Data block's boot composition, after the adapter exists (runtime-surface.ts).
-import { composeBootDataDirectorySurface } from "./data-directory/runtime-surface.js";
+import { composeBootDataDirectorySurface, dataDirectoryRecoverySlice } from "./data-directory/runtime-surface.js";
 // The configuration surface — extracted at DS-8 when the identity pass's
 // wiring pushed this file past its 800-line cap (see
 // server-runtime-config.ts). Re-exported so every importer keeps its path.
@@ -780,6 +780,9 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 				staticDir: config.staticEnabled ? config.staticDir : undefined,
 				embeddedWebFiles: config.embeddedWebFiles,
 				actions: recoveryActions,
+				// DS-12: the recovery slice from the caught failure (the rerun
+				// seam reads the CURRENT recovery actions) — any other failure mounts nothing.
+				dataDirectory: dataDirectoryRecoverySlice(err, attemptConfig, () => recoveryActions.retry()),
 				appVersion: getCurrentVersion(),
 				bootStartedAt,
 			});

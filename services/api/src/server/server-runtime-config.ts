@@ -81,6 +81,15 @@ export interface ServerRuntimeConfig {
 	 *  RuntimeAppConfig.dataDirectory); the retryable resolution re-answers
 	 *  it per attempt. */
 	readonly dataDirectory?: DataDirectoryFacts;
+	/** DS-12's recovery-surface input for a REFUSED boot: the channel's own
+	 *  default data dir, derived by the entry point through the ONE pure
+	 *  policy (standalone-paths.ts refusedBootChannelDefault) — the refused
+	 *  resolution carried no facts carrier (dataDirectory stays undefined),
+	 *  but the location_missing state's `start_over` creates the new
+	 *  library at this default. The retryable resolution does not re-answer
+	 *  it: the field belongs to the refused-boot config alone (a healthy
+	 *  attempt carries the carrier's channelDefaultDataDir). */
+	readonly refusedBootChannelDefault?: string;
 	/**
 	 * DS-8's retryable resolution: the managed entry points' ONE mapping of a
 	 * fresh `resolveStandalonePaths` answer into the config fields the

@@ -37,7 +37,8 @@
  */
 
 import { homedir } from "node:os";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
+import { detectInstallKind } from "../domain/update/install-kind.js";
 import {
 	DataRootUnresolvedError,
 	describeBootRefusal,
@@ -46,6 +47,7 @@ import {
 	type BootActiveLocation,
 	type DataDirectoryFacts,
 } from "./data-directory/boot-resolution.js";
+import { resolveLocationPolicy } from "./data-directory/location-policy.js";
 
 export interface StandalonePaths {
 	/** Root directory for all user data. */
@@ -134,6 +136,33 @@ export interface StandalonePathOptions {
  *  port to serve the named state through the recovery app). */
 export function standaloneListenPort(): number {
 	return Number(process.env.VIBE_TAVERN_PORT ?? "8787");
+}
+
+/**
+ * The channel's default data dir for a REFUSED boot (DS-12's recovery
+ * surface): the resolution that threw carried no facts carrier, but the
+ * recovery state's `start_over` creates the new library at the channel
+ * default. Derived through the ONE pure policy (location-policy.ts) over
+ * the channel's own inputs — the same inputs `resolveStandalonePaths`
+ * passes the boot resolver (the executable's directory unless the caller
+ * passes the npm channel's package root, the OS default from
+ * `defaultDataDir`'s one table), so the derivation agrees with the boot's
+ * by construction. A refusal happens only on a managed resolution; a
+ * policy that answers unmanaged here is a wiring bug, refused loudly.
+ */
+export function refusedBootChannelDefault(baseDir?: string): string {
+	const policy = resolveLocationPolicy({
+		platform: process.platform,
+		installKind: detectInstallKind(),
+		workingDir: process.cwd(),
+		rootDir: process.cwd(),
+		programDir: baseDir ?? dirname(process.execPath),
+		osDefaultDataDir: defaultDataDir(),
+	});
+	if (!policy.managed) {
+		throw new Error("a location refusal on an unmanaged channel — a wiring bug: the recovery surface has no channel default");
+	}
+	return policy.channelDefaultDataDir;
 }
 
 // ─── The booted store paths — the process's own root until exit ──────────────

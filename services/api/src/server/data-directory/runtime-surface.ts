@@ -60,8 +60,19 @@ import { statFreeBytes, type StatFreeBytes } from "../../domain/backup/storage-e
 import { detectInstallKind, type InstallKind } from "../../domain/update/install-kind.js";
 import { getUpdateOrchestrator } from "../../domain/update/update-orchestrator.js";
 import { readJournalFromFile } from "../migration-journal-file.js";
+import { StartupRefusedError } from "../startup-failure.js";
 import { validation } from "../../shared/errors.js";
+import type { DataDirectoryRuntimeApi } from "../../api/contract/data-directory-api.js";
+import {
+	readRecoveryStatus,
+	runRecoveryAction,
+	type DataDirectoryRecoveryDeps,
+	type DataDirectoryRecoveryState,
+} from "../../api/adapters/data-directory-recovery.js";
+import { openNativeFolderDialog } from "../../api/routes/fs.js";
+import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 import type { DataDirectoryFacts } from "./boot-resolution.js";
+import { DataLocationRefusedError } from "./location-refusal.js";
 import { isManagedInstallKind } from "./location-policy.js";
 import { detectOverrideSource } from "./override-provenance.js";
 import { readLocationSelection } from "./selection-store.js";
@@ -220,4 +231,99 @@ export async function composeBootDataDirectorySurface(input: {
 		updateInFlight: () => getUpdateOrchestrator().isRunning(),
 		overrideSource: () => overrideSource,
 	});
+}
+
+// ─── The recovery slice from a caught boot failure (the catch's wiring) ─────
+
+/** The attempt config the catch hands in — the narrow fields the slice
+ *  reads (a ServerRuntimeConfig satisfies it structurally). */
+export interface BootFailureAttemptConfig {
+	/** The data root THIS attempt ran with (the entry point's refused-boot
+	 *  config carries the refusal's own dataDir). */
+	readonly dataDir: string;
+	/** The facts carrier — present when the attempt's resolution completed
+	 *  before the failure; absent on the refused-boot config. */
+	readonly dataDirectory?: DataDirectoryFacts;
+	/** The channel default the entry point derived for a refused boot (see
+	 *  ServerRuntimeConfig.refusedBootChannelDefault). */
+	readonly refusedBootChannelDefault?: string;
+}
+
+/**
+ * The caught boot failure onto the recovery surface's named state — the
+ * ONE mapping (server-runtime's catch; any other failure mounts nothing):
+ *
+ * - DS-8's typed location refusal → `location-refused`, the code and the
+ *   refusal's own facts verbatim;
+ * - the startup pass's `StartupRefusedError` by its ONE-WRITER phrases
+ *   (startup-data-location.ts's refusals are the only writers of these
+ *   openings): "the data location is not available" → `location_missing`,
+ *   "the data location holds a different library" → `location_changed`,
+ *   "the data location cannot be written to" → `location_unwritable`;
+ *   the attempt's facts carrier supplies the settings file — without one
+ *   there is no honest settings fact, and the failure mounts nothing;
+ * - anything else (the reconcile gate's refusal, a pending-restore
+ *   refusal, an accident) → null: the recovery screen serves it through
+ *   the startup failure's own state, not through the data-directory
+ *   states.
+ */
+function recoveryStateOfBootFailure(error: unknown, attemptConfig: BootFailureAttemptConfig): DataDirectoryRecoveryState | null {
+	if (error instanceof DataLocationRefusedError) {
+		return { kind: "location-refused", code: error.code, dataDir: error.facts.dataDir, settingsFile: error.facts.settingsFile };
+	}
+	if (error instanceof StartupRefusedError) {
+		const cause =
+			error.message.startsWith("the data location is not available")
+				? ("location_missing" as const)
+				: error.message.startsWith("the data location holds a different library")
+					? ("location_changed" as const)
+					: error.message.startsWith("the data location cannot be written to")
+						? ("location_unwritable" as const)
+						: null;
+		if (cause === null) return null;
+		const settingsFile = attemptConfig.dataDirectory?.settingsFile;
+		if (settingsFile === undefined) return null;
+		return { kind: "startup-location", cause, dataDir: attemptConfig.dataDir, settingsFile };
+	}
+	return null;
+}
+
+/**
+ * The recovery surface for a FAILED boot (server-runtime's catch): the
+ * named state's status and actions over the production seams — the ONE
+ * production scratch, the journal reader over the attempt's own database
+ * (the recovery actions' same derivation, recovery-mode.ts), the host's
+ * own native picker (fs.ts's openNativeFolderDialog — the plan's
+ * "reusing native selection"), the free-space probe bound to the ONE real
+ * probe, and the rerun seam the caller hands in (`recoveryActions.retry`
+ * — read through the CURRENT recovery actions, which a retry attempt
+ * re-assigns). A failure the state mapping cannot name mounts nothing.
+ */
+export function dataDirectoryRecoverySlice(
+	error: unknown,
+	attemptConfig: BootFailureAttemptConfig,
+	rerunBoot: () => Promise<void> | void,
+): Pick<DataDirectoryRuntimeApi, "readRecoveryStatus" | "runRecoveryAction"> | undefined {
+	const state = recoveryStateOfBootFailure(error, attemptConfig);
+	if (state === null) return undefined;
+	const defaultLocation = attemptConfig.dataDirectory?.channelDefaultDataDir ?? attemptConfig.refusedBootChannelDefault;
+	if (defaultLocation === undefined) {
+		throw validation(
+			"the failed boot's config carries no channel default — the recovery surface's start_over cannot answer honestly",
+			{ state },
+		);
+	}
+	const deps: DataDirectoryRecoveryDeps = {
+		state,
+		defaultLocation,
+		inspectionScratchDir: PRODUCTION_INSPECTION_SCRATCH_DIR,
+		readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(attemptConfig.dataDir).dbPath),
+		selectFolder: () => openNativeFolderDialog(),
+		rerunBoot,
+		statFree: statFreeBytes,
+	};
+	return {
+		readRecoveryStatus: () => readRecoveryStatus(deps),
+		runRecoveryAction: (request) => runRecoveryAction(request, deps),
+	};
 }

@@ -22,7 +22,7 @@
 
 import { parseArgs } from "node:util";
 import { join } from "node:path";
-import { rememberBootedStorePaths, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
+import { rememberBootedStorePaths, refusedBootChannelDefault, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
 import { DataLocationRefusedError, DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import type { RuntimeBootPaths } from "./server-runtime-config.js";
@@ -121,6 +121,11 @@ async function main() {
 				missingFrontendMessage:
 					"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
 				resolveBoot,
+				// DS-12: the recovery surface's start_over needs the channel
+				// default; the refused resolution carried no facts carrier, so
+				// the entry point derives it through the ONE policy over the
+				// package root (standalone-paths.ts refusedBootChannelDefault).
+				refusedBootChannelDefault: refusedBootChannelDefault(PACKAGE_ROOT),
 			}).catch((fatal: unknown) => {
 				console.error("[npm] Fatal error:", fatal);
 				process.exit(1);

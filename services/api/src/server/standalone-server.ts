@@ -12,7 +12,7 @@
 
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { rememberBootedStorePaths, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
+import { rememberBootedStorePaths, refusedBootChannelDefault, resolveStandalonePaths, standaloneListenPort, type StandalonePaths } from "./standalone-paths.js";
 import { DataLocationRefusedError, DataRootUnresolvedError } from "./data-directory/boot-resolution.js";
 import { startServerRuntime } from "./server-runtime.js";
 import type { RuntimeBootPaths } from "./server-runtime-config.js";
@@ -135,6 +135,11 @@ async function main() {
 				shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 				missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
 				resolveBoot,
+				// DS-12: the recovery surface's start_over needs the channel
+				// default; the refused resolution carried no facts carrier, so
+				// the entry point derives it through the ONE policy
+				// (standalone-paths.ts refusedBootChannelDefault).
+				refusedBootChannelDefault: refusedBootChannelDefault(),
 			}).catch((fatal: unknown) => {
 				console.error("[standalone] Fatal error:", fatal);
 				process.exit(1);

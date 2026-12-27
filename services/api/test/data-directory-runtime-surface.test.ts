@@ -24,9 +24,13 @@ import {
 	composeBootDataDirectorySurface,
 	createChannelUnavailableSurface,
 	createDataDirectoryRuntimeSurface,
+	dataDirectoryRecoverySlice,
 	PRODUCTION_INSPECTION_SCRATCH_DIR,
 } from "../src/server/data-directory/runtime-surface.js";
 import type { DataDirectoryFacts } from "../src/server/data-directory/boot-resolution.js";
+import { DataLocationRefusedError } from "../src/server/data-directory/location-refusal.js";
+import { StartupRefusedError } from "../src/server/startup-failure.js";
+import type { DataDirectoryRecoveryStatus } from "@vibe-tavern/api-contracts";
 import {
 	mintLibraryIdentity,
 	newSelectionRecord,
@@ -237,5 +241,104 @@ describe("the boot composition (DS-12's composition tail)", () => {
 		const seedSource = await readSource(join(SOURCE_ROOT, "server", "startup-data-migrations.ts"));
 		expect(seedSource).toContain("export async function ensureStartupSeedData");
 		expect(seedSource).toContain("stores.uiSettings.ensureDefaults()");
+	});
+});
+
+describe("the recovery slice from a caught boot failure (DS-12's composition tail)", () => {
+	it("a typed location refusal mounts the named state with the refusal's own facts and the entry point's channel default", async () => {
+		const world = await freshWorld();
+		const previousDir = join(world.root, "previous");
+		await mkdir(previousDir, { recursive: true });
+		const identity = mintLibraryIdentity();
+		await writeLocationSelection(world.settingsFile, {
+			...newSelectionRecord({ activeLocation: world.activeRoot, activeIdentity: identity, completedInitialization: true }),
+			previousWorkingLocation: { location: previousDir, identity },
+		});
+		const slice = dataDirectoryRecoverySlice(
+			new DataLocationRefusedError("location_missing", { dataDir: world.pendingDir, settingsFile: world.settingsFile }, "refused"),
+			{ dataDir: world.pendingDir, refusedBootChannelDefault: join(world.root, "channel-default") },
+			() => {},
+		);
+		if (slice === undefined) throw new Error("a typed location refusal mounted nothing");
+		expect(await slice.readRecoveryStatus()).toEqual({
+			state: "location_missing",
+			dataDir: world.pendingDir,
+			settingsFile: world.settingsFile,
+			previousLocation: previousDir,
+			defaultLocation: join(world.root, "channel-default"),
+			actions: ["retry", "find_folder", "return_previous", "start_over"],
+		});
+	});
+
+	it("the startup pass's one-writer phrases map through the attempt's carrier, each to its own state", async () => {
+		const world = await freshWorld();
+		const facts = factsOf(world);
+		const attempts: Array<[StartupRefusedError, DataDirectoryRecoveryStatus["state"]]> = [
+			[new StartupRefusedError("the data location is not available — the library's database is not there now; nothing was created"), "location_missing"],
+			[new StartupRefusedError("the data location holds a different library — no readable stamp, the record confirms token t"), "location_changed"],
+			[new StartupRefusedError("the data location cannot be written to — writing into the data dir was refused (EACCES)"), "location_unwritable"],
+		];
+		for (const [error, state] of attempts) {
+			const slice = dataDirectoryRecoverySlice(error, { dataDir: world.activeRoot, dataDirectory: facts }, () => {});
+			if (slice === undefined) throw new Error(`the phrase mapped to nothing: ${error.message}`);
+			const status = await slice.readRecoveryStatus();
+			expect(status.state).toBe(state);
+			if (status.state === "location_missing" || status.state === "location_changed" || status.state === "location_unwritable") {
+				expect(status.dataDir).toBe(world.activeRoot);
+				expect(status.settingsFile).toBe(world.settingsFile);
+			}
+			// Only the location_missing arm carries the channel default (the
+			// schema's own shape — start_over reads it there alone).
+			if (status.state === "location_missing") {
+				expect(status.defaultLocation).toBe(facts.channelDefaultDataDir);
+			}
+		}
+	});
+
+	it("a failure the mapping cannot name mounts nothing — and a startup phrase without a carrier mounts nothing", () => {
+		expect(dataDirectoryRecoverySlice(new StartupRefusedError("the storage reconcile was denied"), { dataDir: "x" }, () => {})).toBeUndefined();
+		expect(dataDirectoryRecoverySlice(new Error("accident"), { dataDir: "x" }, () => {})).toBeUndefined();
+		expect(
+			dataDirectoryRecoverySlice(
+				new StartupRefusedError("the data location is not available — the library's database is not there now"),
+				{ dataDir: "x" },
+				() => {},
+			),
+		).toBeUndefined();
+	});
+
+	it("a state without a channel default is a wiring bug, thrown loudly", () => {
+		expect(() =>
+			dataDirectoryRecoverySlice(
+				new DataLocationRefusedError("library_unwritable", { dataDir: "x", settingsFile: "s.json" }, "refused"),
+				{ dataDir: "x" },
+				() => {},
+			),
+		).toThrow("no channel default");
+	});
+
+	it("the rerun seam is the caller's — retry answers first and runs it in this process", async () => {
+		const world = await freshWorld();
+		let reruns = 0;
+		const slice = dataDirectoryRecoverySlice(
+			new DataLocationRefusedError("location_missing", { dataDir: world.activeRoot, settingsFile: world.settingsFile }, "refused"),
+			{ dataDir: world.activeRoot, refusedBootChannelDefault: join(world.root, "channel-default") },
+			() => {
+				reruns += 1;
+			},
+		);
+		if (slice === undefined) throw new Error("the slice mounted nothing");
+		const answer = await slice.runRecoveryAction({ action: "retry", confirm: false });
+		expect(answer).toEqual({ status: "accepted", action: "retry", operationId: null, restartRequired: false });
+		expect(reruns).toBe(1);
+	});
+
+	it("both entry points thread the refused-boot channel default, and the catch wires the slice", async () => {
+		const standalone = await readSource(join(SOURCE_ROOT, "server", "standalone-server.ts"));
+		expect(standalone).toContain("refusedBootChannelDefault: refusedBootChannelDefault()");
+		const npm = await readSource(join(SOURCE_ROOT, "server", "npm-server.ts"));
+		expect(npm).toContain("refusedBootChannelDefault: refusedBootChannelDefault(PACKAGE_ROOT)");
+		const runtime = await readSource(join(SOURCE_ROOT, "server", "server-runtime.ts"));
+		expect(runtime).toContain("dataDirectory: dataDirectoryRecoverySlice(err, attemptConfig");
 	});
 });
