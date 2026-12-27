@@ -5,10 +5,19 @@
  * fails with EPERM for under a millisecond usually (27 of 12,000 replaces
  * under load, the longest 62.75 ms) — and an ordinary open read handle on
  * the destination blocks the replacing rename the same way (measured fact 4),
- * which is how these pins hold the failure window open deterministically.
- * The hold blocking a rename is Windows semantics: the two hold-window pins
- * are Windows-only (the smallest honest scope), the plain-write pins run
- * everywhere. */
+ * which is how these pins hold the failure window open.
+ * The hold blocking a rename is Windows semantics: the hold-window pins are
+ * Windows-only (the smallest honest scope), the plain-write pins run
+ * everywhere.
+ * HOW each pin holds: a writeFileAtomic pin may release its hold from a
+ * timer — the write's retries and that release ride the same event loop,
+ * so their order keeps under load (holdOpen below). A pin on a BARE rename
+ * must not: a bare rename has no retry timer, its one syscall rides the fs
+ * threadpool unordered against any release timer, and under the full-gate
+ * load it once landed after the timer had closed the handle (gate red
+ * 2026-12-27, ds-14.1 round 1 — the rename succeeded and the pin stopped
+ * pinning). Those pins hold the handle through the whole awaited call and
+ * close it in finally. */
 import { closeSync, openSync } from "node:fs";
 import { mkdtemp, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,13 +50,17 @@ test.skipIf(!IS_WINDOWS)("control — a bare replacing rename over a destination
 	await Bun.write(target, "old-bytes");
 	await Bun.write(source, "moved-source");
 
-	const { release } = holdOpen(target, 50);
+	// Held through the WHOLE await, closed in finally — never a timed
+	// release: a bare rename has no retry timer to order one against (the
+	// 50 ms one lost that race once under the gate's load). The invariant
+	// is read at the moment it holds.
+	const handle = openSync(target, "r");
 	try {
 		await expect(rename(source, target)).rejects.toThrow("EPERM");
 		// The blocked rename never landed.
 		expect(await Bun.file(target).text()).toBe("old-bytes");
 	} finally {
-		release();
+		closeSync(handle);
 	}
 });
 
@@ -76,16 +89,19 @@ test.skipIf(!IS_WINDOWS)("a destination held past the whole retry budget still f
 	const temp = join(root, ".tmp-target.json");
 	await Bun.write(target, "old-bytes");
 
-	// Released at 150 ms — past the retry's whole 0/30/90 ms budget: a
-	// permanently held path still fails, and the rejection comes at once
-	// (the third attempt, ~90 ms), never a hang.
-	const { release } = holdOpen(target, 150);
+	// Held through the WHOLE await — the retry's whole 0/30/90 ms budget
+	// elapses under the hold by construction: a permanently held path
+	// still fails, and the rejection comes at once (the third attempt,
+	// ~90 ms), never a hang. The timed release this pin used before
+	// (150 ms) had the same unordered threadpool race the control pin's
+	// 50 ms one lost under gate load.
+	const handle = openSync(target, "r");
 	try {
 		await expect(writeFileAtomic(temp, target, "new-bytes")).rejects.toThrow("EPERM");
 		// The rename never landed: the old bytes are untouched.
 		expect(await Bun.file(target).text()).toBe("old-bytes");
 	} finally {
-		release();
+		closeSync(handle);
 	}
 });
 
