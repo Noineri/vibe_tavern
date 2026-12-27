@@ -2,7 +2,7 @@
  * The VIBE_TAVERN_DATA_DIR override's provenance (DS-12's composition tail;
  * the corrections' item 8): WHERE the variable that governs this boot
  * lives, as far as the app can tell — the user's Windows environment (the
- * removable one: the Data block's «Убрать переменную» acts on it), a
+ * removable one: the Data block's remove-variable button acts on it), a
  * machine-level one (never touched by any removal), or the launching
  * shortcut/script (the block shows the instruction sentence instead).
  *

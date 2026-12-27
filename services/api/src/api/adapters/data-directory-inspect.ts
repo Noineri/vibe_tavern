@@ -50,9 +50,9 @@ import { mintPreviewBinding } from "./data-directory-preview-binding.js";
  */
 
 /** The dedicated subfolder a move into a folder that holds other files
- *  creates (the corrections' item 3; the mockup's «новая подпапка») — the
- *  copy's actual destination, so the capacity probe asks the volume the
- *  copy really lands on. */
+ *  creates (the corrections' item 3; the mockup's dedicated-subfolder
+ *  sentence) — the copy's actual destination, so the capacity probe asks
+ *  the volume the copy really lands on. */
 const DEDICATED_SUBFOLDER_NAME = "VibeTavern";
 
 /** What the wiring supplies: the boot's own facts (the active root, the
