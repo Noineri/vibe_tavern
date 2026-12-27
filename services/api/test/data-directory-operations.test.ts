@@ -301,6 +301,9 @@ describe("the move lifecycle", () => {
 		expect(status.bytesCopied).toBe(70);
 		expect(status.activeLocation).toBe(world.activeRoot);
 		expect(status.pendingLocation).toBe(resolve(target));
+		// The copy published the library's new folder — the done screen's
+		// open-copy fact (DS-12.5's always-sent wire field).
+		expect(status.publishedLocation).toBe(resolve(target));
 		expect(status.pendingChoiceRefusal).toBeNull();
 		expect(status.leftBehindBackups).toEqual([]);
 		expect(status.restartRequired).toBe(true);
@@ -352,6 +355,8 @@ describe("the move lifecycle", () => {
 		expect(running.bytesTotal).toBe(70);
 		expect(running.activeLocation).toBe(world.activeRoot);
 		expect(running.pendingLocation).toBeNull();
+		// Nothing is published while the operation runs.
+		expect(running.publishedLocation).toBeNull();
 		expect(running.restartRequired).toBe(true);
 
 		// The cancel is requested; the operation stops at the next file
@@ -432,6 +437,8 @@ describe("the connect lifecycle", () => {
 			bytesCopied: 0,
 			activeLocation: world.activeRoot,
 			pendingLocation: resolve(target),
+			// A staged choice publishes nothing — the library already stands there.
+			publishedLocation: null,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
@@ -540,6 +547,9 @@ describe("the portable composition", () => {
 		expect(completed.filesCopied).toBe(PAYLOAD_ENTRY_COUNT + 3);
 		expect(completed.leftBehindBackups).toEqual([{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" }]);
 		expect(completed.pendingLocation).toBeNull();
+		// The completed portable names the package folder it published — the
+		// done screen's open-copy fact, the published answer's own target.
+		expect(completed.publishedLocation).toBe(resolve(target));
 		expect(completed.pendingChoiceRefusal).toBeNull();
 		expect(completed.restartRequired).toBe(false);
 	});

@@ -620,6 +620,9 @@ describe("runRecoveryAction — the first-use choices", () => {
 		if (settled.status !== "completed") throw new Error(`the copy did not complete: ${JSON.stringify(settled)}`);
 		expect(settled.action).toBe("move");
 		expect(settled.pendingLocation).toBe(resolve(world.portableDir));
+		// The first-use copy published the library's new folder — the same
+		// open-copy fact as the move lifecycle's completed arm (DS-12.5).
+		expect(settled.publishedLocation).toBe(resolve(world.portableDir));
 		expect(settled.restartRequired).toBe(true);
 		// The copy stands at the destination and the first-use completion
 		// named it — the next boot opens the copy.

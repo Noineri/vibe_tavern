@@ -33,6 +33,7 @@ import { getActivePortableComposition } from "../../domain/data-directory/portab
 import {
 	publishPortablePackage,
 	stagePortableProgram,
+	type PortablePackagePublished,
 	type PortableProgramStaged,
 	type ShippedProgramRefusal,
 } from "../../domain/data-directory/portable-package.js";
@@ -307,6 +308,9 @@ async function runMoveOperation(record: DataDirectoryOperationRecord, deps: Data
 				bytesCopied: result.bytesCopied,
 				activeLocation: record.activeLocation,
 				pendingLocation: staging.staged ? result.target : null,
+				// The copy stands published whatever the choice's staging did —
+				// the library's new folder is the done screen's open-copy fact.
+				publishedLocation: result.target,
 				pendingChoiceRefusal: staging.staged ? null : stagingConflictRefusal(deps.settingsFile ?? ""),
 				leftBehindBackups: [],
 				restartRequired: true,
@@ -372,7 +376,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			await settleRefused(record, refusalOfPortableRefusal(published.reason, null));
 			return;
 		}
-		settlePortableCompleted(record, program, data);
+		settlePortableCompleted(record, program, data, published);
 	} catch (error) {
 		const storageRefusal = inspectionStorageRefusal(error);
 		if (storageRefusal !== null) {
@@ -383,7 +387,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 	}
 }
 
-function settlePortableCompleted(record: DataDirectoryOperationRecord, program: PortableProgramStaged, data: PortableDataStaged): void {
+function settlePortableCompleted(record: DataDirectoryOperationRecord, program: PortableProgramStaged, data: PortableDataStaged, published: PortablePackagePublished): void {
 	settle(record, {
 		status: "completed",
 		action: "portable",
@@ -391,6 +395,10 @@ function settlePortableCompleted(record: DataDirectoryOperationRecord, program: 
 		bytesCopied: program.bytesStaged + data.bytesCopied,
 		activeLocation: record.activeLocation,
 		pendingLocation: null,
+		// The launch location — the package directory the copy stands at,
+		// taken from the published answer's own ground truth (never re-derived
+		// from the record's target).
+		publishedLocation: published.target,
 		pendingChoiceRefusal: null,
 		leftBehindBackups: [...record.leftBehindBackups],
 		restartRequired: false,
@@ -526,6 +534,9 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			bytesCopied: 0,
 			activeLocation: deps.activeRoot,
 			pendingLocation: freshFacts.real,
+			// A staged choice copies nothing — the library already stands at the
+			// target; this operation published no folder of its own.
+			publishedLocation: null,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
@@ -591,6 +602,9 @@ export async function readOperationStatus(request: DataDirectoryOperationRequest
 		bytesTotal: record.action === "move" ? journal?.walkedBytes ?? null : record.bytesTotal,
 		activeLocation: record.activeLocation,
 		pendingLocation,
+		// Nothing is published while the operation runs — the completed
+		// answer carries the folder; the field is the wire's always-sent fact.
+		publishedLocation: null,
 		restartRequired: record.action !== "portable",
 	};
 }
@@ -759,6 +773,9 @@ async function runFirstUseCopy(record: DataDirectoryOperationRecord, input: Firs
 			bytesCopied: result.bytesCopied,
 			activeLocation: record.activeLocation,
 			pendingLocation: result.target,
+			// The first-use copy published the library's new folder — the same
+			// open-copy fact as the move lifecycle's completed arm.
+			publishedLocation: result.target,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,

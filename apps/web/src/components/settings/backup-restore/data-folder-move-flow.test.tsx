@@ -104,6 +104,7 @@ function runningStatus(phase: string, filesDone = 0, filesTotal: number | null =
 		bytesTotal: filesTotal === null ? null : 200,
 		activeLocation: ACTIVE_ROOT,
 		pendingLocation: null,
+		publishedLocation: null,
 		restartRequired: true,
 	};
 }
@@ -512,6 +513,7 @@ describe("DataFolderMoveFlow", () => {
 				bytesCopied: 200,
 				activeLocation: ACTIVE_ROOT,
 				pendingLocation: TARGET,
+				publishedLocation: TARGET,
 				pendingChoiceRefusal: null,
 				leftBehindBackups: [],
 				restartRequired: true,
@@ -705,6 +707,7 @@ describe("DataFolderMoveFlow — the RU interface", () => {
 				bytesCopied: 200,
 				activeLocation: ACTIVE_ROOT,
 				pendingLocation: TARGET,
+				publishedLocation: TARGET,
 				pendingChoiceRefusal: null,
 				leftBehindBackups: [],
 				restartRequired: true,

@@ -87,7 +87,8 @@ function portableInspected(overrides: Record<string, unknown> = {}): Record<stri
 }
 
 /** The lifecycle's completed answer, per test's left-behind rows and the
- *  published-location fact. */
+ *  published-location fact. The server always sends `publishedLocation`
+ *  (DS-12.5) — null while nothing was published. */
 function completedStatus(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
 		status: "completed",
@@ -96,6 +97,7 @@ function completedStatus(overrides: Record<string, unknown> = {}): Record<string
 		bytesCopied: 1_900_000_000,
 		activeLocation: ACTIVE_ROOT,
 		pendingLocation: null,
+		publishedLocation: null,
 		pendingChoiceRefusal: null,
 		leftBehindBackups: [],
 		restartRequired: false,
@@ -115,6 +117,7 @@ function runningStatus(phase: string, filesDone = 0, filesTotal: number | null =
 		bytesTotal: filesTotal === null ? null : 200,
 		activeLocation: ACTIVE_ROOT,
 		pendingLocation: null,
+		publishedLocation: null,
 		restartRequired: false,
 	};
 }
@@ -356,13 +359,14 @@ describe("DataFolderPortableFlow", () => {
 		);
 	});
 
-	it("a restored done screen without publishedLocation draws no open-copy button", async () => {
+	it("a restored done screen whose publishedLocation is null draws no open-copy button", async () => {
 		sessionStorage.setItem("vt-data-directory-portable-operation", JSON.stringify({ operationId: "op-portable-10", target: TARGET }));
 		statusRoute = () => jsonResponse(completedStatus());
 		const view = render(<DataFolderPortableFlow request={null} onRequestConsumed={() => {}} />);
 		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_portable_done_title"));
-		// The field is DS-12.5's to send — while it is absent the path is
-		// unknown and there is nothing to open; the Close remains.
+		// The server always sends the field (DS-12.5); a null says nothing was
+		// published — the path is unknown and there is nothing to open; the
+		// Close remains.
 		expect(view.getByText("close")).toBeTruthy();
 		expect(view.baseElement.textContent).not.toContain("settings_data_portable_open_copy");
 		expect(calls.some((call) => call.input === "/api/fs/open-path")).toBe(false);
