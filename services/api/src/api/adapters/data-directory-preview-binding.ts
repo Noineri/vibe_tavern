@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DataDirectoryInspectAction } from "@vibe-tavern/api-contracts";
+import type { DataDirectoryInspectAction, DataDirectoryLeftBehindBackup } from "@vibe-tavern/api-contracts";
 import type { InspectedTargetFacts } from "../../domain/data-directory/target-inspection.js";
 
 /**
@@ -20,15 +20,43 @@ import type { InspectedTargetFacts } from "../../domain/data-directory/target-in
  * a TTL. The ids are randomUUID() — unguessable, never a path or a count.
  */
 
-/** What one preview id binds: the action it was minted for and the
- *  inspected target's baseline facts, copied AT MINT — the binding keeps
- *  what was inspected, immune to later mutations of the caller's object. */
+/**
+ * What the preview showed BESIDE the target's baseline facts — the answer
+ * facts the confirmation then carries into the operation: the portable
+ * clone's left-behind rows (the owner's decision of 2026-12-27 — the copy
+ * proceeds without the backups the inventory cannot vouch for, and the
+ * completed status names the same rows the user confirmed) and its
+ * confirmed byte halves (the progress status' {bytes} total, the same
+ * numbers the preview stated). The move and connect previews carry none:
+ * a move takes every backup, a connect copies nothing.
+ */
+export interface DataDirectoryPreviewPayload {
+	readonly leftBehindBackups?: readonly DataDirectoryLeftBehindBackup[];
+	readonly programBytes?: number;
+	readonly dataBytes?: number;
+}
+
+/** What one preview id binds: the action it was minted for, the inspected
+ *  target's baseline facts and the preview's own answer facts — all copied
+ *  AT MINT, immune to later mutations of the caller's objects. */
 export interface DataDirectoryPreviewBinding {
 	readonly action: DataDirectoryInspectAction;
 	readonly facts: InspectedTargetFacts;
+	readonly payload: DataDirectoryPreviewPayload;
 }
 
 const bindings = new Map<string, DataDirectoryPreviewBinding>();
+
+/** Copy the payload — a binding is a record of the past preview, so the
+ *  caller's arrays are copied row by row and the numbers taken as they
+ *  stood. */
+function copyPayload(payload: DataDirectoryPreviewPayload): DataDirectoryPreviewPayload {
+	return {
+		leftBehindBackups: payload.leftBehindBackups?.map((row) => ({ path: row.path, reason: row.reason })),
+		programBytes: payload.programBytes,
+		dataBytes: payload.dataBytes,
+	};
+}
 
 /** Copy the baseline facts — a binding is a record of the past inspection,
  *  so the caller's object and its dbStamp are copied field by field. */
@@ -50,14 +78,14 @@ function copyFacts(facts: InspectedTargetFacts): InspectedTargetFacts {
 	};
 }
 
-/** Mint the opaque preview id for one inspected target: binds the action
- *  and the baseline facts server-side and returns the id the inspect
- *  answer carries. The previous bindings stay — a user may inspect two
- *  candidates before confirming one, and each confirm resolves through
- *  its own id. */
-export function mintPreviewBinding(action: DataDirectoryInspectAction, facts: InspectedTargetFacts): string {
+/** Mint the opaque preview id for one inspected target: binds the action,
+ *  the baseline facts and the preview's answer facts server-side and
+ *  returns the id the inspect answer carries. The previous bindings stay —
+ *  a user may inspect two candidates before confirming one, and each
+ *  confirm resolves through its own id. */
+export function mintPreviewBinding(action: DataDirectoryInspectAction, facts: InspectedTargetFacts, payload: DataDirectoryPreviewPayload = {}): string {
 	const previewId = randomUUID();
-	bindings.set(previewId, { action, facts: copyFacts(facts) });
+	bindings.set(previewId, { action, facts: copyFacts(facts), payload: copyPayload(payload) });
 	return previewId;
 }
 

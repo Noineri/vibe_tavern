@@ -137,8 +137,15 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
      *  the shipped manifest is missing, unreadable or malformed (windows-
      *  payload-manifest.ts's three reasons, carried verbatim as the `reason`
      *  fact: to the user they are one cause with one next step — owner,
-     *  2026-12-27). A portable copy cannot be built from an unverified
-     *  program, so this refuses the portable preview; the composition's
+     *  2026-12-27), or fails its structural verification at operation time
+     *  (windows-payload-inventory.ts's partial_payload,
+     *  mixed_version_payload, unreadable_drizzle_journal — the DS-12 wiring
+     *  carries them through the composition's `source_program_refused`
+     *  under this same code, each naming its own cause per the one-to-one
+     *  ruling; station: no sentences for the three structural reasons yet —
+     *  the supervisor puts them to the owner with the manifest family's).
+     *  A portable copy cannot be built from an unverified program, so this
+     *  refuses the portable preview; the composition's
      *  `source_program_refused` at operation time maps to the same code, so
      *  the failure screen reads the same sentence. Station: no sentence yet —
      *  the owner's two sentences land in ui-texts.json before the interface
@@ -147,7 +154,14 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
     z
       .object({
         code: z.literal("program_unverified"),
-        reason: z.enum(["payload_manifest_missing", "payload_manifest_unreadable", "payload_manifest_malformed"]),
+        reason: z.enum([
+          "payload_manifest_missing",
+          "payload_manifest_unreadable",
+          "payload_manifest_malformed",
+          "partial_payload",
+          "mixed_version_payload",
+          "unreadable_drizzle_journal",
+        ]),
       })
       .strict(),
 

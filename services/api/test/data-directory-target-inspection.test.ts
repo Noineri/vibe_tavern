@@ -1,7 +1,11 @@
 /**
  * DS-5_inspect — the target inspection through the REAL filesystem
- * (`domain/data-directory/target-inspection.ts`), over disposable roots:
- * every row of the plan's self-check — existing WAL, incompatible DB,
+ * (`domain/data-directory/target-inspection.ts`), over disposable roots.
+ * forks: 2 — data-directory-inspect-mapping.test.ts and
+ * data-directory-operations.test.ts reuse this file's world pattern
+ * (mkdtemp `vt-` roots, real template-backed libraries held open, the
+ * injected journal seam) under their own fixture names.
+ * Every row of the plan's self-check lives here — existing WAL, incompatible DB,
  * foreign folder, alias, nesting and busy library — plus the plan's own
  * families: the empty destination (existing and not yet created), the
  * sanctioned adjacent data/ root (empty and occupied), the unavailable

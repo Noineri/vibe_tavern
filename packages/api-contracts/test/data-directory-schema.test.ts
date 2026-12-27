@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { z } from "zod";
 
 import {
 	DATA_DIRECTORY_INSPECT_ACTIONS,
@@ -24,6 +25,14 @@ import {
 	type DataDirectoryRecoveryStatus,
 	type DataDirectoryRefusal,
 } from "../src/index.js";
+
+// The parse-then-compare literals below carry the schemas' own output types:
+// the answers with array facts (leftBehindBackups) must match the parsed
+// shape mutably — bun-types' toEqual assigns the expected against the
+// received type — and the annotation doubles as the compile-time pin (a
+// reason string outside the enum fails here before the runtime check).
+type InspectAnswer = z.infer<typeof dataDirectoryInspectAnswerSchema>;
+type OperationStatusAnswer = z.infer<typeof dataDirectoryOperationStatusAnswerSchema>;
 
 // DS-11 part 1 (DATA_DIRECTORY_SWITCH_PLAN wave 4): the capability, inspect
 // and confirm contracts. The self-check's three cases live here at the wire
@@ -175,7 +184,7 @@ describe("inspect answer schema", () => {
 	});
 
 	test("parses the portable arm: program and data bytes with a null free probe", () => {
-		const answer = {
+		const answer: InspectAnswer = {
 			status: "inspected",
 			action: "portable",
 			previewId: "preview-3",
@@ -186,7 +195,7 @@ describe("inspect answer schema", () => {
 			requiredBytes: 260_000_000,
 			freeBytes: null,
 			leftBehindBackups: [{ path: "backups/notes.txt", reason: "unrecognized_backup_file" }],
-		} as const;
+		};
 		expect(dataDirectoryInspectAnswerSchema.parse(answer)).toEqual(answer);
 	});
 
@@ -380,7 +389,7 @@ describe("operation status answer schema", () => {
 	});
 
 	test("parses completed both ways — the staged switch (restart required) and the portable assembly (none)", () => {
-		const completedMove = {
+		const completedMove: OperationStatusAnswer = {
 			status: "completed",
 			action: "move",
 			filesCopied: 214,
@@ -390,8 +399,8 @@ describe("operation status answer schema", () => {
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
-		} as const;
-		const completedPortable = {
+		};
+		const completedPortable: OperationStatusAnswer = {
 			status: "completed",
 			action: "portable",
 			filesCopied: 900,
@@ -401,13 +410,13 @@ describe("operation status answer schema", () => {
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [{ path: "backups/notes.txt", reason: "unrecognized_backup_file" }],
 			restartRequired: false,
-		} as const;
+		};
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedMove)).toEqual(completedMove);
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedPortable)).toEqual(completedPortable);
 	});
 
 	test("a completed move whose staged choice was refused carries the named refusal", () => {
-		const answer = {
+		const answer: OperationStatusAnswer = {
 			status: "completed",
 			action: "move",
 			filesCopied: 214,
@@ -417,7 +426,7 @@ describe("operation status answer schema", () => {
 			pendingChoiceRefusal: { code: "target_occupied" },
 			leftBehindBackups: [],
 			restartRequired: false,
-		} as const;
+		};
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(answer)).toEqual(answer);
 	});
 
@@ -581,7 +590,18 @@ describe("recovery action request and answer", () => {
 
 describe("the owner's 2026-12-27 additions", () => {
 	test("program_unverified parses with each manifest reason and refuses a path or an unknown reason", () => {
-		for (const reason of ["payload_manifest_missing", "payload_manifest_unreadable", "payload_manifest_malformed"] as const) {
+		// The manifest's three and the structural three (windows-payload-
+		// inventory.ts, riding the composition's source_program_refused
+		// through the same code with the DS-12 wiring) — each parses under
+		// its own name; a foreign reason or a stray path key is refused.
+		for (const reason of [
+			"payload_manifest_missing",
+			"payload_manifest_unreadable",
+			"payload_manifest_malformed",
+			"partial_payload",
+			"mixed_version_payload",
+			"unreadable_drizzle_journal",
+		] as const) {
 			const refusal = { code: "program_unverified", reason } as const;
 			expect(dataDirectoryRefusalSchema.parse(refusal)).toEqual(refusal);
 		}
@@ -603,14 +623,14 @@ describe("the owner's 2026-12-27 additions", () => {
 			freeBytes: 1_000_000,
 		} as const;
 		expect(dataDirectoryInspectAnswerSchema.parse({ ...base, leftBehindBackups: [] })).toEqual({ ...base, leftBehindBackups: [] });
-		const withRows = {
+		const withRows: InspectAnswer = {
 			...base,
 			leftBehindBackups: [
 				{ path: "backups/notes.txt", reason: "unrecognized_backup_file" },
 				{ path: "backups/legacy.zip", reason: "unverifiable_backup_archive" },
 				{ path: "backups/carried.vtbackup", reason: "backup_archive_access_material" },
 			],
-		} as const;
+		};
 		expect(dataDirectoryInspectAnswerSchema.parse(withRows)).toEqual(withRows);
 		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...base, leftBehindBackups: [{ path: "backups/x", reason: "unmappable_path" }] }).success).toBe(false);
 		expect(dataDirectoryInspectAnswerSchema.safeParse({ ...base, leftBehindBackups: [{ reason: "unrecognized_backup_file" }] }).success).toBe(false);
@@ -645,7 +665,7 @@ describe("the owner's 2026-12-27 additions", () => {
 	});
 
 	test("the completed operation arm carries what actually stayed — the array is required, empty for a move", () => {
-		const completedMove = {
+		const completedMove: OperationStatusAnswer = {
 			status: "completed",
 			action: "move",
 			filesCopied: 1,
@@ -655,7 +675,7 @@ describe("the owner's 2026-12-27 additions", () => {
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
-		} as const;
+		};
 		const badMove = { ...completedMove, leftBehindBackups: undefined };
 		expect(dataDirectoryOperationStatusAnswerSchema.safeParse(badMove).success).toBe(false);
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedMove)).toEqual(completedMove);

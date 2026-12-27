@@ -86,6 +86,26 @@ describe("data-directory preview binding", () => {
 		expect(consumePreviewBinding("never-minted").status).toBe("unknown");
 	});
 
+	it("the payload rides the binding copied — the confirmed rows and byte halves, immune to later mutations", () => {
+		const rows = [{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" as const }];
+		const previewId = mintPreviewBinding("portable", facts(), {
+			leftBehindBackups: rows,
+			programBytes: 1_000,
+			dataBytes: 70,
+		});
+		rows.length = 0;
+		const consumed = consumePreviewBinding(previewId);
+		if (consumed.status !== "consumed") throw new Error("expected consumed");
+		expect(consumed.binding.payload.leftBehindBackups).toEqual([{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" }]);
+		expect(consumed.binding.payload.programBytes).toBe(1_000);
+		expect(consumed.binding.payload.dataBytes).toBe(70);
+		// A preview without an answer payload binds the empty one — the
+		// move and connect previews carry none.
+		const plain = consumePreviewBinding(mintPreviewBinding("move", facts()));
+		if (plain.status !== "consumed") throw new Error("expected consumed");
+		expect(plain.binding.payload.leftBehindBackups).toBeUndefined();
+	});
+
 	it("two candidates' previews coexist and each confirm resolves through its own id", () => {
 		const moveId = mintPreviewBinding("move", facts({ real: "D:\\one", topLevelEntryCount: 1 }));
 		const portableId = mintPreviewBinding("portable", facts({ real: "E:\\two", topLevelEntryCount: 2 }));

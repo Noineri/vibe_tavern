@@ -14,7 +14,7 @@ import {
 	type CopyLeftBehindBackup,
 } from "../../domain/data-directory/copy-inventory.js";
 import type { LibraryDbPreview, WriteInspectionCopy } from "../../domain/data-directory/library-db-preview.js";
-import { inspectTarget, type InspectedTargetFacts, type TargetInspection } from "../../domain/data-directory/target-inspection.js";
+import { inspectTarget, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "../../domain/data-directory/target-inspection.js";
 import { readWindowsPayloadManifest } from "../../domain/data-directory/windows-payload-manifest.js";
 import { mintPreviewBinding } from "./data-directory-preview-binding.js";
 
@@ -171,8 +171,10 @@ function refusalOfInventory(inventory: CopyInventoryRefusal, action: DataDirecto
  *  family as the operation's own space refusal. `insufficient_space`
  *  answers `disk_full` with null facts (the probe itself was refused);
  *  `storage_failure` (the access-errno family) answers `access`. Any
- *  other throw is not ours to name — it rethrows. */
-function refusalOfStorageThrow(error: unknown): DataDirectoryRefusal | null {
+ *  other throw is not ours to name — it rethrows. Exported for the
+ *  confirm's recheck (data-directory-operations.ts), which runs the same
+ *  inspection inputs and owes the same mapping. */
+export function inspectionStorageRefusal(error: unknown): DataDirectoryRefusal | null {
 	if (!(error instanceof DomainError) || error.kind !== "Storage") return null;
 	const reason = error.details?.reason;
 	if (reason === "insufficient_space") {
@@ -191,6 +193,23 @@ function wireLeftBehind(rows: readonly CopyLeftBehindBackup[]): { path: string; 
 	return rows.map((row) => ({ path: row.path, reason: row.reason }));
 }
 
+/** The inspection inputs the preview runs with — the ONE composition of
+ *  the deps and a target spelling, reused verbatim for the dedicated
+ *  subfolder's own inspection and by the confirm's recheck
+ *  (data-directory-operations.ts). */
+export function inspectionInputs(deps: DataDirectoryInspectDeps, target: string): TargetInspectionInput {
+	return {
+		target,
+		activeRoot: deps.activeRoot,
+		inUseRoots: deps.inUseRoots,
+		programDir: deps.programDir,
+		inspectionScratchDir: deps.inspectionScratchDir,
+		readRunningMigrationJournal: deps.readRunningMigrationJournal,
+		statFree: deps.statFree,
+		writeInspectionCopy: deps.writeInspectionCopy,
+	};
+}
+
 /**
  * Inspect a candidate target for the named action — the wire answer over
  * the domain's compositions. Never mutates the target (the inspection
@@ -200,23 +219,14 @@ function wireLeftBehind(rows: readonly CopyLeftBehindBackup[]): { path: string; 
 export async function inspectDataDirectoryTarget(request: DataDirectoryInspectRequest, deps: DataDirectoryInspectDeps): Promise<DataDirectoryInspectAnswer> {
 	let inspection: TargetInspection;
 	try {
-		inspection = await inspectTarget({
-			target: request.path,
-			activeRoot: deps.activeRoot,
-			inUseRoots: deps.inUseRoots,
-			programDir: deps.programDir,
-			inspectionScratchDir: deps.inspectionScratchDir,
-			readRunningMigrationJournal: deps.readRunningMigrationJournal,
-			statFree: deps.statFree,
-			writeInspectionCopy: deps.writeInspectionCopy,
-		});
+		inspection = await inspectTarget(inspectionInputs(deps, request.path));
 	} catch (error) {
-		const refusal = refusalOfStorageThrow(error);
-		if (refusal !== null) {
-			return { status: "refused", action: request.action, refusal };
+			const refusal = inspectionStorageRefusal(error);
+			if (refusal !== null) {
+				return { status: "refused", action: request.action, refusal };
+			}
+			throw error;
 		}
-		throw error;
-	}
 
 	if (inspection.kind === "unavailable") {
 		return { status: "refused", action: request.action, refusal: { code: "folder_unavailable", path: inspection.spelled } };
@@ -250,10 +260,26 @@ export async function inspectDataDirectoryTarget(request: DataDirectoryInspectRe
 		if (inventory.kind === "refused") {
 			return { status: "refused", action: "move", refusal: refusalOfInventory(inventory, "move") };
 		}
+		// The binding binds the copy's ACTUAL destination: for the dedicated
+		// subfolder that is the subfolder's own inspected facts (a creatable
+		// empty tail — what the operation's publication recheck demands and
+		// compares), never the parent's. Any other answer from that fresh
+		// inspection is a wiring bug, thrown loudly.
+		let bindingFacts = inspection.target;
+		if (inspection.kind === "unrelated-contents") {
+			const destinationInspection = await inspectTarget(inspectionInputs(deps, destination));
+			if (destinationInspection.kind !== "empty") {
+				throw validation("the move preview's dedicated subfolder did not inspect as a creatable empty destination", {
+					reason: "dedicated_subfolder_not_empty",
+					kind: destinationInspection.kind,
+				});
+			}
+			bindingFacts = destinationInspection.target;
+		}
 		return {
 			status: "inspected",
 			action: "move",
-			previewId: mintPreviewBinding("move", inspection.target),
+			previewId: mintPreviewBinding("move", bindingFacts),
 			source: deps.activeRoot,
 			target: wireTarget(inspection.target),
 			kind: inspection.kind,
@@ -305,16 +331,21 @@ export async function inspectDataDirectoryTarget(request: DataDirectoryInspectRe
 	if (inventory.kind === "refused") {
 		return { status: "refused", action: "portable", refusal: refusalOfInventory(inventory, "portable") };
 	}
+	const leftBehind = wireLeftBehind(inventory.leftBehindBackups);
 	return {
 		status: "inspected",
 		action: "portable",
-		previewId: mintPreviewBinding("portable", inspection.target),
+		previewId: mintPreviewBinding("portable", inspection.target, {
+			leftBehindBackups: leftBehind,
+			programBytes: manifest.inventory.totalBytes,
+			dataBytes: inventory.includedBytes,
+		}),
 		target: wireTarget(inspection.target),
 		kind: inspection.kind,
 		programBytes: manifest.inventory.totalBytes,
 		dataBytes: inventory.includedBytes,
 		requiredBytes: inventory.neededBytes,
 		freeBytes: inventory.freeBytes,
-		leftBehindBackups: wireLeftBehind(inventory.leftBehindBackups),
+		leftBehindBackups: leftBehind,
 	};
 }
