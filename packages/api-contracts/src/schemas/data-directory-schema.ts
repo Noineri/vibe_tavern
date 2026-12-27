@@ -118,10 +118,10 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
      *  corrupt_db | not_vt_database). */
     z.object({ code: z.literal("damaged_data"), path: z.string().min(1) }).strict(),
     /** the library's schema is NEWER than this build (library-db-preview.ts:
-     *  schema_newer). `version` fills the sentence's {version} — null
-     *  today: no library surface writes an app version (the stamp carries a
-     *  token only; backup archives carry their own manifest). Station: the
-     *  fact's producer is unset. */
+     *  schema_newer). `version` fills the sentence's {version} — the library
+     *  stamp's appVersion (DS-3b, the version of the Vibe Tavern that last
+     *  wrote the library), null where the stamp names none (a pre-DS-3b
+     *  stamp, or a newer FORMAT version this build never interprets). */
     z
       .object({ code: z.literal("newer_version"), path: z.string().min(1), version: z.string().min(1).nullable() })
       .strict(),
@@ -345,11 +345,12 @@ export const dataDirectoryInspectedTargetSchema = z
 export type DataDirectoryInspectedTarget = z.infer<typeof dataDirectoryInspectedTargetSchema>;
 
 /** A recognized library's facts (library-db-preview.ts's ok row) — counts
- *  and stamps, never contents. `version` is the sentence's {version} fact;
- *  null today (see the newer_version refusal's doc). `schemaOlder` is the
- *  older-note fact (settings_data_open_older_note — an upgrade note, not a
- *  refusal). `libraryToken` is the library's identity when it carries a
- *  stamp; inspecting never writes one. */
+ *  and stamps, never contents. `version` is the sentence's {version} fact —
+ *  the library stamp's appVersion (DS-3b), null where the stamp names none
+ *  (see the newer_version refusal's doc). `schemaOlder` is the older-note
+ *  fact (settings_data_open_older_note — an upgrade note, not a refusal).
+ *  `libraryToken` is the library's identity when it carries a stamp;
+ *  inspecting never writes one. */
 export const dataDirectoryLibraryFactsSchema = z
   .object({
     chatCount: z.number().int().nonnegative(),

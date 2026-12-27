@@ -127,26 +127,32 @@ export function refusalOfUnsafe(inspection: Extract<TargetInspection, { kind: "u
 
 /** The library's rejected database, one to one: corrupt_db and
  *  not_vt_database are one wire cause (damaged_data); schema_newer is
- *  `newer_version` with `version: null` today — no library surface writes
- *  an app version (the contract's own doc: the fact's producer is unset). */
+ *  `newer_version` carrying the library stamp's app version (DS-3b) —
+ *  null where the stamp names none (a pre-DS-3b stamp, or a newer FORMAT
+ *  version this build never interprets). */
 /** Exported beside refusalOfUnsafe for the same consumer: the recovery
  *  surface's first-use copy maps a rejected destination database through
  *  this ONE mapping, never a second spelling. */
-export function refusalOfDbRejection(targetReal: string, reason: Extract<LibraryDbPreview, { status: "rejected" }>["reason"]): DataDirectoryRefusal {
+export function refusalOfDbRejection(targetReal: string, reason: Extract<LibraryDbPreview, { status: "rejected" }>["reason"], version: string | null): DataDirectoryRefusal {
 	if (reason === "schema_newer") {
-		return { code: "newer_version", path: targetReal, version: null };
+		return { code: "newer_version", path: targetReal, version };
 	}
 	return { code: "damaged_data", path: targetReal };
 }
 
 /** A recognized library's wire facts — counts and stamps, never contents.
- *  `version` is null today (see refusalOfDbRejection). */
-function libraryFactsOf(db: Extract<Extract<TargetInspection, { kind: "vt-library" }>["db"], { status: "ok" }>, libraryToken: string | null): DataDirectoryLibraryFacts {
+ *  `version` is the stamp's app version (DS-3b), null where the stamp
+ *  names none (see refusalOfDbRejection). */
+function libraryFactsOf(
+	db: Extract<Extract<TargetInspection, { kind: "vt-library" }>["db"], { status: "ok" }>,
+	libraryToken: string | null,
+	libraryVersion: string | null,
+): DataDirectoryLibraryFacts {
 	return {
 		chatCount: db.chatCount,
 		characterCount: db.characterCount,
 		lastActivityAt: db.lastActivityAt,
-		version: null,
+		version: libraryVersion,
 		schemaOlder: db.schemaOlder,
 		libraryToken,
 	};
@@ -247,9 +253,9 @@ export async function inspectDataDirectoryTarget(request: DataDirectoryInspectRe
 	let library: DataDirectoryLibraryFacts | null = null;
 	if (inspection.kind === "vt-library") {
 		if (inspection.db.status === "rejected") {
-			return { status: "refused", action: request.action, refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason) };
+			return { status: "refused", action: request.action, refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason, inspection.libraryVersion) };
 		}
-		library = libraryFactsOf(inspection.db, inspection.libraryToken);
+		library = libraryFactsOf(inspection.db, inspection.libraryToken, inspection.libraryVersion);
 	}
 
 	if (request.action === "move") {

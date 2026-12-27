@@ -155,6 +155,10 @@ export type TargetInspection =
 			/** The library's own stamp token, read as a fact — absent until
 			 *  an install confirms the library; inspecting never writes one. */
 			readonly libraryToken: string | null;
+			/** The stamp's app version (DS-3b) — the version of the Vibe
+			 *  Tavern that last wrote the library; null where the stamp is
+			 *  absent or predates the field. */
+			readonly libraryVersion: string | null;
 			readonly sanctionedAdjacentRoot: boolean;
 	  }
 	| {
@@ -391,11 +395,15 @@ export async function inspectTarget(input: TargetInspectionInput): Promise<Targe
 			statFree: input.statFree,
 			writeInspectionCopy: input.writeInspectionCopy,
 		});
+		// The stamp is read ONCE and carried whole — the token and (DS-3b)
+		// the app version the wire facts and the newer-version refusal share.
+		const stamp = await readLibraryStamp(realTarget);
 		return {
 			kind: "vt-library",
 			target: factsOf(entries.length, dbStamp),
 			db,
-			libraryToken: (await readLibraryStamp(realTarget))?.libraryToken ?? null,
+			libraryToken: stamp?.libraryToken ?? null,
+			libraryVersion: stamp?.appVersion ?? null,
 			sanctionedAdjacentRoot,
 		};
 	}

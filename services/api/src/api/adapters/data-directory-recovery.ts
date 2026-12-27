@@ -190,7 +190,9 @@ async function legacyLibraryFacts(legacyDataDir: string, deps: DataDirectoryReco
 			chatCount: preview.chatCount,
 			characterCount: preview.characterCount,
 			lastActivityAt: preview.lastActivityAt,
-			version: null,
+			// The stamp's app version (DS-3b) — the same fact the Data-block
+			// previews carry; null where the stamp names none.
+			version: stamp?.appVersion ?? null,
 			schemaOlder: preview.schemaOlder,
 			libraryToken: stamp?.libraryToken ?? null,
 		};
@@ -550,7 +552,7 @@ async function runCopyHere(named: Extract<ReturnType<typeof namedState>, { state
 		return { status: "refused", refusal: refusalOfUnsafe(inspection) };
 	}
 	if (inspection.kind === "vt-library" && inspection.db.status === "rejected") {
-		return { status: "refused", refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason) };
+		return { status: "refused", refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason, inspection.libraryVersion) };
 	}
 	const destinationReal: InspectedTargetFacts = inspection.target;
 	const inventory = await buildCopyInventory({

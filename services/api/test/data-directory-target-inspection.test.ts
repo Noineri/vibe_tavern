@@ -240,15 +240,27 @@ describe("inspectTarget — an existing VT library", () => {
 		db.$client.close();
 	});
 
-	it("answers the library's own stamp token as its identity fact", async () => {
+	it("answers the library's own stamp token and app version as its identity facts", async () => {
 		const world = await freshWorld();
 		const target = join(world.root, "stamped-library");
 		await mkdir(target);
 		const { db } = await plantLibrary(target);
+		// A pre-DS-3b stamp (no field): the token rides, the version is null.
 		await writeLibraryStamp(target, "3f3b3b3b-1c1c-4d4d-9e9e-7a7a7a7a7a7a");
+		const legacy = await inspectTarget(inputFor(world, target));
+		expect(legacy.kind).toBe("vt-library");
+		if (legacy.kind === "vt-library") {
+			expect(legacy.libraryToken).toBe("3f3b3b3b-1c1c-4d4d-9e9e-7a7a7a7a7a7a");
+			expect(legacy.libraryVersion).toBeNull();
+		}
+		// A stamp this build wrote: the version fact is the stamp's own.
+		await writeLibraryStamp(target, "3f3b3b3b-1c1c-4d4d-9e9e-7a7a7a7a7a7a", "9.9.9-test");
 		const answer = await inspectTarget(inputFor(world, target));
 		expect(answer.kind).toBe("vt-library");
-		if (answer.kind === "vt-library") expect(answer.libraryToken).toBe("3f3b3b3b-1c1c-4d4d-9e9e-7a7a7a7a7a7a");
+		if (answer.kind === "vt-library") {
+			expect(answer.libraryToken).toBe("3f3b3b3b-1c1c-4d4d-9e9e-7a7a7a7a7a7a");
+			expect(answer.libraryVersion).toBe("9.9.9-test");
+		}
 		db.$client.close();
 	});
 
