@@ -10,10 +10,11 @@
  *   - while the status request is in flight the hook is in the checking
  *     phase — the generic error must not flash first.
  * DS-14 adds the pre-store probe beside it: a recovery answer also asks the
- * data-directory recovery status, and only its `first_use` arm replaces the
- * recovery state (the location states keep riding the recovery screen until
- * part 2's screens land; a null — no slice mounted, an untrustable body —
- * keeps it too).
+ * data-directory recovery status, and a parsed named state replaces the
+ * recovery state — the `first_use` arm the first-use screen's state (part
+ * 1), the five location/settings arms the named location screen's state
+ * (part 2); a null — no slice mounted, an untrustable body — keeps the
+ * recovery state.
  * The failure is driven at the network seam (globalThis.fetch, restored
  * after each test and after the file); every other layer runs real.
  */
@@ -177,8 +178,7 @@ const VALID_FIRST_USE_STATUS = {
 };
 
 /** The location_missing arm — a named state that is NOT the first-use
- *  choice; the recovery arm keeps it (the recovery screen rides until
- *  DS-14 part 2's screens land). */
+ *  choice; the location arm carries it (part 2's named screen). */
 const LOCATION_MISSING_STATUS = {
 	state: "location_missing",
 	dataDir: "D:\\VT",
@@ -206,7 +206,7 @@ describe("useVibeTavernApp recovery mode", () => {
 		expect(view.getByTestId("error").textContent).toBe("");
 	});
 
-	test("a named location state keeps the recovery arm — only the first-use choice replaces it (part 2 owns its screens)", async () => {
+	test("a named location state exposes the location arm — its named screen replaces the recovery screen (part 2)", async () => {
 		installFetch([
 			...COMPANION_HANDLERS,
 			{ match: (url) => url.includes("/api/recovery/status"), respond: () => jsonResponse(VALID_STATUS, 200) },
@@ -217,7 +217,8 @@ describe("useVibeTavernApp recovery mode", () => {
 		]);
 
 		const view = render(<Probe />);
-		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("recovery"));
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("location"));
+		expect(view.getByTestId("loading").textContent).toBe("false");
 		expect(view.getByTestId("error").textContent).toBe("");
 	});
 

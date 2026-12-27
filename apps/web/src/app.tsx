@@ -9,6 +9,7 @@ import { RecoveryRestoreDialog } from "./components/layout/RecoveryRestoreDialog
 import { RecoveryStartAnywayDialog } from "./components/layout/RecoveryStartAnywayDialog.js";
 import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
 import { FirstUseScreen } from "./components/layout/FirstUseScreen.js";
+import { DataLocationRecoveryScreen } from "./components/layout/DataLocationRecoveryScreen.js";
 import { TooltipProvider } from "./components/shared/Tooltip.js";
 import { Logo } from "./components/shared/Logo.js";
 import { useSessionStore } from "./stores/session-store.js";
@@ -63,12 +64,23 @@ export function App() {
   // dialog (rendered here, always mounted — it draws nothing while closed).
   // DS-14: the fresh ZIP's first-use choice — the boot's named first_use
   // state replaces the generic screen (the machine never makes the choice by
-  // itself); the choice runs through the pre-store recovery seam.
+  // itself); the choice runs through the pre-store recovery seam. Part 2:
+  // the five location/settings arms have their own named screen beside it —
+  // the steps' agreed actions run through the same seam (the two-step ones
+  // sending their confirmation from the screen's own dialog).
   if (recoveryState.kind === "first-use") {
     return (
       <FirstUseScreen
         status={recoveryState.status}
         onChoose={(action) => runDataDirectoryRecoveryAction({ action, confirm: false })}
+      />
+    );
+  }
+  if (recoveryState.kind === "location") {
+    return (
+      <DataLocationRecoveryScreen
+        status={recoveryState.status}
+        onAction={(request) => runDataDirectoryRecoveryAction(request)}
       />
     );
   }

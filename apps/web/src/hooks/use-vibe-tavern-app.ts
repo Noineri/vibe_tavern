@@ -3,7 +3,7 @@ import * as buildConfig from "../build-config.js";
 import { PROVIDER_PROFILE_GENERATION_DEFAULTS as D, PROVIDER_TYPE } from "@vibe-tavern/domain";
 import type { RecoveryStatusResponse } from "@vibe-tavern/api";
 import { fetchRecoveryStatus } from "../api/recovery-api.js";
-import { fetchDataDirectoryRecoveryStatus, type FirstUseRecoveryStatus } from "../api/data-directory-recovery-api.js";
+import { fetchDataDirectoryRecoveryStatus, type FirstUseRecoveryStatus, type LocationRecoveryStatus } from "../api/data-directory-recovery-api.js";
 import { getT } from "../i18n/locale-helpers.js";
 import type { ConnectionState } from "../components/layout/app-shell-types.js";
 import { normalizeOpenAiCompatibleBaseUrl } from "../openai-compatible.js";
@@ -68,6 +68,7 @@ export type RecoveryState =
 	| { readonly kind: "checking" }
 	| { readonly kind: "recovery"; readonly status: RecoveryStatusResponse }
 	| { readonly kind: "first-use"; readonly status: FirstUseRecoveryStatus }
+	| { readonly kind: "location"; readonly status: LocationRecoveryStatus }
 	| { readonly kind: "remote" };
 
 /**
@@ -130,8 +131,17 @@ export function useVibeTavernApp() {
         // answer this build cannot trust) keeps the old screen exactly as
         // before.
         const named = await fetchDataDirectoryRecoveryStatus();
-        if (named?.state === "first_use") {
-          setRecoveryState({ kind: "first-use", status: named });
+        if (named !== null) {
+          // The named states have their own screens (DS-14): the first-use
+          // choice its own, the five location/settings arms the named
+          // screen of part 2. A null (no slice mounted — a start that
+          // failed rather than refused, or an answer this build cannot
+          // trust) keeps the old recovery screen exactly as before.
+          if (named.state === "first_use") {
+            setRecoveryState({ kind: "first-use", status: named });
+          } else {
+            setRecoveryState({ kind: "location", status: named });
+          }
           return;
         }
         setRecoveryState({ kind: "recovery", status: status.status });
