@@ -169,8 +169,11 @@ export function locationSettingsDirName(platform: string): string {
  *  directory would be the silent replacement this plan forbids. DS-4 hands
  *  the policy the raw environment values — an environment value is never a
  *  path just because it is set, so the blankness verdict is made here, once,
- *  for both overrides. */
-function overrideOrUndefined(value: string | undefined): string | undefined {
+ *  for both overrides. Exported since DS-12: the override-provenance
+ *  detector (override-provenance.ts) answers about the SAME variable and
+ *  reads the SAME verdict — a blank override has no provenance, never a
+ *  "launcher" answer about a path that does not exist. */
+export function overrideOrUndefined(value: string | undefined): string | undefined {
 	return value !== undefined && value.trim() === "" ? undefined : value;
 }
 
