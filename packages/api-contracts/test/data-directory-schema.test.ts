@@ -418,6 +418,43 @@ describe("operation status answer schema", () => {
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedPortable)).toEqual(completedPortable);
 	});
 
+	test("publishedLocation is optional on the running and completed arms until DS-12.5 sends it", () => {
+		// Absent — every answer the server sends today: the field is not
+		// required, so today's answers keep parsing (the supervisor's ruling).
+		const completedWithout: OperationStatusAnswer = {
+			status: "completed",
+			action: "portable",
+			filesCopied: 900,
+			bytesCopied: 400_000_000,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			pendingChoiceRefusal: null,
+			leftBehindBackups: [],
+			restartRequired: false,
+		};
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedWithout)).toEqual(completedWithout);
+		// Present — the published package folder the done screen opens (a
+		// null rides the same way: the state carries no folder to open).
+		const completedWith = { ...completedWithout, publishedLocation: `${DRIVE}/vt-copy` };
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedWith)).toEqual(completedWith);
+		const completedNull = { ...completedWithout, publishedLocation: null };
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedNull)).toEqual(completedNull);
+		const runningWith = {
+			status: "running",
+			action: "portable",
+			phase: "verify",
+			filesDone: 1,
+			filesTotal: null,
+			bytesDone: 10,
+			bytesTotal: null,
+			activeLocation: ACTIVE_ROOT,
+			pendingLocation: null,
+			publishedLocation: null,
+			restartRequired: false,
+		} as const;
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(runningWith)).toEqual(runningWith);
+	});
+
 	test("a completed move whose staged choice was refused carries the named refusal", () => {
 		const answer: OperationStatusAnswer = {
 			status: "completed",

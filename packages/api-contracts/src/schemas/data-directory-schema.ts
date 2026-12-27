@@ -584,7 +584,11 @@ export const dataDirectoryOperationPhaseSchema = z.enum(DATA_DIRECTORY_OPERATION
  *   that state's own line). `leftBehindBackups` is what actually stayed
  *   behind (the owner's decision of 2026-12-27): the backups the portable
  *   copy carried out without, empty for a move — a move carries every
- *   backup.
+ *   backup. `publishedLocation` — the folder the copy published: a portable
+ *   package folder, or a new library folder after a move; null in every
+ *   other state. Optional only until the server part (DS-12.5) sends it —
+ *   the field is absent from every answer today, and a required one would
+ *   fail every parsed status answer at the gate.
  * - stopped: the cancellation honored (settings_data_move_stopped_* — both
  *   folders unchanged).
  * - failed: the {cause} refusal (the move/portable failed titles' slot)
@@ -607,6 +611,7 @@ export const dataDirectoryOperationStatusAnswerSchema = z.discriminatedUnion("st
       bytesTotal: z.number().int().nonnegative().nullable(),
       activeLocation: z.string().min(1),
       pendingLocation: z.string().min(1).nullable(),
+      publishedLocation: z.string().min(1).nullable().optional(),
       restartRequired: z.boolean(),
     })
     .strict(),
@@ -620,6 +625,7 @@ export const dataDirectoryOperationStatusAnswerSchema = z.discriminatedUnion("st
       pendingLocation: z.string().min(1).nullable(),
       pendingChoiceRefusal: dataDirectoryRefusalSchema.nullable(),
       leftBehindBackups: z.array(dataDirectoryLeftBehindBackupSchema),
+      publishedLocation: z.string().min(1).nullable().optional(),
       restartRequired: z.boolean(),
     })
     .strict(),
