@@ -71,7 +71,7 @@ import {
 } from "../../api/adapters/data-directory-recovery.js";
 import { openNativeFolderDialog } from "../../api/routes/fs.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
-import type { DataDirectoryFacts } from "./boot-resolution.js";
+import { DataRootUnresolvedError, type DataDirectoryFacts } from "./boot-resolution.js";
 import { DataLocationRefusedError } from "./location-refusal.js";
 import { isManagedInstallKind } from "./location-policy.js";
 import { detectOverrideSource } from "./override-provenance.js";
@@ -255,6 +255,14 @@ export interface BootFailureAttemptConfig {
  *
  * - DS-8's typed location refusal → `location-refused`, the code and the
  *   refusal's own facts verbatim;
+ * - DS-14: `DataRootUnresolvedError` — the boot's two answers that carry no
+ *   paths — by its resolution's own kind: `first-use-choice-required` →
+ *   `first-use-choice` (the detected library, the portable default and the
+ *   settings file, the facts the first-use screen renders), a rejected
+ *   record → `settings-rejected` (the damaged/newer family). Both were
+ *   `process.exit(1)` in the entry points before this unit — the entry
+ *   points now serve the recovery app, and the mapping is what keeps the
+ *   machine from ever choosing by itself (first-use.ts's contract);
  * - the startup pass's `StartupRefusedError` by its ONE-WRITER phrases
  *   (startup-data-location.ts's refusals are the only writers of these
  *   openings): "the data location is not available" → `location_missing`,
@@ -270,6 +278,17 @@ export interface BootFailureAttemptConfig {
 function recoveryStateOfBootFailure(error: unknown, attemptConfig: BootFailureAttemptConfig): DataDirectoryRecoveryState | null {
 	if (error instanceof DataLocationRefusedError) {
 		return { kind: "location-refused", code: error.code, dataDir: error.facts.dataDir, settingsFile: error.facts.settingsFile };
+	}
+	if (error instanceof DataRootUnresolvedError) {
+		const resolution = error.resolution;
+		return resolution.kind === "first-use-choice-required"
+			? {
+					kind: "first-use-choice",
+					legacyDataDir: resolution.legacyDataDir,
+					portableDataDir: resolution.portableDataDir,
+					settingsFile: resolution.settingsFile,
+				}
+			: { kind: "settings-rejected", reason: resolution.reason, settingsFile: resolution.settingsFile };
 	}
 	if (error instanceof StartupRefusedError) {
 		const cause =

@@ -96,11 +96,42 @@ async function main() {
 	} catch (err) {
 		// The same refusal contract as standalone-server.ts: a data root the
 		// wiring will not resolve silently (an explicit first-use choice owed,
-		// or a rejected location record) never starts the runtime — the
-		// console carries the facts, the screens arrive with wave 4.
+		// or a rejected location record) never starts the runtime. DS-14: the
+		// refusal serves NAMED through the recovery app (the first-use
+		// choice's screen, the rejected record's repair) instead of a bare
+		// exit, mirroring the typed location refusal below — with the same
+		// creates-nothing rule: no logsDir, no extraDataDirs, and the attempt
+		// dataDir is a first-use choice's DETECTED LIBRARY (the status's
+		// library facts read its database) or the channel default when no
+		// library stands. The boot re-resolution inside throws the same
+		// refusal before its first mkdir, so the attempt touches nothing.
 		if (err instanceof DataRootUnresolvedError) {
 			console.error("[npm] Start refused:", err.message);
-			process.exit(1);
+			const resolution = err.resolution;
+			const attemptDataDir = resolution.kind === "first-use-choice-required" ? resolution.legacyDataDir : refusedBootChannelDefault(PACKAGE_ROOT);
+			await startServerRuntime({
+				mode: "standalone",
+				dataDir: attemptDataDir,
+				assetsDir: join(attemptDataDir, "assets"),
+				staticDir: join(PACKAGE_ROOT, "web"),
+				staticEnabled: await Bun.file(join(PACKAGE_ROOT, "web", "index.html")).exists(),
+				host: process.env.VIBE_TAVERN_HOST ?? "0.0.0.0",
+				port: standaloneListenPort(),
+				extraDataDirs: [],
+				shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
+				missingFrontendMessage:
+					"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
+				resolveBoot,
+				// DS-12: the recovery surface's start_over needs the channel
+				// default; the refused resolution carried no facts carrier, so
+				// the entry point derives it through the ONE policy over the
+				// package root (standalone-paths.ts refusedBootChannelDefault).
+				refusedBootChannelDefault: refusedBootChannelDefault(PACKAGE_ROOT),
+			}).catch((fatal: unknown) => {
+				console.error("[npm] Fatal error:", fatal);
+				process.exit(1);
+			});
+			return;
 		}
 		// DS-8: the typed location refusal serves its NAMED state through the
 		// recovery app — the npm channel's bundle sits in the package root,

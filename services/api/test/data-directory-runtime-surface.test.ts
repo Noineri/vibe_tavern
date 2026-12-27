@@ -27,7 +27,7 @@ import {
 	dataDirectoryRecoverySlice,
 	PRODUCTION_INSPECTION_SCRATCH_DIR,
 } from "../src/server/data-directory/runtime-surface.js";
-import type { DataDirectoryFacts } from "../src/server/data-directory/boot-resolution.js";
+import { DataRootUnresolvedError, type DataDirectoryFacts } from "../src/server/data-directory/boot-resolution.js";
 import { DataLocationRefusedError } from "../src/server/data-directory/location-refusal.js";
 import { StartupRefusedError } from "../src/server/startup-failure.js";
 import type { DataDirectoryRecoveryStatus } from "@vibe-tavern/api-contracts";
@@ -268,6 +268,65 @@ describe("the recovery slice from a caught boot failure (DS-12's composition tai
 			defaultLocation: join(world.root, "channel-default"),
 			actions: ["retry", "find_folder", "return_previous", "start_over"],
 		});
+	});
+
+	// DS-14.1: the first-use choice's refusal was a bare process.exit(1) before
+	// this unit — the entry points now serve the recovery app, and the slice
+	// mounts the first-use state over the resolution's own facts. The status's
+	// library facts read the detected library (an empty fixture answers null —
+	// no database stands there); requiredBytes stays the schema's null (the
+	// room question is copy_here's own first act).
+	it("the first-use choice's refusal mounts the first-use state with the resolution's own facts and the exact action tuple", async () => {
+		const world = await freshWorld();
+		const legacyDir = join(world.root, "legacy-library");
+		const portableDir = join(world.root, "portable-default");
+		await mkdir(legacyDir, { recursive: true });
+		const slice = dataDirectoryRecoverySlice(
+			new DataRootUnresolvedError(
+				{
+					kind: "first-use-choice-required",
+					legacyDataDir: legacyDir,
+					portableDataDir: portableDir,
+					settingsFile: world.settingsFile,
+				},
+				"the data location needs an explicit first-use choice",
+			),
+			{ dataDir: legacyDir, refusedBootChannelDefault: join(world.root, "channel-default") },
+			() => {},
+		);
+		if (slice === undefined) throw new Error("the first-use refusal mounted nothing");
+		expect(await slice.readRecoveryStatus()).toEqual({
+			state: "first_use",
+			legacyDataDir: legacyDir,
+			portableDataDir: portableDir,
+			settingsFile: world.settingsFile,
+			library: null,
+			requiredBytes: null,
+			actions: ["copy_here", "connect_in_place", "start_fresh"],
+		});
+	});
+
+	it("a rejected record carried by the unresolved-root refusal mounts the damaged and newer settings states", async () => {
+		const world = await freshWorld();
+		for (const [reason, state] of [
+			["malformed", "settings_damaged"],
+			["unsupported_version", "settings_newer"],
+		] as const) {
+			const slice = dataDirectoryRecoverySlice(
+				new DataRootUnresolvedError(
+					{ kind: "settings-rejected", reason, detail: "the fixture's detail", settingsFile: world.settingsFile },
+					"the data location record this build refuses",
+				),
+				{ dataDir: join(world.root, "channel-default"), refusedBootChannelDefault: join(world.root, "channel-default") },
+				() => {},
+			);
+			if (slice === undefined) throw new Error(`the rejected record (${reason}) mounted nothing`);
+			expect(await slice.readRecoveryStatus()).toEqual({
+				state,
+				settingsFile: world.settingsFile,
+				actions: ["find_folder"],
+			});
+		}
 	});
 
 	it("the startup pass's one-writer phrases map through the attempt's carrier, each to its own state", async () => {

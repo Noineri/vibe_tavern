@@ -105,13 +105,44 @@ async function main() {
 	} catch (err) {
 		// A refused data root (an explicit first-use choice owed, or a location
 		// record this build refuses) never starts the runtime: no directory is
-		// created and no store opens on a guessed root. The console carries
-		// the facts (the candidate paths / the rejection reason, the settings
-		// file); the first-use and recovery screens for these states arrive
-		// with wave 4.
+		// created and no store opens on a guessed root. DS-14: the refusal is
+		// no longer a bare exit — the state serves NAMED through the recovery
+		// app (the first-use choice's screen, the rejected record's repair),
+		// like the typed location refusal below. The attempt config carries the
+		// state's own dataDir — a first-use choice's DETECTED LIBRARY (the
+		// status's library facts read its database and journal) — and creates
+		// nothing: no logsDir, no extraDataDirs, so not even a logs folder
+		// appears inside a library the user has not chosen for yet. The boot
+		// re-resolution inside throws the same refusal before its first mkdir
+		// (server-runtime's runStartAttempt resolves first), so the attempt
+		// touches nothing at either location.
 		if (err instanceof DataRootUnresolvedError) {
 			console.error("[standalone] Start refused:", err.message);
-			process.exit(1);
+			const resolution = err.resolution;
+			const attemptDataDir = resolution.kind === "first-use-choice-required" ? resolution.legacyDataDir : refusedBootChannelDefault();
+			await startServerRuntime({
+				mode: "standalone",
+				dataDir: attemptDataDir,
+				assetsDir: join(attemptDataDir, "assets"),
+				staticDir: join(dirname(process.execPath), "web"),
+				staticEnabled: false,
+				embeddedWebFiles: loadEmbeddedWebFiles(),
+				host: process.env.VIBE_TAVERN_HOST ?? "0.0.0.0",
+				port: standaloneListenPort(),
+				extraDataDirs: [],
+				shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
+				missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
+				resolveBoot,
+				// DS-12: the recovery surface's start_over needs the channel
+				// default; the refused resolution carried no facts carrier, so
+				// the entry point derives it through the ONE policy
+				// (standalone-paths.ts refusedBootChannelDefault).
+				refusedBootChannelDefault: refusedBootChannelDefault(),
+			}).catch((fatal: unknown) => {
+				console.error("[standalone] Fatal error:", fatal);
+				process.exit(1);
+			});
+			return;
 		}
 		// DS-8: a typed location refusal (the library missing, a write-locked
 		// or unwritable location) serves its NAMED state through the recovery
