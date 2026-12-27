@@ -68,8 +68,9 @@ export type DataDirectoryRemoveOverrideOutcome =
 	| { readonly kind: "failed" };
 
 /**
- * `POST /api/data-directory/override/remove` — «Убрать переменную»'s action,
- * bound to this installation's own override: the request body is the empty
+ * `POST /api/data-directory/override/remove` — the
+ * `settings_data_location_override_remove` button's action, bound to this
+ * installation's own override: the request body is the empty
  * strict object (`dataDirectoryRemoveOverrideRequestSchema` — no path, ever;
  * the schema parse refuses any key before anything leaves the client). The
  * accepted answer carries the recorded active location — the override's root

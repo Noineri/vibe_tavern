@@ -667,8 +667,8 @@ export type DataDirectorySwitchCancelAnswer = z.infer<typeof dataDirectorySwitch
 // ─── Remove the override variable ────────────────────────────────────────────
 
 /**
- * «Убрать переменную» (settings_data_location_override_remove): the request
- * takes NOTHING — the action is bound to this installation's own override
+ * The remove-override action (settings_data_location_override_remove): the
+ * request takes NOTHING — the action is bound to this installation's own
  * (the capability arm's `override`), never to a path; a body carrying any
  * key is refused on the wire, the confirm request's strictness law. The
  * supervisor's ruling of 2026-12-27: this shape lands with the DS-13 block;

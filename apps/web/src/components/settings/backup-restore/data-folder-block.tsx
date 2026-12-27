@@ -5,12 +5,13 @@
  * usage block reads (`GET /api/storage/usage` — one data source, summed
  * client-side like the usage header's FIX-V1 sum; read only once the
  * managed arm has settled, so an unavailable or failed block costs no walk
- * of the data folder and OF-10's cost rule keeps holding), the «Открыть
- * папку»
- * button reusing the About section's `openDataDir()` seam, and the actions
- * «Перенести данные…», «Открыть другую папку…» and — on the capable Windows
+ * of the data folder and OF-10's cost rule keeps holding), the
+ * `settings_data_location_open` button reusing the About section's
+ * `openDataDir()` seam, and the actions `settings_data_location_move`,
+ * `settings_data_location_connect` and — on the capable Windows
  * distributions only, the capability arm's `portableCopyAvailable` —
- * «Создать переносную копию…». The actions are the journeys' ENTRY POINTS:
+ * `settings_data_location_portable`. The actions are the journeys' ENTRY
+ * POINTS:
  * their dialogs and flows are DS-13's parts 2–4, wired through the `on*`
  * props below — until a part lands, its button renders (the owner-agreed
  * screen) and its click does nothing yet.
@@ -18,8 +19,9 @@
  * States, from `GET /api/data-directory/capability` (read once on mount):
  * - `managed` — the block above, plus DS-8's read-only-program-folder line
  *   (`settingsFallback`) and the VIBE_TAVERN_DATA_DIR override lines: the
- *   sentence by the provenance the arm carries, «Убрать переменную» (the
- *   two-step confirm below) for the user's Windows environment ONLY — a
+ *   sentence by the provenance the arm carries, the removal button
+ *   (`settings_data_location_override_remove`, the two-step confirm below)
+ *   for the user's Windows environment ONLY — a
  *   machine-level variable is never touched (corrections item 8, the
  *   owner's machine sentence of 2026-12-27), the launcher case words its
  *   own manual instruction — and the «you can change the folder now» hint
@@ -182,9 +184,9 @@ export function DataFolderBlock({ reloadKey, onMove, onConnect, onPortable }: Da
 		};
 	}, [reloadKey, capability]);
 
-	// «Открыть папку» — the About section's exact seam and failure idiom
-	// (one source: `openDataDir()` from api/system-api.ts, the existing
-	// failed-open toast key).
+	// settings_data_location_open — the About section's exact seam and
+	// failure idiom (one source: `openDataDir()` from api/system-api.ts, the
+	// existing failed-open toast key).
 	const onOpenFolder = useCallback(async () => {
 		setOpening(true);
 		try {
@@ -320,8 +322,8 @@ export function DataFolderBlock({ reloadKey, onMove, onConnect, onPortable }: Da
 				// The two-step confirm (corrections item 8): what the removal
 				// records and what the next start opens. The calm tone — the
 				// action is not destructive. The confirm label is the file's
-				// own removal sentence (the mockup's short «Убрать» has no
-				// key in ui-texts.json).
+				// own removal sentence (the mockup's short label has no key
+				// in ui-texts.json).
 				<DestructiveConfirmModal
 					tone="calm"
 					title={t("settings_data_location_override_confirm_title")}
