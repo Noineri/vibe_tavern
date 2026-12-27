@@ -19,7 +19,7 @@
  * close in `afterAll` (the DB suite's own rule).
  */
 import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -34,7 +34,7 @@ import {
 	type CopyOperationInput,
 	type CopyOperationResult,
 } from "../src/domain/data-directory/copy-operation.js";
-import { copyOperationPaths, claimCopyOperation, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
+import { copyOperationPaths, claimCopyOperation, readCopyJournal, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
 import { beginPortableCompositionMovement, endPortableCompositionMovement } from "../src/domain/data-directory/portable-composition-guard.js";
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
 import { confirmInitialSelection, identityForLibraryToken, mintLibraryIdentity, newSelectionRecord, readLocationSelection, writeLocationSelection } from "../src/server/data-directory/selection-store.js";
@@ -509,14 +509,39 @@ describe("the reservation — a second operation never lands on the same target"
 	it("refuses a target that changed after the preview — never publishes onto it", async () => {
 		const world = await freshWorld();
 		await confirmSourceRecord(world);
-		// A foreign file lands in the destination between the preview and
-		// the operation: the recheck answers a different world.
+		// The destination came to EXIST between the preview and the
+		// operation — an empty directory where the preview saw none: the
+		// recheck answers a different world. (An OCCUPIED target answers
+		// DS-7b's own earlier refusal, pinned below.)
 		await mkdir(world.target, { recursive: true });
-		await writeFile(join(world.target, "foreign.txt"), "not ours");
 		const refused = refusedOf(await runCopyOperation(inputFor(world)));
 		expect(refused.reason).toBe("target_changed_after_preview");
-		// Nothing was touched: the foreign file stands exactly as planted.
+		// Nothing was touched: the directory stands exactly as planted.
+		expect((await readdir(world.target)).length).toBe(0);
+	});
+
+	it("refuses an OCCUPIED target with target_occupied at once — before any byte is staged (DS-7b)", async () => {
+		const world = await freshWorld();
+		await confirmSourceRecord(world);
+		// A foreign file lands in the destination between the preview and
+		// the operation: the target is occupied, not merely changed.
+		await mkdir(world.target, { recursive: true });
+		await writeFile(join(world.target, "foreign.txt"), "not ours");
+		const streamed: string[] = [];
+		const refused = refusedOf(await runCopyOperation(inputFor(world, {
+			onFileStreamed: async (relativePath) => {
+				streamed.push(relativePath);
+			},
+		})));
+		expect(refused.reason).toBe("target_occupied");
+		// Not one file streamed: the refusal answered before the staging
+		// began, with the publication's own wording (one spelling).
+		expect(streamed).toEqual([]);
+		expect(refused.detail).toBe("the target holds 1 entry that are not this operation's — never replaced");
+		// The foreign contents stand exactly as planted; the fresh claim
+		// released — nothing durable beside them.
 		expect(await Bun.file(join(world.target, "foreign.txt")).text()).toBe("not ours");
+		expect(await readCopyJournal(world.target)).toMatchObject({ status: "missing" });
 	});
 
 	it("refuses a source whose stamp a newer Vibe Tavern wrote and cannot be read", async () => {

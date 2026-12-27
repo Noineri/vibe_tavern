@@ -315,6 +315,31 @@ describe("what is refused — the reservation", () => {
 		expect(journalOf(await readCopyJournal(target)).operationId).toBe(OTHER_OPERATION);
 	});
 
+	it("refuses an OCCUPIED target at the entry — before any byte of the program is staged (DS-7b)", async () => {
+		const programDir = await buildProgramDir(PAYLOAD_FILES);
+		const { target } = await freshPackageTarget();
+		// The folder filled between the preview and the confirm: another
+		// user's material stands in the package directory.
+		await mkdir(target, { recursive: true });
+		await Bun.write(join(target, "a-foreign-file.txt"), "another user's material");
+		const staged: string[] = [];
+		const refused = refusedOf(await stagePortableProgram(programInput(programDir, target, {
+			onProgramFileStaged: async (relativePath) => {
+				staged.push(relativePath);
+			},
+		})));
+
+		expect(refused.reason).toBe("target_occupied");
+		// Not one program entry moved: the stream never fired — the refusal
+		// answered before the staging began, with the publication's own
+		// code.
+		expect(staged).toEqual([]);
+		// The foreign contents stand exactly as planted, and the fresh
+		// claim released — nothing durable beside them.
+		expect(await Bun.file(join(target, "a-foreign-file.txt")).text()).toBe("another user's material");
+		expect(await readCopyJournal(target)).toMatchObject({ status: "missing" });
+	});
+
 	it("refuses a re-run over this operation's own later material — the resume is the recovery's", async () => {
 		const programDir = await buildProgramDir(PAYLOAD_FILES);
 		const { target } = await freshPackageTarget();
