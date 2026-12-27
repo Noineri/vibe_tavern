@@ -316,9 +316,11 @@ export function mapDialogResult(run: DialogRunResult, fileContent?: string): Nat
  * (the ST-import modal renders this route's `error` field), so it follows the
  * two precedents of its class rather than being a free text:
  * provider-oauth.ts's LOCAL_ADMIN_MESSAGE and recovery-app.ts's
- * RECOVERY_LOCAL_MESSAGE.
+ * RECOVERY_LOCAL_MESSAGE. Exported: the later parts of DS-12 and the
+ * interface units read it from here and never re-spell it (the corrections
+ * for this batch).
  */
-const HOST_ACTIONS_LOCAL_MESSAGE =
+export const HOST_ACTIONS_LOCAL_MESSAGE =
   "Filesystem actions on the host run only on the machine running Vibe Tavern.";
 
 /**
@@ -356,7 +358,12 @@ export function createFsRoutes(system?: SystemRuntimeApi) {
     // Both routes below trigger host-side side effects (a native OS dialog,
     // the file manager): the gate answers a remote peer by name BEFORE any
     // of that work runs — no dialog is spawned, no file manager is launched.
-    .use("*", requireDirectLocal)
+    // The path is scoped to this module's own prefix, never `*`: routes/index
+    // mounts this sub-app at "/", so an unscoped middleware would gate EVERY
+    // route of the composed API (the gate round of 2026-12-27 — backup, SSE,
+    // assets and every other route answered the fs refusal). provider-oauth
+    // scopes its `use` the same way (`${OAUTH_ROOT}/*`).
+    .use("/api/fs/*", requireDirectLocal)
     .post("/api/fs/native-dialog", async (c) => {
       const result = await openNativeFolderDialog();
       return c.json(result);
