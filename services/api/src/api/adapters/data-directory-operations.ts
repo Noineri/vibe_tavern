@@ -626,7 +626,7 @@ export async function cancelOperation(request: DataDirectoryOperationRequest): P
  * location untouched; an id that binds no pending choice refuses
  * `switch_unknown`.
  */
-export async function cancelPendingSwitch(request: DataDirectoryOperationRequest, deps: DataDirectoryOperationsDeps): Promise<DataDirectorySwitchCancelAnswer> {
+export async function cancelPendingSwitch(request: DataDirectoryOperationRequest, deps: Pick<DataDirectoryOperationsDeps, "settingsFile">): Promise<DataDirectorySwitchCancelAnswer> {
 	if (deps.settingsFile === undefined) {
 		throw validation("the staged switch's cancel runs over the install's settings record", { reason: "settings_file_missing" });
 	}
