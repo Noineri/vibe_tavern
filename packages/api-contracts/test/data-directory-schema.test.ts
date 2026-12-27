@@ -428,8 +428,8 @@ describe("operation status answer schema", () => {
 		// restored after re-opening settings reads it to know whether its
 		// open-copy button has a folder.
 		const completedWithout = {
-			status: "completed",
-			action: "portable",
+			status: "completed" as const,
+			action: "portable" as const,
 			filesCopied: 900,
 			bytesCopied: 400_000_000,
 			activeLocation: ACTIVE_ROOT,
@@ -440,9 +440,9 @@ describe("operation status answer schema", () => {
 		};
 		expect(dataDirectoryOperationStatusAnswerSchema.safeParse(completedWithout).success).toBe(false);
 		const runningWithout = {
-			status: "running",
-			action: "portable",
-			phase: "verify",
+			status: "running" as const,
+			action: "portable" as const,
+			phase: "verify" as const,
 			filesDone: 1,
 			filesTotal: null,
 			bytesDone: 10,
