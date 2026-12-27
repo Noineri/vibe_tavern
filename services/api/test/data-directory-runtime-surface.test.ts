@@ -16,11 +16,12 @@
  * empty folders, so the snapshot and the journal reader never run.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
+	composeBootDataDirectorySurface,
 	createChannelUnavailableSurface,
 	createDataDirectoryRuntimeSurface,
 	PRODUCTION_INSPECTION_SCRATCH_DIR,
@@ -33,6 +34,15 @@ import {
 	writeLocationSelection,
 } from "../src/server/data-directory/selection-store.js";
 import { DomainError } from "../src/shared/errors.js";
+
+const SOURCE_ROOT = join(import.meta.dir, "..", "src");
+
+/** The source-pin idiom (boot-resolution.test.ts's): comments stripped, so a
+ *  pin names the CODE, never a comment's phrasing. */
+async function readSource(...segments: string[]): Promise<string> {
+	const source = await readFile(join(...segments), "utf8");
+	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
 
 /** A disposable world: the active root, the staged target (the pending
  *  choice's location), the record and the scratch. */
@@ -178,5 +188,54 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 
 	it("the production scratch is exported as the ONE spelling, outside the movable tree", () => {
 		expect(PRODUCTION_INSPECTION_SCRATCH_DIR).toBe(join(tmpdir(), "vibe-tavern-inspection"));
+	});
+});
+
+describe("the boot composition (DS-12's composition tail)", () => {
+	it("an unmanaged boot answers the channel-unavailable surface with the classifier's own reason", async () => {
+		const surface = await composeBootDataDirectorySurface({
+			facts: undefined,
+			activeRoot: join(tmpdir(), "vt-ds12-unmanaged"),
+			liveDbPath: join(tmpdir(), "vt-ds12-unmanaged", "vibe-tavern.db"),
+			serverBusy: () => false,
+		});
+		// This bun-test process classifies dev (boot-resolution.test.ts's own
+		// pin) — the unavailable arm carries the classifier's reason verbatim.
+		expect(await surface.readCapability()).toEqual({ status: "unavailable", reason: "dev" });
+	});
+
+	it("the managed branch primes the provenance at boot — null while no override governs", async () => {
+		if (process.env.VIBE_TAVERN_DATA_DIR !== undefined) {
+			// The real override governs this environment: the priming would
+			// probe the REAL registry, which a test never touches.
+			console.log("skipped — VIBE_TAVERN_DATA_DIR is set in this environment");
+			return;
+		}
+		const world = await freshWorld();
+		const surface = await composeBootDataDirectorySurface({
+			facts: factsOf(world),
+			activeRoot: world.activeRoot,
+			liveDbPath: join(world.activeRoot, "vibe-tavern.db"),
+			serverBusy: () => false,
+		});
+		const capability = await surface.readCapability();
+		if (capability.status !== "managed") throw new Error("a managed composition answered the unavailable arm");
+		expect(capability.override).toBeNull();
+		expect(capability.activeLocation).toEqual({ path: world.activeRoot, kind: "selected" });
+	});
+
+	it("server-runtime composes the slice AFTER the adapter over its ONE busy answer, and the seed lives with the one-time passes", async () => {
+		const runtimeSource = await readSource(join(SOURCE_ROOT, "server", "server-runtime.ts"));
+		expect(runtimeSource).toContain("runtime.dataDirectory = await composeBootDataDirectorySurface(");
+		expect(runtimeSource).toContain("serverBusy: runtime.serverBusy,");
+		expect(runtimeSource).toContain("await ensureStartupSeedData(stores, tag);");
+		// The composition reads runtime.serverBusy — the adapter must exist
+		// first (the field is assigned in its constructor).
+		expect(runtimeSource.indexOf("new RuntimeApiAdapter(")).toBeLessThan(
+			runtimeSource.indexOf("runtime.dataDirectory = await composeBootDataDirectorySurface("),
+		);
+		const seedSource = await readSource(join(SOURCE_ROOT, "server", "startup-data-migrations.ts"));
+		expect(seedSource).toContain("export async function ensureStartupSeedData");
+		expect(seedSource).toContain("stores.uiSettings.ensureDefaults()");
 	});
 });

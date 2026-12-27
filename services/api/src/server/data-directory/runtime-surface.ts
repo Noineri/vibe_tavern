@@ -58,10 +58,12 @@ import {
 } from "../../api/adapters/data-directory-operations.js";
 import { statFreeBytes, type StatFreeBytes } from "../../domain/backup/storage-errors.js";
 import { detectInstallKind, type InstallKind } from "../../domain/update/install-kind.js";
+import { getUpdateOrchestrator } from "../../domain/update/update-orchestrator.js";
 import { readJournalFromFile } from "../migration-journal-file.js";
 import { validation } from "../../shared/errors.js";
 import type { DataDirectoryFacts } from "./boot-resolution.js";
 import { isManagedInstallKind } from "./location-policy.js";
+import { detectOverrideSource } from "./override-provenance.js";
 import { readLocationSelection } from "./selection-store.js";
 
 /** The Data block's action slice — the same Pick the RuntimeApi contract
@@ -187,4 +189,35 @@ export function createChannelUnavailableSurface(installKind: InstallKind): DataD
 		cancelOperation: refuse,
 		cancelPendingSwitch: refuse,
 	};
+}
+
+/**
+ * The boot composition (server-runtime's call, after the RuntimeApiAdapter
+ * exists): the managed surface over the boot's own facts with the ONE
+ * primed provenance (override-provenance.ts — detected once per process,
+ * at boot) and the update orchestrator's own accessor wired as the
+ * copy operation's `updateInFlight` (copy-operation.ts refuses
+ * `update_in_progress` on exactly that flag); an unmanaged boot answers
+ * the channel-unavailable surface. The stats probe is the ONE real probe
+ * and the scratch is the ONE production scratch (the module header).
+ */
+export async function composeBootDataDirectorySurface(input: {
+	readonly facts: DataDirectoryFacts | undefined;
+	readonly activeRoot: string;
+	readonly liveDbPath: string;
+	readonly serverBusy: () => boolean;
+}): Promise<DataDirectoryActionSlice> {
+	if (input.facts === undefined) {
+		return createChannelUnavailableSurface(detectInstallKind());
+	}
+	const overrideSource = await detectOverrideSource();
+	return createDataDirectoryRuntimeSurface({
+		facts: input.facts,
+		activeRoot: input.activeRoot,
+		liveDbPath: input.liveDbPath,
+		inspectionScratchDir: PRODUCTION_INSPECTION_SCRATCH_DIR,
+		serverBusy: input.serverBusy,
+		updateInFlight: () => getUpdateOrchestrator().isRunning(),
+		overrideSource: () => overrideSource,
+	});
 }

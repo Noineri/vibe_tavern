@@ -121,9 +121,11 @@ export { formatRecoveryModeLine } from "./recovery-mode.js";
 // status's appVersion through the same function the backup manifest uses.
 export { getCurrentVersion } from "./updater.js";
 import { runStartupFileChecks } from "./startup-checks.js";
-// The awaited one-time data migrations and seeds — extracted at SU-12/A1
-// (see startup-data-migrations.ts).
-import { runOneTimeDataMigrations } from "./startup-data-migrations.js";
+// The awaited one-time data migrations and seeds — extracted at SU-12/A1;
+// the store seed joined it at DS-12's wiring (startup-data-migrations.ts).
+import { ensureStartupSeedData, runOneTimeDataMigrations } from "./startup-data-migrations.js";
+// DS-12: the Data block's boot composition, after the adapter exists (runtime-surface.ts).
+import { composeBootDataDirectorySurface } from "./data-directory/runtime-surface.js";
 // The configuration surface — extracted at DS-8 when the identity pass's
 // wiring pushed this file past its 800-line cap (see
 // server-runtime-config.ts). Re-exported so every importer keeps its path.
@@ -251,13 +253,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// boot while the bind-first loading placeholder still owns all API traffic.
 	compactTraceStorageOnce(stores.db);
 
-	// Seed
-	await Promise.all([
-		stores.personas.ensureDefault(),
-		stores.presets.ensureDefault(),
-		stores.uiSettings.ensureDefaults(),
-	]);
-	console.log(`${tag} Seed data ensured.`);
+	// Seed — beside the one-time passes it always ran with (the DS-12 wiring's extraction).
+	await ensureStartupSeedData(stores, tag);
 
 	// One-time data migrations and seeds (SP-7, IF-1a, IF-7b, BE-4) — moved
 	// VERBATIM to startup-data-migrations.ts (SU-12/A1: the store's truthful
@@ -468,6 +465,15 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	);
 
 	runtime.chat.bindOpenRouterWarm(openRouterWarm);
+
+	// DS-12: the Data block's action slice, composed AFTER the adapter — it
+	// reads the adapter's ONE busy answer (runtime.serverBusy, the copy #2 rule).
+	runtime.dataDirectory = await composeBootDataDirectorySurface({
+		facts: config.dataDirectory,
+		activeRoot: config.dataDir,
+		liveDbPath: storePaths.dbPath,
+		serverBusy: runtime.serverBusy,
+	});
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });

@@ -70,3 +70,20 @@ export async function runOneTimeDataMigrations(stores: StoreContainer, tag: stri
 	}
 	console.log(`${tag} Built-in experiences ensured: [${builtinSeed.seeded.join(", ")}].`);
 }
+
+/**
+ * The store seed (the default persona, preset set and UI settings) — moved
+ * VERBATIM from server-runtime.ts (DS-12's composition wiring pushed that
+ * file against its 800-line cap; the seed is the seeding concern's own
+ * tail, beside the one-time passes above). A failure here fails the start,
+ * exactly as it did at its old place.
+ */
+export async function ensureStartupSeedData(stores: StoreContainer, tag: string): Promise<void> {
+	// Seed
+	await Promise.all([
+		stores.personas.ensureDefault(),
+		stores.presets.ensureDefault(),
+		stores.uiSettings.ensureDefaults(),
+	]);
+	console.log(`${tag} Seed data ensured.`);
+}
