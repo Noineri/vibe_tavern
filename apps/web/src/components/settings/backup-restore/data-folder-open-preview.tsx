@@ -42,6 +42,15 @@
  * - the preview renders the upgrade note (`settings_data_open_older_note`)
  *   when the recognized library's `schemaOlder` fact stands — an upgrade
  *   notice, not a refusal (the contract's own doc).
+ *
+ * DS-13 part 4 (the portable journey) extends the ONE refusal vocabulary
+ * and body in place, the same never-a-second-copy law: the portable arm's
+ * own code (`program_unverified` — the distribution's program cannot vouch
+ * for its payload, the inspect mapping's refusal) joins the ONE key table
+ * with its agreed sentence, and the refusal body's title becomes a slot —
+ * the portable frames name the portable refused title
+ * (`settings_data_portable_refused_title`), the connect/move frames keep
+ * the open one.
  */
 
 import { useEffect, useState } from "react";
@@ -101,6 +110,7 @@ export const INSPECTION_REFUSAL_KEYS: Readonly<Record<string, Parameters<TFunc>[
 	busy: "settings_data_open_busy",
 	disk_full: "settings_data_move_cause_disk_full",
 	access: "settings_data_move_cause_access",
+	program_unverified: "settings_data_portable_refused_program_unverified",
 };
 
 /** The sentence's named facts: `newer_version` fills {version} — null
@@ -410,13 +420,17 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 /** The refusal body inside the stage panel: the title, the mapped sentence,
  *  the hint when the code carries one, and the caller's actions. Exported —
  *  the move journey's refused pick and refused confirm render this ONE
- *  body, never a fork. */
+ *  body, never a fork. `titleKey` names the frame's title sentence — the
+ *  open preview's own by default, the portable journey's refused title for
+ *  its frames (part 4; the sentence stays ui-texts', only the slot moves). */
 export function StageRefusalBody({
 	refusal,
 	actions,
+	titleKey,
 }: {
 	refusal: DataDirectoryRefusal;
 	actions: readonly { readonly label: string; readonly onClick: () => void }[];
+	readonly titleKey?: Parameters<TFunc>[0];
 }) {
 	const { t } = useT();
 	const sentenceKey = INSPECTION_REFUSAL_KEYS[refusal.code];
@@ -428,7 +442,9 @@ export function StageRefusalBody({
 					<Icons.alert />
 				</span>
 				<div className="min-w-0">
-					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">{t("settings_data_open_refused_title")}</div>
+					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
+						{t(titleKey ?? "settings_data_open_refused_title")}
+					</div>
 					{sentenceKey !== undefined && (
 						<div className="mt-1 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t(sentenceKey, refusalSentenceParams(refusal))}</div>
 					)}

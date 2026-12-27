@@ -89,6 +89,7 @@ import { BackupCreateBlock } from "./backup-create-block.js";
 import { DataFolderBlock } from "./data-folder-block.js";
 import { DataFolderConnectFlow, type DataFolderConnectRequest } from "./data-folder-connect-flow.js";
 import { DataFolderMoveFlow, type DataFolderMoveRequest } from "./data-folder-move-flow.js";
+import { DataFolderPortableFlow, type DataFolderPortableRequest } from "./data-folder-portable-flow.js";
 import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
 import { StorageUsageBlock } from "./storage-usage-block.js";
@@ -221,6 +222,11 @@ export function DataSettingsSection() {
   // The connect journey's own hold, the same counted shape: armed while its
   // staged frame stands (the app exits behind it — the corrections' item 2).
   const [connectHolds, setConnectHolds] = useState(0);
+  // The portable journey (DS-13 part 4): the block's portable action hands
+  // its pick request here. It holds NOTHING — the assembly never stages a
+  // switch (the source stays), and its lead sentence promises the page can
+  // be closed, so no leave-guard hold exists for it.
+  const [portableRequest, setPortableRequest] = useState<DataFolderPortableRequest | null>(null);
 
   // The recorded outcome: read once on mount; a failure or a foreign body
   // answers null (the seam's contract) and no notice shows. The read is
@@ -469,6 +475,14 @@ export function DataSettingsSection() {
         onMoveHere={(folderPath) => setMoveRequest({ kind: "folder", path: folderPath })}
         onFinalizingChange={handleConnectFinalizing}
       />
+      {/* DS-13 part 4: the portable journey — the block's capable-Windows
+          action opens it; its dialogs and panels portal over the section
+          from the same instance. No hold: the assembly never finalizes a
+          switch (the corrections' item 2 is the move/connect law). */}
+      <DataFolderPortableFlow
+        request={portableRequest}
+        onRequestConsumed={() => setPortableRequest(null)}
+      />
       {restoreOutcome !== null && (
         <RestoreOutcomeNotice outcome={restoreOutcome} />
       )}
@@ -511,6 +525,7 @@ export function DataSettingsSection() {
           reloadKey={usageReload}
           onMove={() => setMoveRequest({ kind: "pick" })}
           onConnect={() => setConnectRequest({ kind: "pick" })}
+          onPortable={() => setPortableRequest({ kind: "pick" })}
         />
       </DataBlock>
     </section>

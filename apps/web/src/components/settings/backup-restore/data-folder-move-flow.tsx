@@ -45,6 +45,15 @@
  * `{available: false}`, `{error}`) performs no work, exactly the recovery
  * surface's `no_selection` mapping for the same native-dialog seam: the
  * journey closes and both locations stand untouched.
+ *
+ * DS-13 part 4 forks this family for the portable journey
+ * (data-folder-portable-flow.tsx, fork #1): the same stage shapes — the
+ * pick → inspect → preview → confirm → poll skeleton, the sessionStorage
+ * restore, the refused frame over the ONE StageRefusalBody — over the
+ * portable arm's own facts, steps and terminal outcomes (no staged switch,
+ * no stop: a portable operation refuses its own cancellation). The failed
+ * screen's hint mapping below is the family's ONE table — the portable
+ * failed panel reads it from here, never a second spelling.
  */
 
 import { useEffect, useState } from "react";
@@ -156,8 +165,10 @@ export const MOVE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFunc>[
 
 /** The failed screen's hint sentence, when its cause has one — the
  *  disk-full hint's own numbers, null facts riding empty (the probe was
- *  refused). */
-function moveFailureHint(refusal: DataDirectoryRefusal): { key: Parameters<TFunc>[0]; params?: Record<string, string> } | null {
+ *  refused). The copy family's ONE hint table: the portable failed panel
+ *  imports it (fork #1's shared mapping — the cause codes and their hints
+ *  serve both actions per the contract's own doc). */
+export function moveFailureHint(refusal: DataDirectoryRefusal): { key: Parameters<TFunc>[0]; params?: Record<string, string> } | null {
 	if (refusal.code === "disk_full") {
 		return {
 			key: "settings_data_move_hint_disk_full",
