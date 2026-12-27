@@ -754,6 +754,8 @@ export {
   dataDirectoryInspectAnswerSchema,
   dataDirectoryConfirmRequestSchema,
   dataDirectoryConfirmAnswerSchema,
+  dataDirectoryRemoveOverrideRequestSchema,
+  dataDirectoryRemoveOverrideAnswerSchema,
 } from "./data-directory-schema.js";
 export { DATA_DIRECTORY_OPERATION_PHASES, dataDirectoryOperationPhaseSchema, dataDirectoryOperationRequestSchema, dataDirectoryOperationStatusAnswerSchema, dataDirectoryCancelAnswerSchema, dataDirectorySwitchCancelAnswerSchema } from "./data-directory-schema.js";
 export { DATA_DIRECTORY_RECOVERY_ACTIONS, DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS, dataDirectoryRecoveryActionSchema, dataDirectoryRecoveryStatusSchema, dataDirectoryRecoveryActionRequestSchema, dataDirectoryRecoveryActionAnswerSchema } from "./data-directory-recovery-schema.js";
@@ -774,6 +776,8 @@ export type {
   DataDirectoryInspectAnswer,
   DataDirectoryConfirmRequest,
   DataDirectoryConfirmAnswer,
+  DataDirectoryRemoveOverrideRequest,
+  DataDirectoryRemoveOverrideAnswer,
 } from "./data-directory-schema.js";
 // The image-description setting's record types stay domain-owned
 // (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`

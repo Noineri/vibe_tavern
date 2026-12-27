@@ -11,6 +11,8 @@ import type {
 	DataDirectoryRecoveryActionRequest,
 	DataDirectoryRecoveryStatus,
 	DataDirectoryRefusal,
+	DataDirectoryRemoveOverrideAnswer,
+	DataDirectoryRemoveOverrideRequest,
 	DataDirectorySwitchCancelAnswer,
 } from "@vibe-tavern/api-contracts";
 
@@ -47,6 +49,8 @@ export type {
 	DataDirectoryRecoveryActionRequest,
 	DataDirectoryRecoveryActionAnswer,
 	DataDirectoryRefusal,
+	DataDirectoryRemoveOverrideRequest,
+	DataDirectoryRemoveOverrideAnswer,
 };
 
 export interface DataDirectoryRuntimeApi {

@@ -18,6 +18,8 @@ import {
 	dataDirectoryRecoveryActionRequestSchema,
 	dataDirectoryRecoveryStatusSchema,
 	dataDirectoryRefusalSchema,
+	dataDirectoryRemoveOverrideAnswerSchema,
+	dataDirectoryRemoveOverrideRequestSchema,
 	dataDirectorySwitchCancelAnswerSchema,
 	type DataDirectoryCapability,
 	type DataDirectoryInstallKind,
@@ -256,6 +258,7 @@ const refusalFactSamples: readonly DataDirectoryRefusal[] = [
 	{ code: "checksum" },
 	{ code: "access" },
 	{ code: "program_unverified", reason: "payload_manifest_missing" },
+	{ code: "override_machine_env" },
 ];
 
 describe("refusal vocabulary", () => {
@@ -461,6 +464,50 @@ describe("cancel and staged-switch cancel answers", () => {
 		expect(dataDirectorySwitchCancelAnswerSchema.parse({ status: "cancelled" })).toEqual({ status: "cancelled" });
 		const refused = { status: "refused", refusal: { code: "switch_unknown" } } as const;
 		expect(dataDirectorySwitchCancelAnswerSchema.parse(refused)).toEqual(refused);
+	});
+});
+
+// ─── Remove the override variable ────────────────────────────────────────────
+// DS-13 part 1 (the supervisor's ruling of 2026-12-27): the contract shape
+// lands with the block; the route/adapter/mechanism is the DS-12.4 backend
+// part. The request is bound to this installation's own override — it takes
+// NO path and NOTHING else.
+
+describe("remove-override request schema", () => {
+	test("an empty body is the whole request", () => {
+		expect(dataDirectoryRemoveOverrideRequestSchema.parse({})).toEqual({});
+	});
+
+	test("a body carrying any key is refused on the wire — no path, ever", () => {
+		expect(dataDirectoryRemoveOverrideRequestSchema.safeParse({ path: CHOSEN }).success).toBe(false);
+		expect(dataDirectoryRemoveOverrideRequestSchema.safeParse({ confirm: true }).success).toBe(false);
+	});
+});
+
+describe("remove-override answer schema", () => {
+	test("accepted carries the recorded active location", () => {
+		const answer = { status: "accepted", recordedLocation: ACTIVE_ROOT } as const;
+		expect(dataDirectoryRemoveOverrideAnswerSchema.parse(answer)).toEqual(answer);
+	});
+
+	test("accepted refuses a missing or empty location", () => {
+		expect(dataDirectoryRemoveOverrideAnswerSchema.safeParse({ status: "accepted" }).success).toBe(false);
+		expect(dataDirectoryRemoveOverrideAnswerSchema.safeParse({ status: "accepted", recordedLocation: "" }).success).toBe(false);
+	});
+
+	test("refused names its cause from the shared vocabulary", () => {
+		const machine = { status: "refused", refusal: { code: "override_machine_env" } } as const;
+		expect(dataDirectoryRemoveOverrideAnswerSchema.parse(machine)).toEqual(machine);
+		const record = { status: "refused", refusal: { code: "folder_unwritable", path: ACTIVE_ROOT } } as const;
+		expect(dataDirectoryRemoveOverrideAnswerSchema.parse(record)).toEqual(record);
+	});
+
+	test("is strict on both arms", () => {
+		expect(
+			dataDirectoryRemoveOverrideAnswerSchema.safeParse({ status: "accepted", recordedLocation: ACTIVE_ROOT, extra: 1 })
+				.success,
+		).toBe(false);
+		expect(dataDirectoryRemoveOverrideAnswerSchema.safeParse({ status: "done" }).success).toBe(false);
 	});
 });
 

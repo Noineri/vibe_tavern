@@ -232,6 +232,17 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
      *  (DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS) arrived with `confirm:
      *  false`. The UI never sends it; the wire refuses it by name. */
     z.object({ code: z.literal("confirmation_required") }).strict(),
+
+    // ── The override variable's removal (settings_data_location_override_
+    //    remove's action, DS-13). The supervisor's ruling of 2026-12-27: the
+    //    contract shape lands with the block; the route, the adapter method
+    //    and the Windows mechanism are the DS-12.4 backend part.
+    /** settings_data_location_override_machine_env — the variable lives at
+     *  MACHINE level in the Windows environment. The app never touches a
+     *  computer-wide variable (corrections item 8), so the removal refuses
+     *  by name and the block's sentence carries the manual steps (the
+     *  owner's sentence, added to ui-texts.json 2026-12-27). */
+    z.object({ code: z.literal("override_machine_env") }).strict(),
   ],
 );
 
@@ -652,3 +663,36 @@ export const dataDirectorySwitchCancelAnswerSchema = z.discriminatedUnion("statu
 ]);
 
 export type DataDirectorySwitchCancelAnswer = z.infer<typeof dataDirectorySwitchCancelAnswerSchema>;
+
+// ─── Remove the override variable ────────────────────────────────────────────
+
+/**
+ * «Убрать переменную» (settings_data_location_override_remove): the request
+ * takes NOTHING — the action is bound to this installation's own override
+ * (the capability arm's `override`), never to a path; a body carrying any
+ * key is refused on the wire, the confirm request's strictness law. The
+ * supervisor's ruling of 2026-12-27: this shape lands with the DS-13 block;
+ * the route, the adapter method and the Windows mechanism (record first —
+ * the override's root becomes the record's active location through
+ * `anchorRecordToBootedRoot` with the identity read from the library's
+ * stamp — then VIBE_TAVERN_DATA_DIR out of the USER-level environment only)
+ * are the DS-12.4 backend part, run before wave 5's checks.
+ */
+export const dataDirectoryRemoveOverrideRequestSchema = z.object({}).strict();
+export type DataDirectoryRemoveOverrideRequest = z.infer<typeof dataDirectoryRemoveOverrideRequestSchema>;
+
+/**
+ * The removal's answer. `accepted` carries the recorded active location —
+ * the override's root, written into the selection record BEFORE the variable
+ * left the USER-level environment, so the acceptance IS the fact that the
+ * variable is gone and the same folder (or a staged switch) reopens at the
+ * next start (corrections item 8). `refused` names the cause from the shared
+ * vocabulary: `override_machine_env` for a machine-level variable (never
+ * touched), the record's own refusals keeping their existing codes.
+ */
+export const dataDirectoryRemoveOverrideAnswerSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("accepted"), recordedLocation: z.string().min(1) }).strict(),
+  z.object({ status: z.literal("refused"), refusal: dataDirectoryRefusalSchema }).strict(),
+]);
+
+export type DataDirectoryRemoveOverrideAnswer = z.infer<typeof dataDirectoryRemoveOverrideAnswerSchema>;
