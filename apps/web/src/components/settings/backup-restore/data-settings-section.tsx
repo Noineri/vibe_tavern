@@ -87,6 +87,7 @@ import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
 import { DataFolderBlock } from "./data-folder-block.js";
+import { DataFolderConnectFlow, type DataFolderConnectRequest } from "./data-folder-connect-flow.js";
 import { DataFolderMoveFlow, type DataFolderMoveRequest } from "./data-folder-move-flow.js";
 import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
@@ -212,6 +213,14 @@ export function DataSettingsSection() {
   // completed staged switch), released on stopped/failed — the leave guard
   // below refuses departure while it stands.
   const [moveHolds, setMoveHolds] = useState(0);
+  // The connect journey (DS-13 part 3): the block's `settings_data_location_
+  // connect` action hands its request here; the flow picks the folder and
+  // renders the ONE open preview stage. Its Move-here lands in the
+  // move journey's request above (the pre-picked entry).
+  const [connectRequest, setConnectRequest] = useState<DataFolderConnectRequest | null>(null);
+  // The connect journey's own hold, the same counted shape: armed while its
+  // staged frame stands (the app exits behind it — the corrections' item 2).
+  const [connectHolds, setConnectHolds] = useState(0);
 
   // The recorded outcome: read once on mount; a failure or a foreign body
   // answers null (the seam's contract) and no notice shows. The read is
@@ -398,16 +407,24 @@ export function DataSettingsSection() {
     setMoveHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
   }, []);
 
+  // The connect journey's hold — the same counted shape; the flow arms it
+  // while its staged frame stands.
+  const handleConnectFinalizing = useCallback((active: boolean) => {
+    setConnectHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
+  }, []);
+
   useSettingsSectionLeaveGuard((continueLeaving) => {
     // The staged restore's restart notice (the server is exiting behind it —
     // nothing to go back to), AND the staging request itself (RV-13): a
     // confirmed staging is in flight, so departure waits until the
     // operation ends. DS-13 part 2 adds the move journey's finalizing hold:
     // the switching phase onward, through the completed staged switch (the
-    // plan's line 132 — the leave guard is reused while finalizing). Close
-    // and section change both refuse, exactly like the About update flow's
+    // plan's line 132 — the leave guard is reused while finalizing). DS-13
+    // part 3 adds the connect journey's hold: its staged frame stands while
+    // the app closes by itself (the corrections' item 2). Close and section
+    // change both refuse, exactly like the About update flow's
     // running/complete states.
-    if (restoreStaged || stagingHolds > 0 || moveHolds > 0) return;
+    if (restoreStaged || stagingHolds > 0 || moveHolds > 0 || connectHolds > 0) return;
     continueLeaving();
   });
 
@@ -441,6 +458,16 @@ export function DataSettingsSection() {
         request={moveRequest}
         onRequestConsumed={() => setMoveRequest(null)}
         onFinalizingChange={handleMoveFinalizing}
+      />
+      {/* DS-13 part 3: the connect journey — the block's connect action
+          opens it; its stage portals over the section from the same
+          instance. The stage's Move-here lands in the move journey's
+          request above (the corrections' item 4). */}
+      <DataFolderConnectFlow
+        request={connectRequest}
+        onRequestConsumed={() => setConnectRequest(null)}
+        onMoveHere={(folderPath) => setMoveRequest({ kind: "folder", path: folderPath })}
+        onFinalizingChange={handleConnectFinalizing}
       />
       {restoreOutcome !== null && (
         <RestoreOutcomeNotice outcome={restoreOutcome} />
@@ -480,7 +507,11 @@ export function DataSettingsSection() {
           corrections' item 1), carrying the same usage re-reads as the bars
           above it: its size line refreshes with them. */}
       <DataBlock label={t("settings_data_location_block")}>
-        <DataFolderBlock reloadKey={usageReload} onMove={() => setMoveRequest({ kind: "pick" })} />
+        <DataFolderBlock
+          reloadKey={usageReload}
+          onMove={() => setMoveRequest({ kind: "pick" })}
+          onConnect={() => setConnectRequest({ kind: "pick" })}
+        />
       </DataBlock>
     </section>
   );
