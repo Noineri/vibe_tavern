@@ -220,6 +220,16 @@ export class UpdateOrchestrator {
 		return this.status;
 	}
 
+	/** Whether a self-update is running right now — DS-12's coordination
+	 *  seam: the data-directory composition wires `() =>
+	 *  getUpdateOrchestrator().isRunning()` into the copy operation's
+	 *  `updateInFlight` (copy-operation.ts refuses `update_in_progress` on
+	 *  exactly this flag), so a copy never starts beside a running update.
+	 *  A reader only — the flag stays the orchestrator's own. */
+	isRunning(): boolean {
+		return this.running;
+	}
+
 	getDbSnapshotPath(): string | null {
 		return this.dbSnapshotPath;
 	}

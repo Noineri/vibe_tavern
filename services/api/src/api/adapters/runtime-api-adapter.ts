@@ -124,9 +124,18 @@ export class RuntimeApiAdapter implements RuntimeApi {
 	readonly agentThreadProposals: AgentThreadProposalAdapter;
 	readonly agentFeed: AgentFeedAdapter;
 	readonly sidechatSearch: SidechatSearchAdapter;
-	/** The Data block's action slice (DS-12) — the composed boot always wires
-	 *  the real surface (server-runtime); a harness without it fails closed. */
-	readonly dataDirectory: RuntimeApi["dataDirectory"];
+	/** The server's busy answer (BR-13b) — the ONE composition of
+	 *  server-busy.ts's registry inventory, built ONCE in this constructor:
+	 *  this backup adapter's merge gate reads it, and the data-directory
+	 *  operations' deps receive it (server-runtime hands
+	 *  `runtime.serverBusy` to the surface factory — never a second
+	 *  composition of the inventory, the copy #2 rule). */
+	readonly serverBusy: () => boolean;
+	/** The Data block's action slice (DS-12) — the composed boot wires the
+	 *  real surface AFTER construction (server-runtime): the surface reads
+	 *  `runtime.serverBusy` above, which exists only once this constructor
+	 *  has run. A harness without the late wiring fails closed. */
+	dataDirectory: RuntimeApi["dataDirectory"];
 
 	constructor(
 		stores: StoreContainer,
@@ -195,27 +204,33 @@ export class RuntimeApiAdapter implements RuntimeApi {
     this.userThemes = new UserThemeAdapter(new UserThemeLibrary(stores.content.fileStore));
 		this.system = new SystemAdapter({ dataDir: dataDir ?? "" });
 		this.diagnostics = new DiagnosticsAdapter({ stores, dataDir: dataDir ?? "" });
-		// BR-3: the whole-install .vtbackup download; the DB path is resolved
-		// inside the adapter through the runtime store seam, not here.
 		// BR-13b: the busy answer for the merge gate — the ONE composition of
 		// every in-flight-write registry (server-busy.ts carries the inventory
-		// and the named exclusions). The readers over `this.experienceCopilot`
-		// and `this.chat` close over fields assigned LATER in this constructor;
-		// they run only when a merge asks — after the wiring is complete — so
-		// the construction order is safe. The optional `storyPlanSync` param is
-		// always wired in production (server-runtime.ts); a harness without it
-		// simply contributes "not busy".
+		// and the named exclusions), built ONCE here as a local const and
+		// handed to BOTH consumers: this backup adapter's merge gate and the
+		// public `serverBusy` field (DS-12: the data-directory operations'
+		// deps read the same answer — never a second composition).
+		// The readers over `this.experienceCopilot` and `this.chat` close over
+		// fields assigned LATER in this constructor; they run only when a
+		// merge asks — after the wiring is complete — so the construction
+		// order is safe. The optional `storyPlanSync` param is always wired in
+		// production (server-runtime.ts); a harness without it simply
+		// contributes "not busy".
+		const serverBusy = createServerBusyAnswer({
+			agentTurnsActive: () => this.experienceCopilot.agentRuns.active().length > 0,
+			chatQueueLanesActive: () => this.chat.generationQueue.hasActiveLanes(),
+			manualSummariesActive: () => chatSummaryService.hasInFlightWork(),
+			objectiveBackgroundJobsActive: () => objectiveService.hasInFlightWork(),
+			sceneBackgroundJobsActive: () => trackerService.hasInFlightWork(),
+			storyPlanFollowBacksActive: () => storyPlanSync?.hasInFlightWork() ?? false,
+		});
+		this.serverBusy = serverBusy;
+		// BR-3: the whole-install .vtbackup download; the DB path is resolved
+		// inside the adapter through the runtime store seam, not here.
 		this.backup = new BackupAdapter({
 			stores,
 			dataDir: dataDir ?? "",
-			isBusy: createServerBusyAnswer({
-				agentTurnsActive: () => this.experienceCopilot.agentRuns.active().length > 0,
-				chatQueueLanesActive: () => this.chat.generationQueue.hasActiveLanes(),
-				manualSummariesActive: () => chatSummaryService.hasInFlightWork(),
-				objectiveBackgroundJobsActive: () => objectiveService.hasInFlightWork(),
-				sceneBackgroundJobsActive: () => trackerService.hasInFlightWork(),
-				storyPlanFollowBacksActive: () => storyPlanSync?.hasInFlightWork() ?? false,
-			}),
+			isBusy: serverBusy,
 		});
 		// BR-9: storage usage + the user-requested trace cleanup; the DB path
 		// is resolved inside the adapter through the runtime store seam.
