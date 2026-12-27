@@ -68,6 +68,7 @@ import {
 	returnToPreviousLocation,
 	type LocationSelectionRecord,
 } from "./selection-store.js";
+import { getCurrentVersion } from "../updater.js";
 import { readLibraryStamp, writeLibraryStamp } from "./library-stamp.js";
 
 /** Why a pending choice did not activate — stable codes; the pending stays
@@ -237,9 +238,10 @@ export async function anchorRecordToBootedRoot(
 	}
 	// The record is missing, or an established record names another location
 	// (the boot ran under an environment override): anchor it to the booted
-	// root. The mint case stamps the source so the anchored identity verifies.
+	// root. The mint case stamps the source so the anchored identity verifies
+	// — and names this build's version (DS-3b): the mint is a write.
 	if (input.mintedToken !== null) {
-		await writeLibraryStamp(input.dataDir, input.mintedToken);
+		await writeLibraryStamp(input.dataDir, input.mintedToken, getCurrentVersion());
 	}
 	const record: LocationSelectionRecord = {
 		formatVersion: LOCATION_SELECTION_FORMAT_VERSION,

@@ -22,6 +22,7 @@ import {
 import type { LocationRefusalCode } from "../../server/data-directory/boot-resolution.js";
 import { runFirstUseTransaction } from "../../server/data-directory/first-use.js";
 import { readLibraryIdentity, readLibraryStamp, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
+import { getCurrentVersion } from "../../server/updater.js";
 import { DataLocationRefusedError } from "../../server/data-directory/location-refusal.js";
 import {
 	identityForLibraryToken,
@@ -322,8 +323,10 @@ export async function readRecoveryStatus(deps: DataDirectoryRecoveryDeps): Promi
 /** The confirmed library's identity at a chosen folder — reused where its
  *  stamp is readable, minted and stamped where the library has none (the
  *  stable-ID contract, the same discipline the boot's own confirmations
- *  run); a newer build's unreadable stamp answers `newer_version` with no
- *  version fact (no library surface writes an app version today). */
+ *  run); the minted stamp names this build's version (DS-3b). A newer
+ *  build's UNREADABLE stamp (a newer format version) answers
+ *  `newer_version` with no version fact — a foreign format is never
+ *  interpreted, so this build cannot name its version. */
 async function identityForChosenFolder(folder: string): Promise<{ identity: LibraryIdentity } | { refused: DataDirectoryRefusal }> {
 	const identityRead = await readLibraryIdentity(folder);
 	switch (identityRead.status) {
@@ -332,7 +335,7 @@ async function identityForChosenFolder(folder: string): Promise<{ identity: Libr
 		case "none": {
 			const identity = mintLibraryIdentity();
 			try {
-				await writeLibraryStamp(folder, identity.libraryToken);
+				await writeLibraryStamp(folder, identity.libraryToken, getCurrentVersion());
 			} catch (error) {
 				const refusal = refusalOfWriteFailure(error, folder);
 				if (refusal !== null) return { refused: refusal };

@@ -63,8 +63,9 @@ import {
 	reconfirmActiveIdentity,
 	type LibraryIdentity,
 } from "./data-directory/selection-store.js";
-import { readLibraryIdentity, readLibraryStamp, writeLibraryStamp } from "./data-directory/library-stamp.js";
+import { readLibraryIdentity, readLibraryStamp, refreshLibraryStampVersion, writeLibraryStamp } from "./data-directory/library-stamp.js";
 import { isAccessRefusalCode } from "./data-directory/location-refusal.js";
+import { getCurrentVersion } from "./updater.js";
 
 /** The pass's injectable seams — the swap's own (the wrapper forwards them
  *  verbatim). */
@@ -181,7 +182,7 @@ async function reconfirmRestoredLibrary(settingsFile: string, dataDir: string): 
 			);
 	}
 	if (stampDue) {
-		await writeLibraryStamp(dataDir, identity.libraryToken);
+		await writeLibraryStamp(dataDir, identity.libraryToken, getCurrentVersion());
 	}
 	await reconfirmActiveIdentity(settingsFile, { activeLocation: dataDir, activeIdentity: identity });
 }
@@ -231,6 +232,21 @@ export async function prepareBootDataLocation(
 			await compareLibraryIdentity(dataDir, activeLocation.activeIdentity);
 		}
 		await probeLocationWritable(dataDir);
+		// The library is now open for writing (DS-3b): a stamp that names
+		// another version — or none (a pre-DS-3b stamp) — is refreshed in
+		// place, same token, this build's version. A read-only root never
+		// reaches here (the probe above refuses it); a refresh that still
+		// fails is logged and the start continues — the version fact is
+		// never worth a refused boot.
+		try {
+			if (await refreshLibraryStampVersion(dataDir, getCurrentVersion())) {
+				console.log(`[data-root] Library stamp's app version refreshed: ${dataDir}`);
+			}
+		} catch (error) {
+			console.warn(
+				`[data-root] The library stamp's version refresh failed; the start continues (${error instanceof Error ? error.message : String(error)})`,
+			);
+		}
 	}
 	return outcome;
 }

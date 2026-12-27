@@ -6,16 +6,18 @@
  * stamp and reuses its token wherever one is readable, and mints only
  * where the library has none; a later check (DS-8) re-reads and compares.
  *
- * Pins the round-trip, the strict parser's refusals (absent, unreadable,
- * malformed, wrong version, garbage token — the disk's truth, never a
- * throw), the confirmation path's three answers (reusable — this build's
- * version or a newer version's valid shape; none — the mint set;
- * newer-unreadable — never overwritten, never minted over), the
- * fresh-library directory creation, the writer's plain last-write-wins
- * semantics (the transaction reaches it only on the mint path), and the
- * plan's other side of the seed's exclusion: identity TRAVELS with the
- * library, so the stamp is deliberately NOT on the data-dir exclusion
- * list.
+ * Pins the round-trip (the token and — DS-3b — the app version beside it,
+ * the pre-DS-3b shape reading as null), the strict parser's refusals
+ * (absent, unreadable, malformed, wrong version, garbage token — the
+ * disk's truth, never a throw), the confirmation path's three answers
+ * (reusable — this build's version or a newer version's valid shape; none
+ * — the mint set; newer-unreadable — never overwritten, never minted
+ * over), the open-for-writing refresh (same token, new version; a newer
+ * format version never rewritten), the fresh-library directory creation,
+ * the writer's plain last-write-wins semantics (the transaction reaches it
+ * only on the mint path), and the plan's other side of the seed's
+ * exclusion: identity TRAVELS with the library, so the stamp is
+ * deliberately NOT on the data-dir exclusion list.
  *
  * mkdtemp `vt-library-stamp-` roots; no manual rm (the test:file wrapper's
  * private TEMP root is swept on exit). No env mutations, no doubles —
@@ -33,6 +35,7 @@ import {
 	parseLibraryStampIdentity,
 	readLibraryIdentity,
 	readLibraryStamp,
+	refreshLibraryStampVersion,
 	writeLibraryStamp,
 } from "../src/server/data-directory/library-stamp.js";
 import { DATA_DIR_EXCLUSIONS } from "../src/domain/backup/backup-inventory.js";
@@ -53,14 +56,39 @@ async function refusalOf(action: () => Promise<unknown>): Promise<unknown> {
 }
 
 describe("write → read round-trip", () => {
-	it("writes <data>/.vibe-tavern-library-stamp.json and reads the token back", async () => {
+	it("writes <data>/.vibe-tavern-library-stamp.json and reads the token and the app version back", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		await writeLibraryStamp(dataDir, TOKEN_A, "9.9.9-test");
+		expect(await readLibraryStamp(dataDir)).toEqual({
+			formatVersion: LIBRARY_STAMP_FORMAT_VERSION,
+			libraryToken: TOKEN_A,
+			appVersion: "9.9.9-test",
+		});
+		expect(await Bun.file(libraryStampPath(dataDir)).exists()).toBe(true);
+	});
+
+	it("a write without the version is the pre-DS-3b shape — the absent field reads as null, the token unchanged", async () => {
 		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
 		await writeLibraryStamp(dataDir, TOKEN_A);
 		expect(await readLibraryStamp(dataDir)).toEqual({
 			formatVersion: LIBRARY_STAMP_FORMAT_VERSION,
 			libraryToken: TOKEN_A,
+			appVersion: null,
 		});
-		expect(await Bun.file(libraryStampPath(dataDir)).exists()).toBe(true);
+	});
+
+	it("an appVersion that is not a non-empty string reads as null — display metadata, never a gate", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		await Bun.write(
+			libraryStampPath(dataDir),
+			`${JSON.stringify({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken: TOKEN_A, appVersion: 42 })}\n`,
+		);
+		expect((await readLibraryStamp(dataDir))?.appVersion).toBeNull();
+		await Bun.write(
+			libraryStampPath(dataDir),
+			`${JSON.stringify({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken: TOKEN_A, appVersion: "" })}\n`,
+		);
+		expect((await readLibraryStamp(dataDir))?.appVersion).toBeNull();
 	});
 
 	it("creates the library directory when absent — a fresh library's first durable write", async () => {
@@ -129,16 +157,27 @@ describe("read — the disk's truth, never a throw", () => {
 });
 
 describe("the confirmation path's read — the library's own identity, three answers", () => {
-	it("this build's valid stamp → reusable, its token", () => {
+	it("this build's valid stamp → reusable, its token and its app version", () => {
 		expect(
 			parseLibraryStampIdentity({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken: TOKEN_A }),
-		).toEqual({ status: "reusable", libraryToken: TOKEN_A });
+		).toEqual({ status: "reusable", libraryToken: TOKEN_A, appVersion: null });
+		expect(
+			parseLibraryStampIdentity({
+				formatVersion: LIBRARY_STAMP_FORMAT_VERSION,
+				libraryToken: TOKEN_A,
+				appVersion: "1.2.3",
+			}),
+		).toEqual({ status: "reusable", libraryToken: TOKEN_A, appVersion: "1.2.3" });
 	});
 
-	it("a NEWER format version with a valid token shape → reusable — read and reused, never overwritten", () => {
+	it("a NEWER format version with a valid token shape → reusable, its token — the version fact stays null: a foreign format's fields are never interpreted", () => {
 		expect(
-			parseLibraryStampIdentity({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION + 1, libraryToken: TOKEN_A }),
-		).toEqual({ status: "reusable", libraryToken: TOKEN_A });
+			parseLibraryStampIdentity({
+				formatVersion: LIBRARY_STAMP_FORMAT_VERSION + 1,
+				libraryToken: TOKEN_A,
+				appVersion: "9.9.9",
+			}),
+		).toEqual({ status: "reusable", libraryToken: TOKEN_A, appVersion: null });
 	});
 
 	it("a newer format version with an INVALID token shape → newer-unreadable — never overwritten, never minted over", () => {
@@ -168,7 +207,51 @@ describe("the confirmation path's read — the library's own identity, three ans
 		await Bun.write(libraryStampPath(dataDir), "{not json");
 		expect(await readLibraryIdentity(dataDir)).toEqual({ status: "none" });
 		await writeLibraryStamp(dataDir, TOKEN_A);
-		expect(await readLibraryIdentity(dataDir)).toEqual({ status: "reusable", libraryToken: TOKEN_A });
+		expect(await readLibraryIdentity(dataDir)).toEqual({ status: "reusable", libraryToken: TOKEN_A, appVersion: null });
+	});
+});
+
+describe("refreshLibraryStampVersion — the open-for-writing refresh (DS-3b)", () => {
+	it("a stamp naming another version is rewritten with the running one — the token never changes", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		await writeLibraryStamp(dataDir, TOKEN_A, "0.0.1-old");
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(true);
+		expect(await readLibraryStamp(dataDir)).toEqual({
+			formatVersion: LIBRARY_STAMP_FORMAT_VERSION,
+			libraryToken: TOKEN_A,
+			appVersion: "9.9.9-test",
+		});
+	});
+
+	it("a pre-DS-3b stamp (no field) gains the version — the null case the refresh exists for", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		await writeLibraryStamp(dataDir, TOKEN_A);
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(true);
+		expect((await readLibraryStamp(dataDir))?.appVersion).toBe("9.9.9-test");
+		expect((await readLibraryStamp(dataDir))?.libraryToken).toBe(TOKEN_A);
+	});
+
+	it("a stamp already naming the running version is left alone — no write", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		await writeLibraryStamp(dataDir, TOKEN_A, "9.9.9-test");
+		const before = await Bun.file(libraryStampPath(dataDir)).text();
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(false);
+		expect(await Bun.file(libraryStampPath(dataDir)).text()).toBe(before);
+	});
+
+	it("an absent or unreadable stamp answers false — nothing this build refreshes", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(false);
+		await Bun.write(libraryStampPath(dataDir), "{not json");
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(false);
+	});
+
+	it("a NEWER format version is never rewritten — the strict reader refuses it, the bytes stand untouched", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-library-stamp-"));
+		const newerBytes = `${JSON.stringify({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION + 1, libraryToken: TOKEN_A })}\n`;
+		await Bun.write(libraryStampPath(dataDir), newerBytes);
+		expect(await refreshLibraryStampVersion(dataDir, "9.9.9-test")).toBe(false);
+		expect(await Bun.file(libraryStampPath(dataDir)).text()).toBe(newerBytes);
 	});
 });
 

@@ -19,14 +19,15 @@
  * ARE the contract between this module and startup-failure.ts.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyPendingRestore, type ApplyPendingRestoreInput, type PendingRestoreOutcome } from "../src/server/pending-restore.js";
 import { readLiveRestoreMarker } from "../src/domain/backup/pending-restore-marker-live.js";
 import { StartupRefusedError, classifyStartupCause } from "../src/server/startup-failure.js";
 import { prepareBootDataLocation } from "../src/server/startup-data-location.js";
-import { writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import { getCurrentVersion } from "../src/server/updater.js";
+import { LIBRARY_STAMP_FILENAME, libraryStampPath, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
 import {
 	mintLibraryIdentity,
 	newSelectionRecord,
@@ -212,6 +213,73 @@ describe("prepareBootDataLocation — no record governs the boot", () => {
 	});
 });
 
+describe("prepareBootDataLocation — the open-for-writing version refresh (DS-3b)", () => {
+	it("a standing library whose stamp predates the field is refreshed — the token kept, the version the ONE accessor names", async () => {
+		const planted = await plantedLibrary();
+		// plantedLibrary's stamp is a pre-DS-3b write (no appVersion).
+		expect((await readLibraryStamp(planted.dataDir))?.appVersion).toBeNull();
+
+		const outcome = await prepareBootDataLocation(passInput(planted));
+
+		expect(outcome?.status).toBe("no-marker");
+		const stamp = await readLibraryStamp(planted.dataDir);
+		expect(stamp?.libraryToken).toBe(planted.activeIdentity.libraryToken);
+		expect(stamp?.appVersion).toBe(getCurrentVersion());
+	});
+
+	it("a stamp already naming the running version passes the boot untouched", async () => {
+		const planted = await plantedLibrary();
+		await writeLibraryStamp(planted.dataDir, planted.activeIdentity.libraryToken, getCurrentVersion());
+		const before = await Bun.file(libraryStampPath(planted.dataDir)).text();
+
+		const outcome = await prepareBootDataLocation(passInput(planted));
+
+		expect(outcome?.status).toBe("no-marker");
+		expect(await Bun.file(libraryStampPath(planted.dataDir)).text()).toBe(before);
+	});
+
+	it("a failed refresh never blocks the start — a read-protected stamp file leaves the bytes as they were", async () => {
+		const planted = await plantedLibrary();
+		const stampFile = libraryStampPath(planted.dataDir);
+		const before = await Bun.file(stampFile).text();
+		await chmod(stampFile, 0o444);
+
+		let outcome: PendingRestoreOutcome | undefined;
+		let thrown: unknown = null;
+		try {
+			outcome = await prepareBootDataLocation(passInput(planted));
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeNull();
+		expect(outcome?.status).toBe("no-marker");
+		// The refresh was skipped, not silently half-done: the stamp's bytes
+		// stand as the previous version wrote them.
+		expect(await Bun.file(stampFile).text()).toBe(before);
+		expect((await readLibraryStamp(planted.dataDir))?.appVersion).toBeNull();
+		await chmod(stampFile, 0o644);
+	});
+
+	it("a newer format version's stamp is never refreshed — the strict read refuses it before any write", async () => {
+		const planted = await plantedLibrary();
+		const newerBytes = `${JSON.stringify({ formatVersion: 99, libraryToken: planted.activeIdentity.libraryToken })}\n`;
+		await Bun.write(join(planted.dataDir, LIBRARY_STAMP_FILENAME), newerBytes);
+
+		let thrown: unknown = null;
+		try {
+			await prepareBootDataLocation(passInput(planted));
+		} catch (error) {
+			thrown = error;
+		}
+
+		// The identity comparison refuses the newer format version as such
+		// (a missing stamp to the comparison) — the refresh is never reached.
+		expect(thrown).toBeInstanceOf(StartupRefusedError);
+		expect(await Bun.file(join(planted.dataDir, LIBRARY_STAMP_FILENAME)).text()).toBe(newerBytes);
+	});
+});
+
 describe("prepareBootDataLocation — a restore applied at this boot re-confirms the record", () => {
 	/** The fake swap: answers `applied` without touching the disk, with the
 	 *  result's whole shape — the recorded facts are the hook's own, and a
@@ -274,9 +342,11 @@ describe("prepareBootDataLocation — a restore applied at this boot re-confirms
 		if (read.status !== "ok") throw new Error("the re-confirmed record must read back ok");
 		expect(read.record.activeIdentity.libraryToken).toBe(read.record.activeIdentity.libraryToken);
 		expect(read.record.activeIdentity.libraryToken).not.toBe(identity.libraryToken);
-		const { readLibraryStamp } = await import("../src/server/data-directory/library-stamp.js");
 		const stamp = await readLibraryStamp(dataDir);
 		expect(stamp?.libraryToken).toBe(read.record.activeIdentity.libraryToken);
+		// The mint is a write (DS-3b): the restored library's fresh stamp
+		// names the running version through the ONE accessor.
+		expect(stamp?.appVersion).toBe(getCurrentVersion());
 	});
 
 	it("a restored library whose stamp was written by a NEWER build with an unreadable token refuses loudly — never overwritten", async () => {
