@@ -96,6 +96,7 @@ async function main() {
 			logsDir: paths.logsDir,
 			extraDataDirs: [paths.traceDir],
 			activeLocation: paths.location,
+			dataDirectory: paths.dataDirectory,
 		};
 	};
 	let boot: RuntimeBootPaths;
@@ -180,6 +181,7 @@ async function main() {
 		shutdownSignals: ["SIGINT", "SIGTERM", "SIGHUP"],
 		missingFrontendMessage: "Frontend not found. Install the web/ directory next to the executable.",
 		activeLocation: boot.activeLocation,
+		dataDirectory: boot.dataDirectory,
 		resolveBoot,
 	}).catch((err) => {
 		console.error("[standalone] Fatal error:", err);

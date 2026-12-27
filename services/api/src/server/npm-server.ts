@@ -87,6 +87,7 @@ async function main() {
 			logsDir: paths.logsDir,
 			extraDataDirs: [paths.traceDir],
 			activeLocation: paths.location,
+			dataDirectory: paths.dataDirectory,
 		};
 	};
 	let boot: RuntimeBootPaths;
@@ -149,6 +150,7 @@ async function main() {
 		missingFrontendMessage:
 			"Frontend not found in the installed package. Reinstall with: bun add -g vibe-tavern@latest",
 		activeLocation: boot.activeLocation,
+		dataDirectory: boot.dataDirectory,
 		resolveBoot,
 	}).catch((err) => {
 		console.error("[npm] Fatal error:", err);

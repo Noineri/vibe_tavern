@@ -114,6 +114,11 @@ export type BootFirstUse =
  *  the first-use row that decided it. */
 export interface ResolvedBootDataRoot {
 	readonly kind: "resolved";
+	/** The channel this resolution ran for — the ONE classifier's answer
+	 *  (the corrections' DS-1 line: never a second classification). The
+	 *  capability facts carrier (dataDirectoryFactsOf) hands it to the Data
+	 *  block verbatim, so a consumer never re-detects. */
+	readonly installKind: InstallKind;
 	/** Which precedence level won (the policy's answer for the final
 	 *  derivation — after the first-use transaction, the record's location
 	 *  IS the selection the policy honors). */
@@ -166,6 +171,38 @@ export interface BootActiveLocation {
 	/** The identity the active location was last confirmed under — the token
 	 *  the comparison reads against the library's stamp. */
 	readonly activeIdentity: LibraryIdentity;
+}
+
+/** The capability facts carrier (DS-12's composition): what the Data block's
+ *  capability surface derives its managed arm from — the boot's OWN answers,
+ *  threaded from the entry points' resolution through the runtime config,
+ *  never re-derived by a consumer. `programDir` is the distribution's own
+ *  directory (the policy's `webBundleAnchor` — the ONE anchor the resolution
+ *  already carried): the portable preview's manifest source and the
+ *  application families' target. */
+export interface DataDirectoryFacts {
+	readonly decision: LocationDecision;
+	readonly settingsFile: string;
+	readonly channelDefaultDataDir: string;
+	readonly installKind: InstallKind;
+	readonly settingsFallback: SettingsLocationFallback | null;
+	readonly programDir: string;
+}
+
+/** The ONE mapping from a resolved boot onto the carrier — the resolution's
+ *  answers verbatim (the fallback's effective channel default included, the
+ *  answer the boot itself opened under). A refused boot carries no carrier:
+ *  it resolved no root, and the recovery state names itself (the recovery
+ *  surface's own inputs). */
+export function dataDirectoryFactsOf(resolution: ResolvedBootDataRoot): DataDirectoryFacts {
+	return {
+		decision: resolution.decision,
+		settingsFile: resolution.settingsFile,
+		channelDefaultDataDir: resolution.channelDefaultDataDir,
+		installKind: resolution.installKind,
+		settingsFallback: resolution.settingsFallback,
+		programDir: resolution.webBundleAnchor,
+	};
 }
 
 /** DS-8's read-only-program-folder fallback fact (the owner's decision of
@@ -307,6 +344,7 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 	if (policy.decision === "explicit-data-override") {
 		return {
 			kind: "resolved",
+			installKind,
 			decision: policy.decision,
 			dataDir: policy.dataDir,
 			dbPath: policy.dbPath,
@@ -424,6 +462,7 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 	}
 	return {
 		kind: "resolved",
+		installKind,
 		decision: final.decision,
 		dataDir: final.dataDir,
 		dbPath: final.dbPath,

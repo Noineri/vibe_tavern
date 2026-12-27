@@ -8,7 +8,7 @@
  * so every importer keeps its path (the BR-4 re-export convention).
  */
 
-import type { BootActiveLocation } from "./data-directory/boot-resolution.js";
+import type { BootActiveLocation, DataDirectoryFacts } from "./data-directory/boot-resolution.js";
 import type { StartupProgress } from "./startup-failure.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
@@ -52,6 +52,11 @@ export interface RuntimeAppConfig {
 	 *  freshly initialized or unmanaged boot — the pass's halves
 	 *  (startup-data-location.ts) skip, and today's behaviour stands. */
 	readonly activeLocation?: BootActiveLocation;
+	/** DS-12's capability facts carrier: the resolved boot's own answers
+	 *  (dataDirectoryFactsOf) for the Data block's capability surface. The
+	 *  composition in server-runtime builds the surface from it; undefined
+	 *  for an unmanaged or refused boot, where no managed facts exist. */
+	readonly dataDirectory?: DataDirectoryFacts;
 }
 
 export interface ServerRuntimeConfig {
@@ -72,6 +77,10 @@ export interface ServerRuntimeConfig {
 	/** DS-8's identity-pass input, threaded to createRuntimeApp (see
 	 *  RuntimeAppConfig.activeLocation). */
 	readonly activeLocation?: BootActiveLocation;
+	/** DS-12's capability facts carrier, threaded to createRuntimeApp (see
+	 *  RuntimeAppConfig.dataDirectory); the retryable resolution re-answers
+	 *  it per attempt. */
+	readonly dataDirectory?: DataDirectoryFacts;
 	/**
 	 * DS-8's retryable resolution: the managed entry points' ONE mapping of a
 	 * fresh `resolveStandalonePaths` answer into the config fields the
@@ -103,4 +112,7 @@ export interface RuntimeBootPaths {
 	readonly logsDir: string;
 	readonly extraDataDirs: readonly string[];
 	readonly activeLocation: BootActiveLocation | undefined;
+	/** DS-12's capability facts carrier — the resolution's own answers
+	 *  (dataDirectoryFactsOf); undefined for an unmanaged answer. */
+	readonly dataDirectory: DataDirectoryFacts | undefined;
 }

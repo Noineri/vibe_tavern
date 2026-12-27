@@ -42,7 +42,9 @@ import {
 	DataRootUnresolvedError,
 	describeBootRefusal,
 	resolveBootDataRoot,
+	dataDirectoryFactsOf,
 	type BootActiveLocation,
+	type DataDirectoryFacts,
 } from "./data-directory/boot-resolution.js";
 
 export interface StandalonePaths {
@@ -67,6 +69,11 @@ export interface StandalonePaths {
 	 *  into the runtime config); undefined for an overridden, freshly
 	 *  initialized or unmanaged boot. */
 	readonly location: BootActiveLocation | undefined;
+	/** DS-12's capability facts carrier — the resolved boot's own answers
+	 *  (dataDirectoryFactsOf), threaded to the runtime config for the Data
+	 *  block's capability surface; undefined for an unmanaged launch, which
+	 *  resolves no managed facts at all. */
+	readonly dataDirectory?: DataDirectoryFacts;
 }
 
 /** The OS-convention per-user default data dir — exported since DS-4: the
@@ -194,6 +201,9 @@ export async function resolveStandalonePaths(
 	// launch resolves nothing, an override outranks the record, a
 	// first-use initialization just created it).
 	let location: BootActiveLocation | undefined;
+	// DS-12's capability facts carrier — the resolved managed boot's answers,
+	// mapped once (dataDirectoryFactsOf); absent for every other answer.
+	let dataDirectory: DataDirectoryFacts | undefined;
 	// The web bundle's anchor — ONE derivation, the policy's answer: a
 	// resolved boot reads the anchor the policy carried (webBundleAnchor —
 	// the web bundle is independent of the selected root, so whatever
@@ -222,6 +232,7 @@ export async function resolveStandalonePaths(
 		dbPath = resolution.dbPath;
 		webBundleAnchor = resolution.webBundleAnchor;
 		location = resolution.activeLocation;
+		dataDirectory = dataDirectoryFactsOf(resolution);
 	} else {
 		// The two states a boot must never resolve a root for: the explicit
 		// first-use choice the machine never makes, and a location record
@@ -250,5 +261,6 @@ export async function resolveStandalonePaths(
 		webEnabled,
 		port: standaloneListenPort(),
 		location,
+		dataDirectory,
 	};
 }
