@@ -200,8 +200,9 @@ export function DataSettingsSection() {
   // its next expand, so a change behind a closed header costs nothing until
   // the user looks).
   const [usageReload, setUsageReload] = useState(0);
-  // The move journey (DS-13 part 2): the block's «Перенести данные…» hands
-  // its request here (a pick, or part 3's pre-picked folder); the flow
+  // The move journey (DS-13 part 2): the block's move action
+  // (`settings_data_location_move`) hands its request here (a pick, or
+  // part 3's pre-picked folder); the flow
   // consumes it and reports back. The panel slot for its progress and
   // terminal outcomes stands at the section top — the restore midway
   // panel's own place, the mockup's "same panel as the restore".

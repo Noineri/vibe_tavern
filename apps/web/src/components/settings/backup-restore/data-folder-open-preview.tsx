@@ -17,7 +17,7 @@
  *   a folder of other files is equally one without Vibe Tavern data, and
  *   its «Move here» lands in the caller's move preview, where the
  *   corrections' item 3 dedicated-subfolder preview applies) — the empty
- *   frame with «Перенести сюда» through `onMoveHere`;
+ *   frame with `settings_data_open_empty_move_here` through `onMoveHere`;
  * - a recognized library — the preview (folder, contents' counts, last
  *   changed, the no-copy / own-state / restart sentences) whose confirm
  *   sends the CONNECT binding; the contract answers a staged switch, and
@@ -52,7 +52,8 @@ export const STAGE_PANEL_CLS =
  *  and the calm accent primary (the destructive-confirm pair verbatim, the
  *  confirmDisabled dimming included: a confirm that waits never looks ready
  *  to press). The primary is exported beside the panel for the move flow's
- *  refusal frame's «Выбрать другую» / «Проверить заново». */
+ *  refusal frame's `settings_data_choose_another` /
+ *  `settings_data_check_again`. */
 const STAGE_CANCEL_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
 export const STAGE_PRIMARY_CLS =
 	"h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
@@ -169,9 +170,10 @@ interface OpenPreviewStageProps {
 	/** Whether VIBE_TAVERN_DATA_DIR sets the data folder (the staged frame's
 	 *  override sentence; the caller's capability read is the source). */
 	readonly override: boolean;
-	/** The empty frame's «Перенести сюда»: hands the folder to the caller's
-	 *  move preview (part 3's open journey passes its move journey's entry;
-	 *  the move journey passes its own preview opener). */
+	/** The empty frame's `settings_data_open_empty_move_here`: hands the
+	 *  folder to the caller's move preview (part 3's open journey passes its
+	 *  move journey's entry; the move journey passes its own preview
+	 *  opener). */
 	readonly onMoveHere: (folderPath: string) => void;
 	/** Close the stage — nothing has happened (both locations untouched). */
 	readonly onClose: () => void;

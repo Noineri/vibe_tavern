@@ -27,10 +27,10 @@
  *   honored it.
  * - Terminal outcomes: completed → the staged switch's frame (the ONE
  *   StagedSwitchFrame export; the app closes by itself — the corrections'
- *   item 2); stopped → «Остановлено», both folders unchanged; failed → the
- *   title with the agreed cause, its hint, and the untouched/partial-remains
- *   fact, with «Попробовать снова» (a fresh inspection of the same folder)
- *   and «Закрыть».
+ *   item 2); stopped → `settings_data_move_stopped_title`, both folders
+ *   unchanged; failed → the title with the agreed cause, its hint, and the
+ *   untouched/partial-remains fact, with `settings_data_try_again` (a fresh
+ *   inspection of the same folder) and `close`.
  * - Status restore (line 132): the operation id rides sessionStorage, so a
  *   reopened settings section polls the same operation and the panel
  *   returns (the page can be closed — the lead sentence promises it). An
@@ -86,7 +86,8 @@ import {
 const MOVE_OPERATION_STORAGE_KEY = "vt-data-directory-move-operation";
 
 /** The stored shape — the operation id plus the target it copies to (the
- *  failed screen's «Попробовать снова» re-inspects it after a reopen). */
+ *  failed screen's `settings_data_try_again` re-inspects it after a
+ *  reopen). */
 interface StoredMoveOperation {
 	readonly operationId: string;
 	readonly target: string;
@@ -191,8 +192,9 @@ type MoveRunning = Extract<DataDirectoryOperationStatusAnswer, { status: "runnin
 type MoveFlowState =
 	| { readonly kind: "idle" }
 	/** A refused inspection or confirm — the refusal frame. `retry` names
-	 *  the way forward the code's sentence offers: «Выбрать другую» re-opens
-	 *  the picker, «Проверить заново» re-inspects the same folder. */
+	 *  the way forward the code's sentence offers: `settings_data_choose_another`
+	 *  re-opens the picker, `settings_data_check_again` re-inspects the same
+	 *  folder. */
 	| { readonly kind: "refused"; readonly refusal: DataDirectoryRefusal; readonly target: string | null; readonly retry: "pick" | "reinspect" }
 	/** The move preview dialog up (a non-library target). */
 	| { readonly kind: "preview"; readonly answer: MoveInspected; readonly override: boolean; readonly confirming: boolean }
@@ -218,9 +220,10 @@ type MoveFlowState =
 			readonly target: string;
 	  };
 
-/** What opens the journey: the block's «Перенести данные…» (a pick) or a
- *  pre-picked folder — part 3's open journey hands its «Перенести сюда»
- *  folder straight here (the supervisor's ruling of 2026-12-27: the
+/** What opens the journey: the block's move action
+ *  (`settings_data_location_move`, a pick) or a pre-picked folder — part 3's
+ *  open journey hands its `settings_data_open_empty_move_here` folder
+ *  straight here (the supervisor's ruling of 2026-12-27: the
  *  journey stays enterable with a pre-picked folder). */
 export type DataFolderMoveRequest = { readonly kind: "pick" } | { readonly kind: "folder"; readonly path: string };
 
@@ -362,7 +365,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 		setState({ kind: "preview", answer, override: override ?? false, confirming: false });
 	};
 
-	// The block's «Перенести данные…»: the native picker, then the shared
+	// The block's move action (`settings_data_location_move`): the native
 	// inspection. A chooser that cancelled, is unavailable, or errored
 	// performs no work (the recovery surface's `no_selection` law for the
 	// same seam) — both locations stand untouched.
@@ -431,7 +434,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 	// block's action (or part 3's hand-off) opens a stage.
 	if (state.kind === "idle") return null;
 
-	// The running panel (the mockup's «Ход копирования» — the restore
+	// The running panel (the mockup's copy-progress heading — the restore
 	// panel's family): spinner, lead, the five steps with the counter on the
 	// copying row, the closing sentences, the stop button.
 	if (state.kind === "running") {
@@ -538,9 +541,9 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 	}
 
 	// The failed panel: the title with the agreed cause, its hint, the
-	// untouched/partial-remains fact, and the way forward — «Попробовать
-	// снова» re-inspects the same folder (a fresh binding), «Закрыть»
-	// returns to the block.
+	// untouched/partial-remains fact, and the way forward —
+	// `settings_data_try_again` re-inspects the same folder (a fresh
+	// binding), `close` returns to the block.
 	if (state.kind === "failed") {
 		const causeKey = MOVE_FAILURE_CAUSE_KEYS[state.refusal.code];
 		const hint = moveFailureHint(state.refusal);
@@ -574,8 +577,9 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 
 	// The refusal frame (a refused inspection or confirm): the ONE
 	// StageRefusalBody over the stage file's own panel chrome, with the
-	// code's way forward — «Выбрать другую» (the picker again) or
-	// «Проверить заново» (the same folder re-inspected) — and «Закрыть».
+	// code's way forward — `settings_data_choose_another` (the picker
+	// again) or `settings_data_check_again` (the same folder re-inspected)
+	// — and `close`.
 	if (state.kind === "refused") {
 		const retryLabel = state.retry === "pick" ? t("settings_data_choose_another") : t("settings_data_check_again");
 		const retryAction = (): void => {
