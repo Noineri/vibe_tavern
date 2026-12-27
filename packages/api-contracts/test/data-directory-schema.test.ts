@@ -244,7 +244,7 @@ const refusalFactSamples: readonly DataDirectoryRefusal[] = [
 	{ code: "writers_active" },
 	{ code: "target_reserved" },
 	{ code: "target_occupied" },
-	{ code: "unmappable_path" },
+	{ code: "unmappable_path", path: "con.txt" },
 	{ code: "newer_stamp_unreadable" },
 	{ code: "disk_full", requiredBytes: 2048, freeBytes: 1024 },
 	{ code: "disk_full", requiredBytes: null, freeBytes: null },
@@ -272,7 +272,7 @@ describe("refusal vocabulary", () => {
 	});
 
 	test("every path-carrying code refuses an empty path", () => {
-		for (const code of ["current_folder", "nested_folder", "folder_in_use", "application_directory", "application_rollback_directory", "link_escape", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed"] as const) {
+		for (const code of ["current_folder", "nested_folder", "folder_in_use", "application_directory", "application_rollback_directory", "link_escape", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed", "unmappable_path"] as const) {
 			expect(dataDirectoryRefusalSchema.safeParse({ code, path: "" }).success).toBe(false);
 		}
 	});

@@ -184,8 +184,14 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
     /** station: no agreed sentence — the publication's occupied target
      *  (a published package/library already at the destination). */
     z.object({ code: z.literal("target_occupied") }).strict(),
-    /** station: no agreed sentence — copy-operation.ts's unmappable_path. */
-    z.object({ code: z.literal("unmappable_path") }).strict(),
+    /** The walk met a file whose name cannot exist at the destination
+     *  (settings_data_refused_unmappable_path — the supervisor's provisional
+     *  sentence, ui-texts.json 2026-12-27). `path` fills the sentence's
+     *  {path}: the FIRST offender's data-dir-relative path — the walk
+     *  answers a list of offenders, the sentence names one file, and the
+     *  walk's fixed order decides which (copy-inventory.ts's refusal
+     *  order: unmappable first). */
+    z.object({ code: z.literal("unmappable_path"), path: z.string().min(1) }).strict(),
     /** station: no agreed sentence — copy-operation.ts's
      *  newer_stamp_unreadable. */
     z.object({ code: z.literal("newer_stamp_unreadable") }).strict(),

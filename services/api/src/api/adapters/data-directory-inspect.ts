@@ -168,8 +168,16 @@ function libraryFactsOf(
  *  thrown loudly, never answered as a lie. */
 function refusalOfInventory(inventory: CopyInventoryRefusal, action: DataDirectoryInspectRequest["action"]): DataDirectoryRefusal {
 	switch (inventory.reason) {
-		case "unmappable_path":
-			return { code: "unmappable_path" };
+		case "unmappable_path": {
+			// The walk answers a list of offenders; the sentence names one
+			// file — the first in the walk's fixed order. An empty list is a
+			// wiring bug, thrown loudly, never answered as a lie.
+			const offender = inventory.offenders[0];
+			if (offender === undefined) {
+				throw validation(`the copy inventory refused unmappable_path without an offender`, { action });
+			}
+			return { code: "unmappable_path", path: offender.path };
+		}
 		case "insufficient_capacity":
 			return { code: "disk_full", requiredBytes: inventory.neededBytes, freeBytes: inventory.freeBytes };
 		default:

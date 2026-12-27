@@ -26,7 +26,6 @@ import {
 	requestCopyCancellation,
 	runCopyOperation,
 	type CopyOperationInput,
-	type CopyOperationRefused,
 } from "../../domain/data-directory/copy-operation.js";
 import { getActivePortableComposition } from "../../domain/data-directory/portable-composition-guard.js";
 import {
@@ -34,7 +33,6 @@ import {
 	stagePortableProgram,
 	type PortablePackagePublished,
 	type PortableProgramStaged,
-	type ShippedProgramRefusal,
 } from "../../domain/data-directory/portable-package.js";
 import { stagePortableData, type PortableDataStaged } from "../../domain/data-directory/portable-package-data.js";
 import { streamFileToFile } from "../../domain/data-directory/copy-stream.js";
@@ -42,6 +40,7 @@ import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type Targe
 import type { DataDirectoryInspectDeps } from "./data-directory-inspect.js";
 import { inspectionInputs, inspectionStorageRefusal, wireLeftBehind } from "./data-directory-inspect.js";
 import { consumePreviewBinding } from "./data-directory-preview-binding.js";
+import { refusalOfCopyRefusal, refusalOfPortableRefusal, stagingConflictRefusal } from "./data-directory-refusal-mapping.js";
 
 /**
  * The confirm and the operation lifecycle (DATA_DIRECTORY_SWITCH_PLAN
@@ -151,79 +150,11 @@ function wirePhase(journalPhase: CopyOperationPhase): DataDirectoryOperationPhas
 	}
 }
 
-/** The store's staging conflicts (a missing, rejected or uninitialized
- *  record — the copy operation's own staging-refused family) onto the
- *  wire: the settings side refused the switch's staging, DS-8's
- *  settings_unwritable family. The {path} is the settings file itself —
- *  the fact the sentence names. */
-function stagingConflictRefusal(settingsFile: string): DataDirectoryRefusal {
-	return { code: "folder_unwritable", path: settingsFile };
-}
-
-/** The copy operation's refusal reasons onto the wire, one to one — the
- *  coordination family folds onto `busy` (the schema's own doc), the
- *  verification family onto `checksum`, the stale copy onto
- *  `files_changed`; every other reason names its own arm. */
-function refusalOfCopyRefusal(refused: CopyOperationRefused, target: string): DataDirectoryRefusal {
-	switch (refused.reason) {
-		case "copy_in_progress":
-		case "restore_hold_active":
-		case "update_in_progress":
-			return { code: "busy" };
-		case "writers_active":
-			return { code: "writers_active" };
-		case "unmappable_path":
-			return { code: "unmappable_path" };
-		case "target_reserved":
-			return { code: "target_reserved" };
-		case "newer_stamp_unreadable":
-			return { code: "newer_stamp_unreadable" };
-		case "target_changed_after_preview":
-			return { code: "folder_changed", path: target };
-		case "db_check_failed":
-		case "staged_content_mismatch":
-			return { code: "checksum" };
-		case "source_changed_during_copy":
-			return { code: "files_changed" };
-		case "target_occupied":
-			return { code: "target_occupied" };
-	}
-}
-
-/** The composition's refusal reasons onto the wire — the copy mapping's
- *  portable siblings. The program's own refusal rides `program_unverified`
- *  with the shipped check's reason verbatim (the schema's doc; the
- *  structural families joined the enum with the DS-12 wiring). The
- *  movements' internal sequencing guards (program_not_staged,
- *  data_not_staged) cannot fire over a wiring that chains the movements —
- *  thrown loudly, never answered as a lie. */
-function refusalOfPortableRefusal(reason: string, sourceReason: ShippedProgramRefusal["reason"] | null): DataDirectoryRefusal {
-	switch (reason) {
-		case "copy_in_progress":
-		case "restore_hold_active":
-		case "update_in_progress":
-			return { code: "busy" };
-		case "target_reserved":
-			return { code: "target_reserved" };
-		case "source_program_refused":
-			return { code: "program_unverified", reason: sourceReason ?? "payload_manifest_missing" };
-		case "source_program_changed":
-			return { code: "files_changed" };
-		case "staged_program_mismatch":
-		case "staged_selection_mismatch":
-		case "staged_content_mismatch":
-		case "db_check_failed":
-			return { code: "checksum" };
-		case "newer_stamp_unreadable":
-			return { code: "newer_stamp_unreadable" };
-		case "unmappable_path":
-			return { code: "unmappable_path" };
-		case "target_occupied":
-			return { code: "target_occupied" };
-		default:
-			throw validation(`the portable composition refused with a family the wiring cannot carry`, { reason });
-	}
-}
+/** The copy family's wire refusal mappings (staging conflicts, the copy
+ *  operation's and the portable composition's reasons onto the vocabulary)
+ *  live in their own module — data-directory-refusal-mapping.ts, the ONE
+ *  home, extracted at the 800-line ratchet when the unmappable_path arm
+ *  grew its {path} fact. */
 
 /** The operation directory beside the target, when it still stands — the
  *  failed arm's partialCopyPath (null when the cleanup released it). */
@@ -346,7 +277,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			onProgramFileStaged: progressOf(record),
 		});
 		if (program.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(program.reason, program.source?.reason ?? null));
+			await settleRefused(record, refusalOfPortableRefusal(program.reason, program.source?.reason ?? null, null));
 			return;
 		}
 		const data = await stagePortableData({
@@ -360,7 +291,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			onDataFileStaged: progressOf(record),
 		});
 		if (data.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(data.reason, null));
+			await settleRefused(record, refusalOfPortableRefusal(data.reason, null, data.path ?? null));
 			return;
 		}
 		const published = await publishPortablePackage({
@@ -369,7 +300,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			updateInFlight: deps.updateInFlight,
 		});
 		if (published.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(published.reason, null));
+			await settleRefused(record, refusalOfPortableRefusal(published.reason, null, null));
 			return;
 		}
 		settlePortableCompleted(record, program, data, published);

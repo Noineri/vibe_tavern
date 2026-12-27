@@ -571,7 +571,14 @@ async function runCopyHere(named: Extract<ReturnType<typeof namedState>, { state
 			return { status: "refused", refusal: { code: "insufficient_space", requiredBytes: inventory.neededBytes } };
 		}
 		if (inventory.reason === "unmappable_path") {
-			return { status: "refused", refusal: { code: "unmappable_path" } };
+			// The walk answers a list of offenders; the sentence names one
+			// file — the first in the walk's fixed order. An empty list is a
+			// wiring bug, thrown loudly, never answered as a lie.
+			const offender = inventory.offenders[0];
+			if (offender === undefined) {
+				throw validation(`the first-use copy's inventory refused unmappable_path without an offender`, { reason: inventory.reason });
+			}
+			return { status: "refused", refusal: { code: "unmappable_path", path: offender.path } };
 		}
 		throw validation(`the first-use copy's inventory refused with a family the same-pc walk cannot produce`, { reason: inventory.reason });
 	}

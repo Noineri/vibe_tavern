@@ -228,7 +228,7 @@ describe("the move arm", () => {
 			await Bun.write(unfriendly, "c".repeat(7));
 		}
 		const unmappable = refusalOf(await inspect(world, "move", join(world.root, "destination")));
-		expect(unmappable).toEqual({ code: "unmappable_path" });
+		expect(unmappable).toEqual({ code: "unmappable_path", path: "con.txt" });
 
 		const shortWorld = await freshWorld();
 		shortWorld.probeAnswer = 10;
