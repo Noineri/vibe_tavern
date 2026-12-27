@@ -11,6 +11,8 @@
  * api-save-btn retry button. Several paragraphs and up to two buttons
  * replace the sibling's one paragraph and one button; the steps list, the
  * copy action and the details disclosure are this screen's additions.
+ * forks: 1 — FirstUseScreen.tsx (DS-14's first-use choice, the same
+ * column and Logo with option rows per the mockup).
  *
  * Named deviation from the sibling's root: the sibling is `h-screen
  * overflow-hidden` with `justify-center` on the flex parent — a centered
