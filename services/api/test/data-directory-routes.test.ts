@@ -19,6 +19,8 @@ import {
 import { HOST_ACTIONS_LOCAL_MESSAGE } from "../src/api/routes/fs.js";
 import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
 import { recoveryErrorResponse } from "../src/server/recovery-app.js";
+import { createApiRouter } from "../src/api/routes/index.js";
+import { makeRuntimeApi } from "./routes-test-builders.js";
 import type { DataDirectoryRuntimeApi } from "../src/api/contract/data-directory-api.js";
 
 type ActionSurface = Pick<
@@ -181,5 +183,41 @@ describe("createDataDirectoryActionRoutes — the gated host routes", () => {
 		const switchCancel = await app.request(DATA_DIRECTORY_SWITCH_CANCEL_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body });
 		expect(switchCancel.status).toBe(200);
 		expect(calls.cancelSwitch).toBe(1);
+	});
+});
+
+describe("createApiRouter — the data-directory action mount (DS-12 composition)", () => {
+	/** The FULL composed router over a runtime whose dataDirectory is the
+	 *  counting surface — the mount routes/index.ts serves in production
+	 *  (the remote-address middleware rides the wrapper: the real app
+	 *  factory sets it the same way). */
+	function composedAppWithPeer(peerIp: string) {
+		const { calls, surface } = fakeSurface();
+		const runtime = makeRuntimeApi({ dataDirectory: surface });
+		const app = new Hono<{ Variables: { remoteIp: string } }>();
+		app.onError(recoveryErrorResponse);
+		app.use("*", createRemoteAddressMiddleware(() => peerIp));
+		app.route("/", createApiRouter(runtime));
+		return { app, calls };
+	}
+
+	it("the composed router serves the capability locally and gates inspect for a remote peer", async () => {
+		const local = composedAppWithPeer(LOCAL);
+		const capability = await local.app.request(DATA_DIRECTORY_CAPABILITY_PATH);
+		expect(capability.status).toBe(200);
+		expect(dataDirectoryCapabilitySchema.parse(await capability.json())).toEqual({ status: "unavailable", reason: "docker" });
+		expect(local.calls.capability).toBe(1);
+
+		const remote = composedAppWithPeer(REMOTE);
+		const target = join(tmpdir(), "vt-ds12-composed-target");
+		const inspect = await remote.app.request(DATA_DIRECTORY_INSPECT_PATH, {
+			method: "POST",
+			headers: REMOTE_TOKEN,
+			body: JSON.stringify({ action: "move", path: target }),
+		});
+		expect(inspect.status).toBe(403);
+		const body = (await inspect.json()) as { error: string };
+		expect(body.error).toBe(HOST_ACTIONS_LOCAL_MESSAGE);
+		expect(remote.calls.inspect).toBe(0);
 	});
 });

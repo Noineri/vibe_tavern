@@ -64,7 +64,7 @@ import { createDirectorSwipeGenerationDelegate } from "../../domain/director/dir
 import { createServerBusyAnswer } from "../../server/server-busy.js";
 import { createAiAssistantDeps } from "../../domain/ai-assistant/ai-assistant-deps.js";
 import { brandId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
-import { notFound } from "../../shared/errors.js";
+import { notFound, internal } from "../../shared/errors.js";
 import type { SkillLibraryService } from "../../domain/coauthor/skills/skill-library.js";
 import type { DiceService } from "../../domain/dice/dice-service.js";
 import type { ExperienceService } from "../../domain/interactive/experience-service.js";
@@ -124,6 +124,9 @@ export class RuntimeApiAdapter implements RuntimeApi {
 	readonly agentThreadProposals: AgentThreadProposalAdapter;
 	readonly agentFeed: AgentFeedAdapter;
 	readonly sidechatSearch: SidechatSearchAdapter;
+	/** The Data block's action slice (DS-12) — the composed boot always wires
+	 *  the real surface (server-runtime); a harness without it fails closed. */
+	readonly dataDirectory: RuntimeApi["dataDirectory"];
 
 	constructor(
 		stores: StoreContainer,
@@ -179,6 +182,13 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		 * closes the flow manager's loopback listeners at shutdown. */
 		providerOAuthApi?: ProviderOAuthAdapterInstance,
 		endpointsMirror?: OpenRouterEndpointsMirror,
+		/** DS-12: the composed data-directory action surface (the capability,
+		 * the ONE preview, the confirm, the lifecycle and the cancels). Optional
+		 * so lifecycle-only harnesses can omit it — the member then fails
+		 * closed on every call instead of silently misbehaving. Production
+		 * (server-runtime) always injects the real surface, composed over the
+		 * boot's own facts. */
+		dataDirectoryApi?: RuntimeApi["dataDirectory"],
 	) {
 		const bootstrapAdapter = new BootstrapAdapter(sessionRuntime);
 		this.bootstrap = bootstrapAdapter.bootstrap;
@@ -239,6 +249,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		// SO-24: fail-closed when unwired (see the constructor param comment);
 		// the real adapter owns the flow manager and its listener teardown.
 		this.providerOAuth = providerOAuthApi ?? createUnavailableProviderOAuthApi("no provider OAuth runtime was wired");
+		this.dataDirectory = dataDirectoryApi ?? createUnavailableDataDirectoryApi("no data-directory runtime was wired");
 		this.proxy = new ProxyAdapter(proxyService);
 		this.preset = new PresetAdapter(promptPresetService);
 		this.importExport = new ImportExportAdapter(sessionRuntime);
@@ -353,6 +364,26 @@ export class RuntimeApiAdapter implements RuntimeApi {
  *   streaming regenerate with the DMT-13 `requestInstruction`). Resolved
  *   lazily per allowed request (the DMT-23 seam's contract).
  */
+/**
+ * The data-directory action slice's fail-closed double (the SO-24
+ * createUnavailableProviderOAuthApi precedent): a harness that omits the
+ * surface gets a member that throws a labeled internal on every call —
+ * never a silently wrong answer about where the user's data lives.
+ */
+export function createUnavailableDataDirectoryApi(reason: string): RuntimeApi["dataDirectory"] {
+	const refuse = (): never => {
+		throw internal(`The data-directory slice is not available in this process: ${reason}`);
+	};
+	return {
+		readCapability: () => refuse(),
+		inspectDataDirectory: () => refuse(),
+		confirmDataDirectory: () => refuse(),
+		readOperationStatus: () => refuse(),
+		cancelOperation: () => refuse(),
+		cancelPendingSwitch: () => refuse(),
+	};
+}
+
 export function wireDirectorMessageDelegates(deps: {
 	readonly stores: StoreContainer;
 	readonly sessionRuntime: SessionRuntime;

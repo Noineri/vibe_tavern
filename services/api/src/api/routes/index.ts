@@ -47,6 +47,7 @@ import { createAgentThreadEventsRoutes } from "./agent-thread-events.js";
 import { createAgentFeedRoutes } from "./agent-feed.js";
 import { createSidechatSearchRoutes } from "./sidechat-search.js";
 import { createAgentBranchSidechatRoutes } from "./agent-branch-sidechat.js";
+import { createDataDirectoryActionRoutes } from "./data-directory.js";
 
 export type { RuntimeApi } from "../contract/runtime-api.js";
 
@@ -99,6 +100,7 @@ export function createApiRouter(runtime: RuntimeApi) {
     .route("/", createSamplerSetRoutes(runtime.samplerSets))
     .route("/", createFormatTemplateRoutes(runtime.formatTemplates))
     .route("/", createAiInstructionTemplateRoutes(runtime.aiInstructionTemplates))
+    .route("/", createDataDirectoryActionRoutes(runtime.dataDirectory))
   ;
 }
 

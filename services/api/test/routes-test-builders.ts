@@ -67,9 +67,10 @@ export function makeRuntimeApi(
 			agentPlan: uncalled("agentPlan"),
 			storyDeck: uncalled("storyDeck"),
 			samplerSets: uncalled("samplerSets"),
-			formatTemplates: uncalled("formatTemplates"),
-			aiInstructionTemplates: uncalled("aiInstructionTemplates"),
-			...provided,
+				formatTemplates: uncalled("formatTemplates"),
+				aiInstructionTemplates: uncalled("aiInstructionTemplates"),
+				dataDirectory: uncalled("dataDirectory"),
+				...provided,
 		} satisfies Record<keyof RuntimeApi, unknown>,
 		label,
 	);

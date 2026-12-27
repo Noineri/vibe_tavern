@@ -11,6 +11,7 @@ import type {
   StoryDeckRuntimeApi,
 } from "./runtime-api.js";
 import type { TrackerTemplateApi } from "./tracker-template-api.js";
+import type { DataDirectoryRuntimeApi } from "./data-directory-api.js";
 import type { AgentFeedRuntimeApi } from "./agent-feed-api.js";
 import type { SidechatSearchRuntimeApi } from "./sidechat-search-api.js";
 import type { UserThemeRuntimeApi } from "./user-theme-api.js";
@@ -78,4 +79,14 @@ export interface RuntimeApi extends TrackerTemplateApi {
   samplerSets: SamplerSetRuntimeApi;
   formatTemplates: FormatTemplateRuntimeApi;
   aiInstructionTemplates: AiInstructionTemplateRuntimeApi;
+  /** The Data block's action slice (DATA_DIRECTORY_SWITCH_PLAN DS-12): the
+   *  capability, the ONE preview, the confirm and the operation lifecycle
+   *  with its cancels — the routes the composed boot serves. The RECOVERY
+   *  slice (readRecoveryStatus/runRecoveryAction) is deliberately NOT here:
+   *  it mounts where the boot refused (the recovery app's data-directory
+   *  routes), never on the main app. */
+  dataDirectory: Pick<
+    DataDirectoryRuntimeApi,
+    "readCapability" | "inspectDataDirectory" | "confirmDataDirectory" | "readOperationStatus" | "cancelOperation" | "cancelPendingSwitch"
+  >;
 }
