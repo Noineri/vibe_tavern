@@ -3,7 +3,6 @@ import type { z } from "zod";
 
 import {
 	DATA_DIRECTORY_INSPECT_ACTIONS,
-	DATA_DIRECTORY_INSTALL_KINDS,
 	DATA_DIRECTORY_OPERATION_PHASES,
 	DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS,
 	dataDirectoryCancelAnswerSchema,
@@ -22,7 +21,6 @@ import {
 	dataDirectoryRemoveOverrideRequestSchema,
 	dataDirectorySwitchCancelAnswerSchema,
 	type DataDirectoryCapability,
-	type DataDirectoryInstallKind,
 	type DataDirectoryOperationPhase,
 	type DataDirectoryRecoveryStatus,
 	type DataDirectoryRefusal,
@@ -55,15 +53,12 @@ const DRIVE = "D:";
 const ACTIVE_ROOT = `${DRIVE}/vibe-current`;
 const CHOSEN = `${DRIVE}/vibe-chosen`;
 
-// The install-kind literal list in data-directory-schema.ts mirrors the ONE
-// classifier (services/api/src/domain/update/install-kind.ts InstallKind) —
-// this package cannot import it, so the mirror is pinned by value here.
-describe("install-kind mirror", () => {
-	test("keeps exactly the classifier's six kinds", () => {
-		const sortedKinds: readonly DataDirectoryInstallKind[] = [...DATA_DIRECTORY_INSTALL_KINDS].sort();
-		expect(sortedKinds).toEqual(["android", "dev", "docker", "inno-setup", "npm", "standalone"]);
-	});
-});
+// The install kinds' mirror test went with DS-3b's derivation: the
+// classifier's InstallKind is now derived FROM this package's
+// DATA_DIRECTORY_INSTALL_KINDS (services/api/src/domain/update/
+// install-kind.ts imports the type), so the list can no longer drift from
+// the classifier — the derivation's pin lives beside the classifier
+// (install-kind.test.ts), which can import both sides.
 
 // ─── Capability ──────────────────────────────────────────────────────────────
 

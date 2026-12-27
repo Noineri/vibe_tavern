@@ -1,9 +1,11 @@
 // hygiene:allow-abs-path-inputs — execPaths are classifier inputs (dev/prod/install detection), never loaded
 import { describe, expect, it } from "bun:test";
+import { DATA_DIRECTORY_INSTALL_KINDS } from "@vibe-tavern/api-contracts";
 import {
 	canSelfUpdateInstallKind,
 	classifyInstallKind,
 	detectInstallKind,
+	type InstallKind,
 } from "../src/domain/update/install-kind.js";
 import { UpdateOrchestrator } from "../src/domain/update/update-orchestrator.js";
 
@@ -15,6 +17,19 @@ const baseInput = {
 	execPath: "/home/user/vibe-tavern/vibe-tavern",
 	hasInnoMarker: false,
 };
+
+describe("the contract derivation (DS-3b)", () => {
+	it("InstallKind IS the contract's DataDirectoryInstallKind — the kinds list written once, in the contract", () => {
+		// The type-level half is the compiler's: the assignment below only
+		// compiles when every contract kind is an InstallKind (and the union
+		// is an alias of the contract's, so no kind exists outside the list);
+		// the value pin names the six kinds the list carried when the
+		// derivation landed — the same six the self-update policy test below
+		// pins as values.
+		const contractKinds: readonly InstallKind[] = DATA_DIRECTORY_INSTALL_KINDS;
+		expect([...contractKinds].sort()).toEqual(["android", "dev", "docker", "inno-setup", "npm", "standalone"]);
+	});
+});
 
 describe("classifyInstallKind", () => {
 	it("returns 'npm' when the build declares it, on inputs that would otherwise read as 'standalone'", () => {
