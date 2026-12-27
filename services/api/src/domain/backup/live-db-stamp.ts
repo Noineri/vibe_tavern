@@ -19,11 +19,19 @@
  * size, its mtime) changes with every committed write. A WAL checkpoint
  * writes the frames' pages into the main database file, changing ITS size
  * or mtime instead; between them, every committed write moves at least one
- * of the four numbers. Nothing the staging itself does can move them: its
- * snapshot (`VACUUM INTO`) and every validator read open the live database
- * READ-ONLY — a readonly connection writes neither the database file nor
- * the WAL. An absent `-wal` (a checkpointed, never-written-yet install)
- * stamps as size -1, so the first write that creates the file is a change.
+ * of the four numbers, and a write a checkpoint folded into the main file
+ * moves the main file's numbers.
+ *
+ * What the READER itself does is named separately, because the snapshot's
+ * first probe got it wrong: a readonly connection writes neither the
+ * database file nor the WAL's FRAMES, but opening a WAL database whose
+ * `-wal` does not exist yet CREATES the empty `-wal` (and the `-shm`)
+ * when the directory is writable — the empty file is the reader's own
+ * initialization, never a write, and the comparison
+ * (`liveDbStampEquals`) counts it as no change. A committed write's WAL
+ * file is non-empty (the frames append at commit), so any non-empty WAL
+ * where none stood is a change; under an existing `-wal` the comparison
+ * stays strict on its size and mtime.
  *
  * The writers no request drives (RV-6 item 5's survey, kept beside the
  * stamp whose retakes they can trigger): the provider QUOTA POLLER writes
@@ -72,12 +80,15 @@ export async function readLiveDbStamp(dbPath: string): Promise<LiveDbStamp> {
 }
 
 /** Two stamps read equal — no write landed between them. Strict on every
- *  component: any single moved number is a change. */
+ *  component: any single moved number is a change. The one exception is
+ *  the reader's own WAL initialization (see the module doc): a `-wal`
+ *  absent at the earlier reading and present EMPTY at the later one is
+ *  what the readonly snapshot's own open creates, never a committed
+ *  write. A non-empty WAL where none stood is a write (the frames append
+ *  at commit); under an existing `-wal` the size and mtime stay strict;
+ *  the main database file's numbers stay strict in every case. */
 export function liveDbStampEquals(a: LiveDbStamp, b: LiveDbStamp): boolean {
-	return (
-		a.dbSize === b.dbSize &&
-		a.dbModifiedMs === b.dbModifiedMs &&
-		a.walSize === b.walSize &&
-		a.walModifiedMs === b.walModifiedMs
-	);
+	if (a.dbSize !== b.dbSize || a.dbModifiedMs !== b.dbModifiedMs) return false;
+	if (a.walSize === -1) return b.walSize === -1 || b.walSize === 0;
+	return a.walSize === b.walSize && a.walModifiedMs === b.walModifiedMs;
 }
