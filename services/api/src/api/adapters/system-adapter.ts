@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import type { OpenDataDirResult, SystemRuntimeApi } from "../contract/system-api.js";
 import { detectInstallKind } from "../../domain/update/install-kind.js";
 
@@ -40,12 +41,11 @@ export class SystemAdapter implements SystemRuntimeApi {
 		this.spawn = deps.spawn ?? bunSpawn;
 	}
 
-	openDataDir = async (): Promise<OpenDataDirResult> => {
-		// A harness-built adapter without a data dir has nothing to open.
-		if (!this.dataDir) return { available: false };
-		// The phone app's data dir is private to the APK — nothing to show.
-		if (detectInstallKind() === "android" || this.platform === "android") return { available: false };
-		const cmd = openDirCommand(this.platform, this.dataDir);
+	/**
+	 * The spawn-and-answer tail both open actions share — the exit-code
+	 * knowledge lives here once (the comment on openDirCommand).
+	 */
+	private openThroughCommand = async (cmd: string[]): Promise<OpenDataDirResult> => {
 		try {
 			const run = await this.spawn(cmd);
 			// explorer.exe exits 1 on several success shapes (see openDirCommand);
@@ -57,5 +57,30 @@ export class SystemAdapter implements SystemRuntimeApi {
 		} catch (e) {
 			return { error: e instanceof Error ? e.message : String(e) };
 		}
+	};
+
+	openDataDir = async (): Promise<OpenDataDirResult> => {
+		// A harness-built adapter without a data dir has nothing to open.
+		if (!this.dataDir) return { available: false };
+		// The phone app's data dir is private to the APK — nothing to show.
+		if (detectInstallKind() === "android" || this.platform === "android") return { available: false };
+		return this.openThroughCommand(openDirCommand(this.platform, this.dataDir));
+	};
+
+	/**
+	 * DS-12.5: open ONE client-named directory in the OS file manager (the
+	 * portable done screen's `settings_data_portable_open_copy`). The path is
+	 * checked on disk BEFORE anything spawns: an existing absolute directory
+	 * opens through the SAME openDirCommand argv as openDataDir; a missing
+	 * path, a file or any other non-directory is the existing failure result
+	 * and the OS is never asked (the plan's line — never a spawn for
+	 * anything else).
+	 */
+	openPath = async (path: string): Promise<OpenDataDirResult> => {
+		const st = await stat(path).catch(() => null);
+		if (st === null || !st.isDirectory()) {
+			return { error: `not an existing directory: ${path}` };
+		}
+		return this.openThroughCommand(openDirCommand(this.platform, path));
 	};
 }
