@@ -9,11 +9,21 @@
  *     generic error with today's message, unchanged;
  *   - while the status request is in flight the hook is in the checking
  *     phase — the generic error must not flash first.
+ * DS-14 adds the pre-store probe beside it: a recovery answer also asks the
+ * data-directory recovery status, and only its `first_use` arm replaces the
+ * recovery state (the location states keep riding the recovery screen until
+ * part 2's screens land; a null — no slice mounted, an untrustable body —
+ * keeps it too).
  * The failure is driven at the network seam (globalThis.fetch, restored
  * after each test and after the file); every other layer runs real.
  */
 
 import { afterAll, afterEach, describe, expect, jest, mock, test } from "bun:test";
+
+// hygiene:allow-abs-path-inputs — the fixtures QUOTE absolute paths as
+// input data: the named states' detected-library and location facts are the
+// server's real spellings of Windows locations. Nothing here opens these
+// paths.
 
 const { useDomEnv } = await import("../../test/dom-env.js");
 useDomEnv();
@@ -146,7 +156,71 @@ const VALID_STATUS = {
 	},
 };
 
+/** The pre-store surface's first-use arm, wire-shaped exactly as
+ *  data-directory-recovery-schema.ts serves it (the DS-14 named state the
+ *  hook exposes when the probe answers it). */
+const VALID_FIRST_USE_STATUS = {
+	state: "first_use",
+	legacyDataDir: "C:\\Users\\Ada\\AppData\\Local\\VibeTavern",
+	portableDataDir: "C:\\Users\\Ada\\AppData\\Local\\Programs\\VibeTavern",
+	settingsFile: "C:\\Users\\Ada\\AppData\\Local\\VibeTavern\\data-location.json",
+	library: {
+		chatCount: 12,
+		characterCount: 4,
+		lastActivityAt: "2026-12-26T10:00:00.000Z",
+		version: "1.2.3",
+		schemaOlder: false,
+		libraryToken: null,
+	},
+	requiredBytes: 1_800_000_000,
+	actions: ["copy_here", "connect_in_place", "start_fresh"],
+};
+
+/** The location_missing arm — a named state that is NOT the first-use
+ *  choice; the recovery arm keeps it (the recovery screen rides until
+ *  DS-14 part 2's screens land). */
+const LOCATION_MISSING_STATUS = {
+	state: "location_missing",
+	dataDir: "D:\\VT",
+	settingsFile: "D:\\VT\\data-location.json",
+	previousLocation: null,
+	defaultLocation: "C:\\Users\\Ada\\AppData\\Local\\VibeTavern",
+	actions: ["retry", "find_folder", "return_previous", "start_over"],
+};
+
 describe("useVibeTavernApp recovery mode", () => {
+	test("a failed bootstrap whose named data-directory state is the first-use choice exposes the first-use state", async () => {
+		installFetch([
+			...COMPANION_HANDLERS,
+			{ match: (url) => url.includes("/api/recovery/status"), respond: () => jsonResponse(VALID_STATUS, 200) },
+			{
+				match: (url) => url.includes("/api/data-directory/recovery/status"),
+				respond: () => jsonResponse(VALID_FIRST_USE_STATUS, 200),
+			},
+		]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("first-use"));
+
+		expect(view.getByTestId("loading").textContent).toBe("false");
+		expect(view.getByTestId("error").textContent).toBe("");
+	});
+
+	test("a named location state keeps the recovery arm — only the first-use choice replaces it (part 2 owns its screens)", async () => {
+		installFetch([
+			...COMPANION_HANDLERS,
+			{ match: (url) => url.includes("/api/recovery/status"), respond: () => jsonResponse(VALID_STATUS, 200) },
+			{
+				match: (url) => url.includes("/api/data-directory/recovery/status"),
+				respond: () => jsonResponse(LOCATION_MISSING_STATUS, 200),
+			},
+		]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("recovery"));
+		expect(view.getByTestId("error").textContent).toBe("");
+	});
+
 	test("a failed bootstrap with a recovery status exposes the recovery state, not the generic error", async () => {
 		installFetch([
 			...COMPANION_HANDLERS,
