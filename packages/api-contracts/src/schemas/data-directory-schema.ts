@@ -302,9 +302,16 @@ export const dataDirectoryCapabilitySchema = z.discriminatedUnion("status", [
        *  machine-level one, or the launching shortcut/script. */
       override: z.object({ source: z.enum(["user-env", "machine-env", "launcher"]) }).strict().nullable(),
       /** DS-8's read-only-program-folder fallback (notice_program_readonly_*):
-       *  the record's file and the one reason this build fell back. */
+       *  the record's file, the one reason this build fell back, and the
+       *  program folder the write was refused for — the notice's {programDir}
+       *  (DS-14.3's agreed fact); the notice's {dataDir} is the arm's own
+       *  activeLocation.path, never a second spelling of it. */
       settingsFallback: z
-        .object({ file: z.string().min(1), reason: z.literal("program_dir_unwritable") })
+        .object({
+          file: z.string().min(1),
+          reason: z.literal("program_dir_unwritable"),
+          programDir: z.string().min(1),
+        })
         .strict()
         .nullable(),
     })

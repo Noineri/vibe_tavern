@@ -157,14 +157,15 @@ describe("readCapability — the managed arm's mapping", () => {
 		}
 	});
 
-	it("DS-8's read-only-program-folder fallback rides verbatim", async () => {
+	it("DS-8's read-only-program-folder fallback rides verbatim, the program folder included (DS-14.3's fact)", async () => {
 		const fallbackFile = join(root, "fallback", "standalone-abc.json");
+		const programDir = join(root, "program");
 		const answer = await readCapability(
-			managedDeps({ settingsFallback: { file: fallbackFile, reason: "program_dir_unwritable" } }),
+			managedDeps({ settingsFallback: { file: fallbackFile, reason: "program_dir_unwritable", programDir } }),
 		);
 		expect(answer.status).toBe("managed");
 		if (answer.status === "managed") {
-			expect(answer.settingsFallback).toEqual({ file: fallbackFile, reason: "program_dir_unwritable" });
+			expect(answer.settingsFallback).toEqual({ file: fallbackFile, reason: "program_dir_unwritable", programDir });
 		}
 	});
 });

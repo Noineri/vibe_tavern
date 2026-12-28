@@ -454,7 +454,11 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 				expect(resolution.dataDir).toBe(boot.osDefaultDataDir);
 				expect(resolution.channelDefaultDataDir).toBe(boot.osDefaultDataDir);
 				expect(resolution.settingsFile).toBe(fallbackFile);
-				expect(resolution.settingsFallback).toEqual({ file: fallbackFile, reason: "program_dir_unwritable" });
+				expect(resolution.settingsFallback).toEqual({
+					file: fallbackFile,
+					reason: "program_dir_unwritable",
+					programDir: boot.programDir,
+				});
 				expect(resolution.firstUse).toEqual({ status: "initialized", via: "fresh" });
 				// The record stands at the fallback file, the library is stamped
 				// at the OS default, and nothing landed at the primary or beside
