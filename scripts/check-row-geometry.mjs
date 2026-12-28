@@ -61,12 +61,15 @@ try {
                   const arrowBounds = arrow.getBoundingClientRect();
                   return rootBounds.right - (arrowBounds.left + arrowBounds.width / 2);
                 });
-              return [surface, { arrows, overflow: root.scrollWidth - root.clientWidth }];
+              const clippedContent = Array.from(root.querySelectorAll("button > span:not([aria-hidden])"))
+                .some((content) => content.scrollWidth > content.clientWidth + 1 || content.scrollHeight > content.clientHeight + 1);
+              return [surface, { arrows, clippedContent, overflow: root.scrollWidth - root.clientWidth }];
             }));
           }, { width, fontSize });
           for (const surface of ["lore-before", "lore-after", "summaries"]) {
             if (requestedSurfaces.length > 0 && !requestedSurfaces.includes(surface)) continue;
             const arrows = geometry[surface].arrows;
+            if (geometry[surface].clippedContent) failures.push(`${locale} ${fontSize}px ${width}px ${surface}: clipped row content`);
             if (arrows.length === 0 || Math.max(...arrows) - Math.min(...arrows) > 1 || arrows.some((inset) => inset < 0)) {
               failures.push(`${locale} ${fontSize}px ${width}px ${surface}: arrow insets ${arrows.join(", ")}`);
             }
