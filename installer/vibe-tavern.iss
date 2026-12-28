@@ -84,6 +84,16 @@ Source: "{#ProjectRoot}\out\standalone\prompts\*"; DestDir: "{app}\prompts"; Fla
 ; services/api/src/domain/data-directory/windows-payload-manifest.ts).
 Source: "{#ProjectRoot}\out\standalone\.vibe-tavern-payload-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 
+[UninstallDelete]
+; The install-kind marker is written from [Code] after the file copy
+; (CurStepChanged -> SaveStringToFile), so the uninstaller does not track it:
+; it was the only thing left after an uninstall, keeping the empty program
+; folder behind. Remove exactly this installer-written file and nothing else —
+; never whatever the app created beside the executable (data\*,
+; .vibe-tavern-location.json): user data outlives an uninstall, as the
+; per-user library does.
+Type: files; Name: "{app}\.vibe-tavern-install"
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
