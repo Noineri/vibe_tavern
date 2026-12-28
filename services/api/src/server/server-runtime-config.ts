@@ -91,14 +91,20 @@ export interface ServerRuntimeConfig {
 	 *  attempt carries the carrier's channelDefaultDataDir). */
 	readonly refusedBootChannelDefault?: string;
 	/**
-	 * DS-8's retryable resolution: the managed entry points' ONE mapping of a
-	 * fresh `resolveStandalonePaths` answer into the config fields the
-	 * resolution owns. Present when the boot resolves through the seam —
-	 * every start attempt (the first AND every recovery retry) calls it and
-	 * continues from its answer, so the location states the resolution
-	 * refuses with (DataLocationRefusedError — a missing drive, a
+	 * DS-8's retryable resolution, with DS-4b's correction: the managed entry
+	 * points' ONE mapping of a fresh `resolveStandalonePaths` answer into the
+	 * config fields the resolution owns. Present when the boot resolves
+	 * through the seam. The entry point calls it ONCE before
+	 * startServerRuntime and threads the answer in — that first resolution IS
+	 * the first attempt's, and a healthy boot's first attempt never
+	 * re-resolves (the decision: start-attempt-resolution.ts). Every RETRY
+	 * calls it and continues from its answer, so the location states the
+	 * resolution refuses with (DataLocationRefusedError — a missing drive, a
 	 * write-locked library) reach the user through the recovery app and the
-	 * retry genuinely re-resolves (reconnect the drive, press Retry).
+	 * retry genuinely re-resolves (reconnect the drive, press Retry); a
+	 * REFUSED boot's first attempt calls it too — the entry's own resolution
+	 * threw, the config carries no resolution, and the re-thrown refusal is
+	 * what keeps the attempt creating nothing.
 	 * Absent (prod-server, the unmanaged modes): today's behaviour — the
 	 * passed config fields stand as given.
 	 */

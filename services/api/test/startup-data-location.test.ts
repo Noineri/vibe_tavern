@@ -19,13 +19,20 @@
  * ARE the contract between this module and startup-failure.ts.
  */
 import { describe, expect, it } from "bun:test";
-import { chmod, mkdtemp, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "@vibe-tavern/db";
 import { applyPendingRestore, type ApplyPendingRestoreInput, type PendingRestoreOutcome } from "../src/server/pending-restore.js";
 import { readLiveRestoreMarker } from "../src/domain/backup/pending-restore-marker-live.js";
 import { StartupRefusedError, classifyStartupCause } from "../src/server/startup-failure.js";
 import { prepareBootDataLocation } from "../src/server/startup-data-location.js";
+import {
+	resolveBootDataRoot,
+	type BootDataRootResolution,
+	type BootPathOptions,
+	type ResolvedBootDataRoot,
+} from "../src/server/data-directory/boot-resolution.js";
 import { getCurrentVersion } from "../src/server/updater.js";
 import { LIBRARY_STAMP_FILENAME, libraryStampPath, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
 import {
@@ -392,5 +399,117 @@ describe("reconfirmActiveIdentity — the store transition's own contract", () =
 
 		expect(thrown).toBeInstanceOf(Error);
 		expect((thrown as Error).message).toContain("is not the location being re-confirmed");
+	});
+});
+
+// ─── DS-4b: the fresh boot resolves its location once ────────────────────────
+//
+// The entry's FIRST resolution runs the durable first-use transaction (the
+// record is written, the library is stamped) and answers
+// `activeLocation: undefined` — the just-initialized answer the start
+// attempt's first attempt boots on. A SECOND resolution (what
+// runStartAttempt ran before DS-4b) sees that record, answers an active
+// location, and the availability probe below refuses — the library's
+// database is not there now — before the store open creates it. Both rows
+// run the REAL resolution chain over a disposable ZIP-channel install (the
+// boot-resolution fixture idiom, inline per file), never a real profile
+// directory; the store open rides the createDb template (a file that does
+// not exist yet).
+
+interface FreshZipInstall {
+	readonly programDir: string;
+	readonly osDefaultDataDir: string;
+	readonly workingDir: string;
+}
+
+async function freshZipInstall(): Promise<FreshZipInstall> {
+	const programDir = await mkdtemp(join(tmpdir(), "vt-sdloc-program-"));
+	const osDefaultDataDir = await mkdtemp(join(tmpdir(), "vt-sdloc-osdef-"));
+	const workingDir = await mkdtemp(join(tmpdir(), "vt-sdloc-cwd-"));
+	return { programDir, osDefaultDataDir, workingDir };
+}
+
+function ds4bBootInput(boot: FreshZipInstall): BootPathOptions {
+	return {
+		baseDir: boot.programDir,
+		installKind: "standalone",
+		osDefaultDataDir: boot.osDefaultDataDir,
+		workingDir: boot.workingDir,
+		env: {},
+	};
+}
+
+/** Narrow a resolution to its resolved state — a row that expected paths and
+ *  got a refusal fails HERE, naming the kind it actually received. */
+function ds4bResolvedOf(resolution: BootDataRootResolution): ResolvedBootDataRoot {
+	if (resolution.kind !== "resolved") {
+		throw new Error(`expected a resolved data root, got '${resolution.kind}'`);
+	}
+	return resolution;
+}
+
+const pathExists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+describe("prepareBootDataLocation — the fresh boot resolves its location once (DS-4b)", () => {
+	it("a fresh tree with a record and no database boots to the store: the first resolution answers no active location, the pass does not refuse, and the store open creates the database", async () => {
+		const boot = await freshZipInstall();
+		// The entry's FIRST resolution — the first-use transaction completes
+		// inside it: the record stands, the library is stamped, the database
+		// does not exist yet, and NO active location governs the boot.
+		const resolution = ds4bResolvedOf(await resolveBootDataRoot(ds4bBootInput(boot)));
+		expect(resolution.firstUse).toEqual({ status: "initialized", via: "fresh" });
+		expect(resolution.activeLocation).toBeUndefined();
+		const record = await readLocationSelection(resolution.settingsFile);
+		expect(record.status).toBe("ok");
+		expect(await pathExists(resolution.dbPath)).toBe(false);
+
+		// THE FIX: the first attempt runs the pass on THIS resolution —
+		// `activeLocation` undefined skips the availability probe, the tree
+		// prepares, and the store open that follows creates the database.
+		await prepareBootDataLocation({
+			dataDir: resolution.dataDir,
+			dbPath: resolution.dbPath,
+			activeLocation: resolution.activeLocation,
+			applyPendingRestore,
+			readLiveRestoreMarker,
+			reportProgress: () => {},
+		});
+		const db = await createDb(resolution.dbPath);
+		expect(await pathExists(resolution.dbPath)).toBe(true);
+		db.$client.close();
+	});
+
+	it("the resolution the fix removed: a SECOND resolution answers an active location, and the pass on it refuses before the store open — the location_missing refusal stays", async () => {
+		const boot = await freshZipInstall();
+		const first = ds4bResolvedOf(await resolveBootDataRoot(ds4bBootInput(boot)));
+		expect(first.activeLocation).toBeUndefined();
+		// The second resolution — what the start attempt ran before DS-4b —
+		// sees the record the first transaction just completed and answers an
+		// active location.
+		const second = ds4bResolvedOf(await resolveBootDataRoot(ds4bBootInput(boot)));
+		expect(second.firstUse).toEqual({ status: "open" });
+		expect(second.activeLocation).toBeDefined();
+
+		// The old first-attempt re-resolve ran the pass on the SECOND answer:
+		// the availability probe refuses before any mkdir — nothing more is
+		// created at the location, the database least of all.
+		let thrown: unknown = null;
+		try {
+			await prepareBootDataLocation({
+				dataDir: second.dataDir,
+				dbPath: second.dbPath,
+				activeLocation: second.activeLocation,
+				applyPendingRestore,
+				readLiveRestoreMarker,
+				reportProgress: () => {},
+			});
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(StartupRefusedError);
+		const refusal = thrown as StartupRefusedError;
+		expect(refusal.message).toContain("the data location is not available");
+		expect(classifyStartupCause({ reason: refusal.message, errorName: refusal.name })).toBe("location_missing");
+		expect(await pathExists(second.dbPath)).toBe(false);
 	});
 });

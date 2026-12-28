@@ -76,12 +76,14 @@ if (subcommand === "check-update") {
 async function main() {
 	// DS-8: the retryable resolution — the entry point's ONE mapping of a
 	// fresh resolveStandalonePaths answer into the config fields the
-	// resolution owns. Every start attempt (the first AND every recovery
-	// retry) runs it, so the typed location refusals it throws become the
-	// named recovery states and the retry genuinely re-resolves. The memo
-	// write rides the closure: the update orchestrator's pre-update snapshot
-	// reads the root the CURRENT attempt booted with (DS-7's line — a running
-	// process stays on the root it booted with until exit).
+	// resolution owns. The call below is the boot's FIRST resolution: the
+	// start attempt runs on its answer without re-resolving (DS-4b — a
+	// second resolution refused a fresh boot its own initialization), and
+	// every recovery retry re-runs it through the threaded seam, so the
+	// typed location refusals it throws become the named recovery states.
+	// The memo write rides the closure: the update orchestrator's pre-update
+	// snapshot reads the root the CURRENT attempt booted with (DS-7's line —
+	// a running process stays on the root it booted with until exit).
 	const resolveBoot = async (): Promise<RuntimeBootPaths> => {
 		// DS-4: the ONE data-root resolution (through resolveStandalonePaths →
 		// the boot resolver) — before startServerRuntime, so every later

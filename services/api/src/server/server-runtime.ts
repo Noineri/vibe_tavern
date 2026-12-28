@@ -87,6 +87,8 @@ import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestore
 // extracted when the pass joined the start sequence (the 800-line cap's
 // one remedy: extraction, never compression).
 import { prepareBootDataLocation } from "./startup-data-location.js";
+// DS-4b: the start attempt's re-resolution decision — see start-attempt-resolution.ts (extracted at the 800 cap).
+import { reResolverForAttempt } from "./start-attempt-resolution.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
 import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
@@ -706,10 +708,12 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	// calls runStartAttempt again — a function declaration and a const it
 	// reads is the plain way. The base seams come from recovery-mode.ts (the
 	// recovery concern's home, next to the app they serve). DS-8: the const is
-	// per-ATTEMPT — a retryable boot re-resolves its root below, and a second
+	// per-ATTEMPT — a retry re-resolves its root below, and a second
 	// failure's recovery app must offer the restore button over the location
 	// the re-resolved attempt used, never the first attempt's stale paths.
 	let recoveryActions: RecoveryActions = { ...runtimeRecoveryActions(config), retry: runStartAttempt };
+	// DS-4b: the first attempt boots on the entry's first resolution (reResolverForAttempt's contract).
+	let firstAttempt = true;
 
 	// The ONE start attempt, runnable again by the recovery screen's retry
 	// button (SU-11/B3). Safe to re-run exactly while the store never opened:
@@ -725,20 +729,16 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 		fetchHandler = loadingHandler;
 		startupEvents.length = 0;
 		// The config THIS attempt runs with (DS-8): the passed config, or the
-		// fresh answer of the retryable resolution below.
+		// fresh answer of a retry's re-resolution below.
 		let attemptConfig: ServerRuntimeConfig = config;
+		// DS-4b: decided and flipped BEFORE anything can throw — a failed first attempt's retry still re-resolves.
+		const reResolve = reResolverForAttempt(config, firstAttempt);
+		firstAttempt = false;
 		try {
-			// DS-8: the retryable resolution — every attempt (the first AND
-			// every recovery retry) re-resolves through the entry point's ONE
-			// mapping when the boot owns one. A typed location refusal throws
-			// into the catch below and becomes the named recovery state (the
-			// recovery app's retry genuinely re-resolves: reconnect the
-			// drive, press Retry); a successful re-resolution continues from
-			// its fresh answer — the resolution is idempotent (a completed
-			// record opens; a staged switch applies once), and the recovery
-			// actions follow the config the attempt actually used.
-			if (config.resolveBoot !== undefined) {
-				attemptConfig = { ...config, ...(await config.resolveBoot()) };
+			// DS-4b/DS-8: the retry (and a refused boot's first attempt)
+			// re-resolves through the ONE mapping — contract: start-attempt-resolution.ts.
+			if (reResolve !== undefined) {
+				attemptConfig = { ...config, ...(await reResolve()) };
 				recoveryActions = { ...runtimeRecoveryActions(attemptConfig), retry: runStartAttempt };
 			}
 			const app = await createRuntimeApp({
