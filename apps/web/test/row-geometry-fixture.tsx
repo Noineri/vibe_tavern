@@ -1,6 +1,7 @@
 import { useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { LocaleProvider } from "../src/i18n/context.js";
+import { initI18n } from "../src/i18n/i18n.js";
 import { TooltipProvider } from "../src/components/shared/Tooltip.js";
 import { LoreAnchorList } from "../src/components/settings/prompt/LoreAnchorList.js";
 import { SummaryList } from "../src/components/settings/prompt/SummaryList.js";
@@ -24,7 +25,7 @@ function makeLoreEntries(position: CanvasLoreAnchorPosition): CanvasLoreEntrySum
   }));
 }
 
-const summaryEntries: CanvasSummaryEntry[] = labels.map((label, index) => ({
+const summaryEntries: CanvasSummaryEntry[] = [...labels, "No range"].map((label, index) => ({
   id: `summary-${index}`,
   label,
   content: "Summary content",
@@ -34,13 +35,16 @@ const summaryEntries: CanvasSummaryEntry[] = labels.map((label, index) => ({
   includeInContext: true,
 }));
 
+const locale = location.search === "?ru" ? "ru" : "en";
+initI18n(locale);
+
 function Fixture() {
   const [biasEntries, setBiasEntries] = useState<ComponentProps<typeof LogitBiasPanel>["entries"]>([
     { tokenId: 12345, text: "---------------", bias: 10, model: "active" },
     { tokenId: 67890, text: "function", bias: -100, model: "stale" },
   ]);
   return (
-    <LocaleProvider initialLocale={location.search === "?ru" ? "ru" : "en"}>
+    <LocaleProvider initialLocale={locale}>
       <TooltipProvider>
         <section id="lore-before" className="canvas-card"><LoreAnchorList entries={makeLoreEntries("before_char")} position="before_char" loadState="ready" /></section>
         <section id="lore-after" className="canvas-card"><LoreAnchorList entries={makeLoreEntries("after_char")} position="after_char" loadState="ready" /></section>

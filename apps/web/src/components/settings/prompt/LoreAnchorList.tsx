@@ -52,7 +52,7 @@ function LoreEntryRow({ entry }: { entry: CanvasLoreEntrySummary }) {
           {entry.lorebookName}
         </span>
         {hasDetail && (
-          <span className={cn("text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
+          <span className={cn("justify-self-end text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
         )}
       </button>
       <AnimatedDisclosure

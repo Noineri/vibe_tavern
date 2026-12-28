@@ -29,7 +29,7 @@ try {
   const fontBase = `${pathToFileURL(join(repositoryRoot, "apps/web/public/fonts")).href}/`;
   const css = (await readFile(cssPath, "utf8")).replaceAll("/fonts/", fontBase);
   await writeFile(cssPath, css);
-  await writeFile(join(temporaryDirectory, "index.html"), `<!doctype html><html><head><link rel="stylesheet" href="row-geometry-fixture.css"></head><body><div id="root"></div><script>window.process={env:{}}</script><script src="row-geometry-fixture.js"></script></body></html>`);
+  await writeFile(join(temporaryDirectory, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="row-geometry-fixture.css"></head><body><div id="root"></div><script>window.process={env:{}}</script><script src="row-geometry-fixture.js"></script></body></html>`);
 
   const browser = await chromium.launch({
     headless: true,
@@ -41,6 +41,10 @@ try {
     for (const locale of ["en", "ru"]) {
       await page.goto(`${pathToFileURL(join(temporaryDirectory, "index.html")).href}?${locale}`);
       await page.locator("#lore-before button").first().waitFor();
+      const manualLabel = locale === "ru" ? "\u0432\u0440\u0443\u0447\u043d\u0443\u044e" : "manual";
+      if (await page.locator("#summaries").getByText(manualLabel, { exact: true }).count() === 0) {
+        failures.push(`${locale}: expected translated summary source; actual ${await page.locator("#summaries button").first().innerText()}; query ${await page.evaluate(() => location.search)}`);
+      }
       await page.evaluate(() => document.fonts.ready);
       for (const fontSize of [15, 20]) {
         for (const width of [280, 320, 383, 384, 385, 688]) {
@@ -53,7 +57,10 @@ try {
               root.style.width = `${width}px`;
               const rootBounds = root.getBoundingClientRect();
               const arrows = Array.from(root.querySelectorAll("button > span[aria-hidden=true], button > span > span[aria-hidden=true]"))
-                .map((arrow) => rootBounds.right - arrow.getBoundingClientRect().right);
+                .map((arrow) => {
+                  const arrowBounds = arrow.getBoundingClientRect();
+                  return rootBounds.right - (arrowBounds.left + arrowBounds.width / 2);
+                });
               return [surface, { arrows, overflow: root.scrollWidth - root.clientWidth }];
             }));
           }, { width, fontSize });
@@ -67,6 +74,24 @@ try {
           if ((requestedSurfaces.length === 0 || requestedSurfaces.includes("bias")) && geometry.bias.overflow > 0) {
             failures.push(`${locale} ${fontSize}px ${width}px bias overflow: ${geometry.bias.overflow}px`);
           }
+        }
+      }
+      if (requestedSurfaces.length === 0 || requestedSurfaces.includes("summaries")) {
+        const summaryRoot = page.locator("#summaries");
+        await summaryRoot.evaluate((element) => { element.style.width = "320px"; });
+        const summaryRows = summaryRoot.locator("button");
+        for (let index = 0; index < await summaryRows.count(); index += 1) {
+          const row = summaryRows.nth(index);
+          await row.click();
+          await row.locator("..").getByText("Summary content").waitFor({ state: "visible" });
+          const arrowCenters = await summaryRoot.locator("button [aria-hidden=true]").evaluateAll((arrows) => arrows.map((arrow) => {
+            const bounds = arrow.getBoundingClientRect();
+            return bounds.left + bounds.width / 2;
+          }));
+          if (Math.max(...arrowCenters) - Math.min(...arrowCenters) > 1) {
+            failures.push(`${locale} summaries: open-row arrow centers ${arrowCenters.join(", ")}`);
+          }
+          await row.click();
         }
       }
       for (const surface of ["lore-before", "lore-after"]) {
