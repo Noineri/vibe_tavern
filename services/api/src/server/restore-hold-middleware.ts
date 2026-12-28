@@ -45,13 +45,19 @@
  * would land in a library the operation's publication guard must then
  * refuse as a late write. The pass list is the restore's own (reads, the
  * backup staging and upload routes — the owner's rule: the user is
- * never blocked from repairing); the copy's own progress routes gain
- * their pass entries when DS-12 wires them.
+ * never blocked from repairing) PLUS the copy's own lifecycle routes:
+ * the progress poll and the cancel request are how the user watches and
+ * stops the very operation the hold protects. Held, the progress poll
+ * answered null (the client keeps its last state — a frozen bar for the
+ * whole move) and the stop button answered failure; found by the
+ * built-artifact matrix smoke (DS-15.2), the pass entries this header
+ * promised for DS-12's wiring.
  */
 
 import type { Context, Next } from "hono";
 import { getRestoreHold } from "../domain/backup/restore-hold.js";
 import { COPY_IN_PROGRESS, getActiveCopyOperation } from "../domain/data-directory/copy-operation.js";
+import { DATA_DIRECTORY_OPERATION_CANCEL_PATH, DATA_DIRECTORY_OPERATION_STATUS_PATH } from "../api/routes/data-directory.js";
 import { unavailable } from "../shared/errors.js";
 
 /** The methods that can change data. Everything else — GET, HEAD, OPTIONS
@@ -87,6 +93,11 @@ export function createRestoreHoldMiddleware() {
 		const pathname = new URL(c.req.url).pathname;
 		if (isBackupStagingRoute(pathname) || isBackupUploadRoute(pathname)) return next();
 		if (getActiveCopyOperation() !== null) {
+			// The copy's own lifecycle routes pass — see the header: the hold
+			// must never blind the progress poll or deafen the stop button
+			// for the very operation it protects. Scoped to the copy hold:
+			// the restore holds keep the restore's own pass list.
+			if (pathname === DATA_DIRECTORY_OPERATION_STATUS_PATH || pathname === DATA_DIRECTORY_OPERATION_CANCEL_PATH) return next();
 			// A wire FACT LINE, not interface copy: the client maps the
 			// reason code to its own sentence (backup-refusal-key.ts's
 			// discipline), and the copy's sentence belongs to the owner's

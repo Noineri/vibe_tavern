@@ -471,7 +471,9 @@ describe("the coordination — nothing starts beside the exclusive boundary", ()
 			.use("*", createRestoreHoldMiddleware())
 			.get("/probe", (c) => c.json({ reached: "get" }))
 			.post("/probe", (c) => c.json({ reached: "post" }))
-			.post("/api/backup/upload", (c) => c.json({ reached: "upload" }));
+			.post("/api/backup/upload", (c) => c.json({ reached: "upload" }))
+			.post("/api/data-directory/operations/status", (c) => c.json({ reached: "progress poll" }))
+			.post("/api/data-directory/operations/cancel", (c) => c.json({ reached: "cancel" }));
 		try {
 			const read = await app.request("/probe");
 			expect(read.status).toBe(200);
@@ -482,6 +484,14 @@ describe("the coordination — nothing starts beside the exclusive boundary", ()
 			// The owner's repair path passes, exactly as under the restore hold.
 			const upload = await app.request("/api/backup/upload", { method: "POST" });
 			expect(upload.status).toBe(200);
+			// The copy's OWN lifecycle routes pass — the progress poll and the
+			// cancel request reach their handlers while the copy runs (held,
+			// the progress bar froze for the whole move and the stop button
+			// answered failure; found by the built-artifact matrix smoke).
+			const progress = await app.request("/api/data-directory/operations/status", { method: "POST" });
+			expect(progress.status).toBe(200);
+			const stop = await app.request("/api/data-directory/operations/cancel", { method: "POST" });
+			expect(stop.status).toBe(200);
 		} finally {
 			busy = false;
 			await first;
