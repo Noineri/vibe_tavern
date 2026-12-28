@@ -12,7 +12,7 @@ useDomEnv({ failOnNetwork: true });
 const browser = window as typeof window & { happyDOM: DetachedWindowAPI };
 const originalUrl = window.location.href;
 browser.happyDOM.setURL("http://localhost");
-const { act, cleanup, fireEvent, render, renderHook, within } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render, renderHook, waitFor, within } = await import("@testing-library/react");
 const { useProviderProfiles } = await import("./use-provider-profiles.js");
 const { useProviderStore } = await import("../stores/provider-store.js");
 const { useProviderDataStore } = await import("../stores/provider-data-store.js");
@@ -20,6 +20,8 @@ const { useModalStore } = await import("../stores/modal-store.js");
 const { useQuotaStore } = await import("../stores/quota-store.js");
 const { TooltipProvider } = await import("../components/shared/Tooltip.js");
 const { ProviderModal } = await import("../components/modals/ProviderModal.js");
+const { profileToForm } = await import("../components/modals/provider-profile-to-form.js");
+const { getProviderModelSettings } = await import("../api/provider-api.js");
 const originalFetch = globalThis.fetch;
 const originalModal = useModalStore.getState();
 const originalConnection = useProviderStore.getState();
@@ -182,4 +184,68 @@ test("an OpenAI connection draft keeps its key fields and saves only the explici
   expect(writes[1]).toMatchObject({ authorization: { authKind: "api_key" } });
   expect(writes[1]).not.toHaveProperty("apiKey");
   expect(otherRequests).toEqual([]);
+});
+
+
+test("saving and switching favorite namespace models keeps their overlays separate", async () => {
+  let profile = wireProviderProfile({
+    id: "profile", name: "Fixture", providerPreset: "openai_compat", endpoint: "https://provider.example.test/v1",
+    defaultModel: "alpha/shared", bindPerModel: true, isActive: true,
+    temperature: 0.8, contextBudget: 32000, pinContextBudget: true,
+  });
+  const overlays = new Map<string, Record<string, unknown>>([["beta/shared", { temperature: 0.6, contextBudget: 64000 }]]);
+  const favorites = ["alpha/shared", "beta/shared"].map((modelId) => ({
+    id: modelId, providerProfileId: profile.id, modelId, label: null, contextLength: 999999, scope: "rp", createdAt: "",
+  }));
+  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  globalThis.fetch = testFetch(async (input, init) => {
+    const request = input instanceof Request ? input : undefined;
+    const url = new URL(request?.url ?? String(input));
+    const method = init?.method ?? request?.method ?? "GET";
+    const rawBody = request ? await request.clone().text() : String(init?.body ?? "");
+    const body: unknown = rawBody ? JSON.parse(rawBody) : null;
+    requests.push({ method, path: url.pathname, body });
+    if (method === "GET" && url.pathname === "/api/providers") return Response.json([profile]);
+    if (method === "GET" && url.pathname === "/api/providers/profile/model-favorites") return Response.json(favorites);
+    if (method === "GET" && url.pathname === "/api/providers/profile/model-settings") {
+      return Response.json([...overlays].map(([modelId, settings]) => ({ id: modelId, providerProfileId: profile.id, modelId, settings, createdAt: "", updatedAt: "" })));
+    }
+    if (method === "PATCH" && url.pathname === "/api/providers/profile") {
+      const patch = updateProviderWithAuthorizationSchema.parse(body);
+      profile = { ...profile, defaultModel: patch.defaultModel === undefined ? profile.defaultModel : patch.defaultModel };
+      return Response.json(profile);
+    }
+    const prefix = "/api/providers/profile/model-settings/";
+    if (url.pathname.startsWith(prefix)) {
+      const segment = url.pathname.slice(prefix.length);
+      if (segment.includes("/")) return new Response("Not found", { status: 404 });
+      const modelId = decodeURIComponent(segment);
+      if (method === "PUT") overlays.set(modelId, body as Record<string, unknown>);
+      const settings = overlays.get(modelId);
+      return Response.json(settings ? { id: modelId, providerProfileId: profile.id, modelId, settings, createdAt: "", updatedAt: "" } : null);
+    }
+    throw new Error(`Unexpected request: ${method} ${url.pathname}`);
+  });
+  useProviderDataStore.getState().setProfiles([profile]);
+  const { result } = renderHook(() => useProviderProfiles());
+  await waitFor(() => expect(result.current.favoriteModelsByProfile.profile).toHaveLength(2));
+  const form = profileToForm(profile);
+  form.editingModelId = "alpha/shared";
+  form.temperature = 0.25;
+  form.contextBudget = 48000;
+  await act(async () => { expect(await result.current.handleSaveProviderProfileFromForm(form)).not.toBeNull(); });
+  await act(async () => { await result.current.handleSelectFavoriteProviderModel("profile", "beta/shared", 999999); });
+  await act(async () => { await result.current.handleSelectFavoriteProviderModel("profile", "alpha/shared", 999999); });
+  const reopened = await getProviderModelSettings("profile", "alpha/shared");
+  expect(reopened?.settings).toMatchObject({ temperature: 0.25, contextBudget: 48000 });
+  expect(overlays.get("beta/shared")).toEqual({ temperature: 0.6, contextBudget: 64000 });
+  expect(profile).toMatchObject({ defaultModel: "alpha/shared", temperature: 0.8, contextBudget: 32000, pinContextBudget: true });
+  const profileWrites = requests.filter((entry) => entry.method === "PATCH" && entry.path === "/api/providers/profile");
+  expect(profileWrites).toHaveLength(3);
+  for (const write of profileWrites) {
+    expect(write.body).not.toHaveProperty("temperature");
+    expect(write.body).not.toHaveProperty("contextBudget");
+  }
+  expect(requests.some((entry) => entry.method === "PUT" && entry.path.endsWith("/alpha%2Fshared"))).toBe(true);
+  expect(requests.some((entry) => entry.method === "GET" && entry.path.endsWith("/beta%2Fshared"))).toBe(true);
 });
