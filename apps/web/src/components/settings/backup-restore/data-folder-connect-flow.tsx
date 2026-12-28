@@ -54,6 +54,10 @@ interface DataFolderConnectFlowProps {
 	/** The staged switch's finalizing hold — the section counts it into its
 	 *  leave guard (the move journey's counted shape). */
 	readonly onFinalizingChange: (active: boolean) => void;
+	/** The staged frame's settled cancel (DS-13.6) — the section's capability
+	 *  re-read bump; the stage closes right after it. Optional: without it
+	 *  the cancel still closes the stage. */
+	readonly onSwitchCancelled?: () => void;
 }
 
 /** The journey's stages: closed, the dialog-unavailable pick frame
@@ -63,7 +67,7 @@ type ConnectFlowState =
 	| { readonly kind: "pick" }
 	| { readonly kind: "open"; readonly folder: string };
 
-export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, onFinalizingChange }: DataFolderConnectFlowProps) {
+export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, onFinalizingChange, onSwitchCancelled }: DataFolderConnectFlowProps) {
 	const { t } = useT();
 	const [state, setState] = useState<ConnectFlowState>({ kind: "idle" });
 	// Whether VIBE_TAVERN_DATA_DIR sets the data folder — the staged frame's
@@ -165,6 +169,7 @@ export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, 
 				setState({ kind: "idle" });
 			}}
 			onStaged={() => setStaged(true)}
+			onSwitchCancelled={onSwitchCancelled}
 		/>
 	);
 }

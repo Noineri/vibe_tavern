@@ -27,7 +27,9 @@
  *   honored it.
  * - Terminal outcomes: completed → the staged switch's frame (the ONE
  *   StagedSwitchFrame export; the app closes by itself — the corrections'
- *   item 2); stopped → `settings_data_move_stopped_title`, both folders
+ *   item 2; DS-13.6 adds its «Cancel the switch» button — the switch cancel
+ *   by the operation id, any settled outcome re-reading the capability and
+ *   closing the panel); stopped → `settings_data_move_stopped_title`, both folders
  *   unchanged; failed → the title with the agreed cause, its hint, and the
  *   untouched/partial-remains fact, with `settings_data_try_again` (a fresh
  *   inspection of the same folder) and `close`.
@@ -227,9 +229,12 @@ type MoveFlowState =
 	 *  itself); `pendingChoiceRefusal` names the copy-published-but-not-staged
 	 *  edge — no agreed sentence exists for that state's own line (the
 	 *  contract station-marks it), so the refusal's own sentence rides and
-	 *  the state goes to the report's owner questions. */
+	 *  the state goes to the report's owner questions. `operationId` rides
+	 *  from the poll's closure — the staged frame's cancel sends the switch
+	 *  cancel by it (DS-13.6). */
 	| {
 			readonly kind: "completed";
+			readonly operationId: string;
 			readonly pendingLocation: string | null;
 			readonly pendingChoiceRefusal: DataDirectoryRefusal | null;
 	  }
@@ -257,9 +262,13 @@ interface DataFolderMoveFlowProps {
 	/** The finalizing hold — the section counts it into its leave guard
 	 *  (the restore staging holds' shape). */
 	readonly onFinalizingChange: (active: boolean) => void;
+	/** The staged frame's settled cancel (DS-13.6) — the section's capability
+	 *  re-read bump; the completed panel closes right after it. Optional:
+	 *  without it the cancel still closes the panel. */
+	readonly onSwitchCancelled?: () => void;
 }
 
-export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingChange }: DataFolderMoveFlowProps) {
+export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingChange, onSwitchCancelled }: DataFolderMoveFlowProps) {
 	const { t, locale } = useT();
 	const [state, setState] = useState<MoveFlowState>({ kind: "idle" });
 	// Whether VIBE_TAVERN_DATA_DIR sets the data folder — the preview's
@@ -315,6 +324,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 			if (answer.status === "completed") {
 				setState({
 					kind: "completed",
+					operationId,
 					pendingLocation: answer.pendingLocation,
 					pendingChoiceRefusal: answer.pendingChoiceRefusal,
 				});
@@ -555,7 +565,18 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 				</span>
 				<div className="min-w-0 flex-1">
 					{state.pendingLocation !== null ? (
-						<StagedSwitchFrame path={state.pendingLocation} override={override ?? false} />
+						<StagedSwitchFrame
+							path={state.pendingLocation}
+							override={override ?? false}
+							operationId={state.operationId}
+							onCancelled={() => {
+								// The cancel settled (DS-13.6) — the section re-reads the
+								// capability or the status, and the panel closes: the
+								// block's ordinary state again.
+								onSwitchCancelled?.();
+								dismissTerminal();
+							}}
+						/>
 					) : state.pendingChoiceRefusal !== null ? (
 						<div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">
 							{t("settings_data_move_switch_not_recorded")}
@@ -664,6 +685,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 					// has nothing more to poll (the connect staging completes
 					// inside its confirm).
 				}}
+				onSwitchCancelled={onSwitchCancelled}
 			/>
 		);
 	}

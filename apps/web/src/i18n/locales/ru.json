@@ -315,6 +315,7 @@
   "settings_data_switch_staged_title": "Переключение подготовлено",
   "settings_data_switch_staged_body": "После перезапуска Vibe Tavern откроет папку {path}. Vibe Tavern сейчас закроется — запустите VT заново, чтобы переключиться.",
   "settings_data_switch_staged_override_body": "Но папку данных задаёт переменная окружения — после перезапуска откроется прежняя папка, пока переменная на месте.",
+  "settings_data_switch_cancel": "Отменить переключение",
   "settings_data_create_block": "Создать бэкап",
   "settings_data_create_include_keys": "Включить API-ключи",
   "settings_data_create_include_keys_hint": "Файл будет хранить API-ключи всех ваших провайдеров в открытом виде. Держите его в надёжном месте.",

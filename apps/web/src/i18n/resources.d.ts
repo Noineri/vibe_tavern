@@ -4115,6 +4115,7 @@ export default interface Resources {
     "settings_data_restore_uploading": "Uploading the backup…",
     "settings_data_restore_wal_folded": "The backup's write-ahead log was folded into the restored database — its committed changes are in.",
     "settings_data_restore_wal_lost": "The backup's write-ahead log carried committed changes that could not be folded into the restored database — the restored data may be missing the last changes made before the backup.",
+    "settings_data_switch_cancel": "Cancel the switch",
     "settings_data_switch_staged_body": "After the restart Vibe Tavern will open the folder {path}. Vibe Tavern is closing now — start it again to switch.",
     "settings_data_switch_staged_override_body": "But the data folder is set by an environment variable — after the restart the previous folder opens while the variable is in place.",
     "settings_data_switch_staged_title": "The switch is prepared",

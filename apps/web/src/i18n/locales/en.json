@@ -313,6 +313,7 @@
   "settings_data_switch_staged_title": "The switch is prepared",
   "settings_data_switch_staged_body": "After the restart Vibe Tavern will open the folder {path}. Vibe Tavern is closing now — start it again to switch.",
   "settings_data_switch_staged_override_body": "But the data folder is set by an environment variable — after the restart the previous folder opens while the variable is in place.",
+  "settings_data_switch_cancel": "Cancel the switch",
   "settings_data_create_block": "Create a backup",
   "settings_data_create_include_keys": "Include API keys",
   "settings_data_create_include_keys_hint": "The file will hold the API keys of all your providers in plain text. Keep it in a safe place.",

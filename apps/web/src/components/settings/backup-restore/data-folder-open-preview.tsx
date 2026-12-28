@@ -51,18 +51,25 @@
  * the portable frames name the portable refused title
  * (`settings_data_portable_refused_title`), the connect/move frames keep
  * the open one.
+ *
+ * DS-13.6 gives the staged frame its mockup button («Cancel the switch»,
+ * `settings_data_switch_cancel`): the switch cancel goes out by the
+ * operation id, and ANY settled outcome closes the stage — the caller's
+ * `onSwitchCancelled` re-read plus the close, the block's ordinary state
+ * again.
  */
 
 import { useEffect, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
 import type { DataDirectoryInspectAnswer, DataDirectoryRefusal } from "@vibe-tavern/api-contracts";
-import { confirmDataDirectory, inspectDataDirectory } from "../../../api/data-directory-api.js";
+import { cancelDataDirectorySwitch, confirmDataDirectory, inspectDataDirectory } from "../../../api/data-directory-api.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { cn } from "../../../lib/cn.js";
 import { Icons } from "../../shared/icons.js";
 import { Modal } from "../../shared/Modal.js";
 import { SECONDARY_OUTLINE_CORE } from "../../shared/destructive-confirm-modal.js";
+import { compactActionCls } from "./section-chrome.js";
 
 /** The compact confirm panel's chrome — the DestructiveConfirmModal family's
  *  own shape (the compact rounded-lg dialog canon, NOT the modalPanelCls
@@ -179,9 +186,38 @@ function refusalHint(refusal: DataDirectoryRefusal): { key: Parameters<TFunc>[0]
  * stage's accepted connect alike): the title, the body naming the folder
  * the next start opens, and — while VIBE_TAVERN_DATA_DIR sets the folder —
  * the override sentence (the waiting switch, the corrections' item 8).
+ *
+ * DS-13.6 adds the mockup's «Cancel the switch» button
+ * (`settings_data_switch_cancel`): the switch cancel goes out by the
+ * operation id (`cancelDataDirectorySwitch`); the flag disables the button
+ * while the request waits, and ANY settled outcome — `cancelled`, `refused`
+ * (`switch_unknown` — the id binds no pending choice), or `failed` (an
+ * unreadable answer) — calls `onCancelled` exactly once, so the owner
+ * surface closes and re-reads (a failed ask leaves the staged switch on the
+ * wire; the re-read then shows the state the server still holds).
  */
-export function StagedSwitchFrame({ path, override }: { path: string; override: boolean }) {
+export function StagedSwitchFrame({
+	path,
+	override,
+	operationId,
+	onCancelled,
+}: {
+	path: string;
+	override: boolean;
+	operationId: string;
+	onCancelled: () => void;
+}) {
 	const { t } = useT();
+	// The request-in-flight flag: the button disables while the cancel waits
+	// (a confirm that waits never looks ready to press), and the settled
+	// outcome reports exactly once.
+	const [cancelling, setCancelling] = useState(false);
+	const onCancelSwitch = async (): Promise<void> => {
+		if (cancelling) return;
+		setCancelling(true);
+		await cancelDataDirectorySwitch({ operationId });
+		onCancelled();
+	};
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5">
 			<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">{t("settings_data_switch_staged_title")}</div>
@@ -189,6 +225,11 @@ export function StagedSwitchFrame({ path, override }: { path: string; override: 
 			{override && (
 				<div className="break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">{t("settings_data_switch_staged_override_body")}</div>
 			)}
+			<div className="mt-2">
+				<button type="button" className={compactActionCls} disabled={cancelling} onClick={() => void onCancelSwitch()}>
+					{t("settings_data_switch_cancel")}
+				</button>
+			</div>
 		</div>
 	);
 }
@@ -232,7 +273,9 @@ type OpenPreviewState =
 			readonly answer: Extract<DataDirectoryInspectAnswer, { status: "inspected"; action: "connect" }>;
 			readonly confirming: boolean;
 	  }
-	| { readonly kind: "staged" }
+	/** The staged switch rides its operation id — the frame's cancel sends
+	 *  the switch cancel by it (DS-13.6). */
+	| { readonly kind: "staged"; readonly operationId: string }
 	| { readonly kind: "confirmRefused"; readonly refusal: DataDirectoryRefusal };
 
 interface OpenPreviewStageProps {
@@ -256,6 +299,11 @@ interface OpenPreviewStageProps {
 	/** The connect confirm's acceptance — the staged switch rides the
 	 *  caller's operation lifecycle ({operationId} pollable by id). */
 	readonly onStaged: (answer: { operationId: string }) => void;
+	/** The staged frame's settled cancel (DS-13.6) — the caller re-reads the
+	 *  capability or the status (the section's one re-read seam); the stage
+	 *  closes right after it. Optional: a caller without the re-read seam
+	 *  omits it — the cancel still closes the stage. */
+	readonly onSwitchCancelled?: () => void;
 }
 
 /**
@@ -264,7 +312,15 @@ interface OpenPreviewStageProps {
  * display's waiting shape); every settled state renders inside the same
  * panel, so the folder the user picked never leaves the screen.
  */
-export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain, onClose, onStaged }: OpenPreviewStageProps) {
+export function OpenPreviewStage({
+	folderPath,
+	override,
+	onMoveHere,
+	onPickAgain,
+	onClose,
+	onStaged,
+	onSwitchCancelled,
+}: OpenPreviewStageProps) {
 	const { t, locale } = useT();
 	const [state, setState] = useState<OpenPreviewState>({ kind: "inspecting" });
 	// The inspection's attempt counter — the refusal frames' code actions
@@ -349,7 +405,9 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 		setState({ ...state, confirming: true });
 		const outcome = await confirmDataDirectory({ previewId: state.answer.previewId });
 		if (outcome.kind === "accepted") {
-			setState({ kind: "staged" });
+			// The staged arm carries the operation id — the frame's cancel sends
+			// the switch cancel by it (DS-13.6).
+			setState({ kind: "staged", operationId: outcome.operationId });
 			onStaged({ operationId: outcome.operationId });
 			return;
 		}
@@ -453,7 +511,20 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 						</div>
 					</div>
 				)}
-				{state.kind === "staged" && <StagedSwitchFrame path={folderPath} override={override} />}
+				{state.kind === "staged" && (
+					<StagedSwitchFrame
+						path={folderPath}
+						override={override}
+						operationId={state.operationId}
+						onCancelled={() => {
+							// The cancel settled — the caller re-reads the capability or
+							// the status, and the stage closes: the block's ordinary
+							// state again (the DS-13.6 notes' law).
+							onSwitchCancelled?.();
+							onClose();
+						}}
+					/>
+				)}
 			</div>
 		</Modal>
 	);
