@@ -27,6 +27,7 @@ import { withLiveReasoning, type TurnCaption } from "./agent-turn-captions.js";
 import { MessageReasoning } from "../../chat/MessageReasoning.js";
 import { AgentEmptyState } from "./AgentEmptyState.js";
 import { useT } from "../../../i18n/context.js";
+import { cn } from "../../../lib/cn.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
 import { buildAgentFeedModel, memoizedAgentFeedModel, EMPTY_AGENT_FEED_EVENTS, EMPTY_AGENT_FEED_LIVE_TOOL_CALL_IDS } from "./agent-feed-model.js";
@@ -367,7 +368,10 @@ export function AgentMessageList({
   if (isEmpty) return <><AgentFeedFeedback />{renderNavigation(null)}<AgentEmptyState kind={kind} title={emptyTitle ?? t("agent_title")} sub={emptySub ?? t("agent_subtitle")}
     icon={emptyIcon} starterKeys={starterKeysOverride} handoffRow={handoffRow} onStarterPick={onStarterPick} /></>;
   return (
-    <div data-testid="copilot-message-list" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div
+      data-testid="copilot-message-list"
+      className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", kind === SIDECHAT_AGENT_KIND && "sidechat-user-message-scope")}
+    >
       <AgentFeedScroller resetKey={sessionKey} displayIds={displayIds} partition={partition} renderItem={renderItem}
         firstItemIndex={pageWindows ? INVERSE_INDEX_ORIGIN + firstCoordinate : undefined}
         topSpacerHeight={0} overlay={renderNavigation} onScrollIntent={searchNavigation?.search.cancelReveal}

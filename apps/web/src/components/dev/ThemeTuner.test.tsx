@@ -136,6 +136,7 @@ describe("ThemeTuner preview geometry", () => {
     expect(tunerCss).toContain("max-width:min(calc(var(--tt-message-width) + 160px),calc(100% - 64px))");
 
     const { container } = renderWithTooltip(<ThemeTuner />);
+    expect(container.querySelector(".tt-msg-user-body")?.classList.contains("rp-user-message-fill")).toBe(true);
     const message = container.querySelector<HTMLElement>(".tt-msg");
     expect(message).not.toBeNull();
     expect(getComputedStyle(message!).maxWidth).toBe(

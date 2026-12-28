@@ -152,6 +152,28 @@
   .image-tile-portrait { width: min(calc(50% - 6px), calc(70vh * var(--tile-ratio, 1))); max-width: 100%; }
 }
 
+/* User message fill alpha is independent of text and other bubble content. */
+.user-message-fill,
+.sidechat-user-message-scope .bg-user-bg {
+  background-color: var(--user-bg);
+}
+@supports (color: oklch(from red l c h / 1)) {
+  .user-message-fill,
+  .sidechat-user-message-scope .bg-user-bg {
+    --user-message-fill-color: oklch(from var(--user-bg) l c h / var(--user-message-fill-opacity, var(--user-message-bg-opacity)));
+    background-color: var(--user-message-fill-color, var(--user-bg));
+  }
+}
+.rp-user-message-fill {
+  --user-message-fill-opacity: var(--rp-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+.coauthor-user-message-fill {
+  --user-message-fill-opacity: var(--coauthor-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+.sidechat-user-message-scope {
+  --user-message-fill-opacity: var(--sidechat-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+
 /* ── Image outline — neutral 1px separator that adapts to theme lightness ──
    Light themes: pure black/10. Dark themes (incl. default `:root`): pure white/10.
    Never a tinted near-black/near-white (slate/zinc) — tinted outlines pick up the

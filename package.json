@@ -40,6 +40,7 @@
     "test:gentle": "bun --no-orphans scripts/test.ts --gentle",
     "test:file": "bun scripts/test-file.ts",
     "test:row-geometry": "bun scripts/check-row-geometry.mjs",
+    "test:user-message-opacity": "bun scripts/check-user-message-opacity.mjs",
     "test-instance": "bun scripts/test-instance.ts",
     "test:verbose": "bun test scripts && bun run --filter '*' test",
     "i18n:types": "bun run --cwd apps/web i18next-cli types",

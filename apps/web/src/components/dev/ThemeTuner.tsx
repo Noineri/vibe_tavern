@@ -1553,7 +1553,7 @@ function Preview({
               <span className="tt-msg-user-name">Noi</span>
               <span className="tt-msg-avatar">N</span>
             </div>
-            <div className="tt-msg-user-body">
+            <div className="tt-msg-user-body user-message-fill rp-user-message-fill">
               <div className="tt-msg-user-content"><Markdown text={SAMPLE_USER} /></div>
             </div>
             <div className="tt-msg-user-meta">05:16 · 35 токенов</div>

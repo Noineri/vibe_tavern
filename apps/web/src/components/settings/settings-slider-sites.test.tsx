@@ -237,6 +237,7 @@ describe("SL-3 settings slider sites", () => {
         onClose={() => {}}
       />,
     );
+    expect(view.getByText("preview_user_message").closest(".rp-user-message-fill")).not.toBeNull();
     const chatFont = range(view, "tweaks_font_size");
     const uiFont = range(view, "tweaks_ui_font_size");
 

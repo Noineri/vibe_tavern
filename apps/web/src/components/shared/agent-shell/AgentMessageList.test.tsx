@@ -194,6 +194,7 @@ describe("ExperienceCopilotMessageList", () => {
 
     expect(getByText("Make it scarier")).toBeDefined();
     expect(getByText("Here are the rules")).toBeDefined();
+    expect(getByText("Make it scarier").closest(".sidechat-user-message-scope")).toBeNull();
   });
 
   // ── CNR-8h: the feed scrolls on the shared thin lane ──────────────────

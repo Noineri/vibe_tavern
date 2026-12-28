@@ -132,7 +132,7 @@ export const TT_CSS = `
 .tt-msg:hover .tt-msg-actions,.tt-window-show-states .tt-msg.preview-hover .tt-msg-actions{opacity:1}
 .tt-msg-user-head{display:flex;align-items:center;justify-content:flex-start;flex-direction:row-reverse;gap:10px;margin-bottom:12px;color:var(--t3)}
 .tt-msg-user-name{font-size:calc(var(--ui-fs) - 2px);font-weight:600;letter-spacing:.04em}
-.tt-msg-user-body{background:var(--user-bg);border-radius:6px;padding:13px 16px;width:100%;font-family:var(--font-body);font-size:calc(var(--mfs));line-height:1.65;color:var(--msg-t1)}
+.tt-msg-user-body{border-radius:6px;padding:13px 16px;width:100%;font-family:var(--font-body);font-size:calc(var(--mfs));line-height:1.65;color:var(--msg-t1)}
 .tt-msg-user-content{opacity:.88}
 .tt-msg-user-meta{margin-top:4px;font-size:calc(var(--ui-fs) - 4px);color:color-mix(in srgb,var(--t3) 50%,transparent);text-align:right}
 

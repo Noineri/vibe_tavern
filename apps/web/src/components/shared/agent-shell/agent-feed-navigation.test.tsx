@@ -139,6 +139,16 @@ function realList(state: AgentFeedReconcileState, nav: AgentFeedSearchNavigation
 }
 
 describe("agent feed search navigation", () => {
+  it("scopes the user fill to the Sidechat host", () => {
+    const view = render(<TooltipProvider><AgentMessageList kind="sidechat-ooc" threadId={THREAD}
+      messages={[message("user", "user", "Hello")]} pendingUserContent="Pending" isSending /></TooltipProvider>);
+    expect(view.getByTestId("copilot-message-list").classList.contains("sidechat-user-message-scope")).toBe(true);
+    expect(view.getByText("Hello").closest(".bg-user-bg")?.closest(".sidechat-user-message-scope")).not.toBeNull();
+    expect(view.getByText("Pending").closest(".bg-user-bg")?.closest(".sidechat-user-message-scope")).not.toBeNull();
+    view.rerender(<TooltipProvider><AgentMessageList kind="sidechat-ooc" threadId="other-thread"
+      messages={[message("other", "user", "Other thread")]} pendingUserContent="" /></TooltipProvider>);
+    expect(view.getByText("Other thread").closest(".bg-user-bg")?.closest(".sidechat-user-message-scope")).not.toBeNull();
+  });
   it("maps the persisted message through real grouped units, not source/DB row indexes", () => {
     const state = feed(rows()); const nav = navigation(); const seeks: Seek[] = [];
     const view = render(<Fixture navigation={nav} feed={state} seeks={seeks} />);

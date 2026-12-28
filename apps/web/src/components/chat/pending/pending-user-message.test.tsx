@@ -40,6 +40,25 @@ beforeEach(() => {
   useChatStore.setState({ activeChatId: chatId, generations: {} });
 });
 
+describe("user message fill scope", () => {
+  it.each([ ["rp", "rp-user-message-fill"], ["coauthor", "coauthor-user-message-fill"] ] as const)(
+    "preserves the %s fill scope from pending to saved",
+    async (mode, expectedClass) => {
+      useSnapshotStore.setState({ activeChat: { id: chatId, mode } as AppSnapshot["activeChat"] });
+      useChatStore.getState().startGeneration(chatId, "Hello");
+      const view = render(<UserMessages />);
+      expect(view.container.querySelector(".bg-user-bg")?.classList.contains(expectedClass)).toBe(true);
+      const message: AppMessage = { id: brandId<MessageId>(`fill-${mode}`), chatId, branchId: brandId<ChatBranchId>("branch"), role: "user", authorType: "user",
+        position: 1, content: "Hello", state: "complete", createdAt: "2026-10-27T12:00:00Z", updatedAt: "2026-10-27T12:00:00Z",
+        variants: [], tokenCount: 1, selectedVariantIndex: null, modelId: null, sceneTracker: null };
+      await act(async () => { useSnapshotStore.getState().ingestSnapshot({ messages: [message] }); });
+      await act(async () => { useChatStore.getState().finishGeneration(chatId); });
+      expect(view.container.querySelector(".bg-user-bg")?.classList.contains(expectedClass)).toBe(true);
+      view.unmount();
+    },
+  );
+});
+
 // ─── LC-5: the pending stub shows the real token count ────────────────────
 // LONG_CHAT_PERFORMANCE_REPORT step 5: the stub counts its displayed text
 // through the SAME path as the persisted message (the same macro substitution,
