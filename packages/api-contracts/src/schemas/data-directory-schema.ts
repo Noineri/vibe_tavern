@@ -192,8 +192,10 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
      *  walk's fixed order decides which (copy-inventory.ts's refusal
      *  order: unmappable first). */
     z.object({ code: z.literal("unmappable_path"), path: z.string().min(1) }).strict(),
-    /** station: no agreed sentence — copy-operation.ts's
-     *  newer_stamp_unreadable. */
+    /** settings_data_refused_newer_stamp — the supervisor's provisional
+     *  sentence, ui-texts.json 2026-12-27 (DS-13.5): the operation's own
+     *  mint at the source stamp read and the staging conflict's
+     *  settleRefused. */
     z.object({ code: z.literal("newer_stamp_unreadable") }).strict(),
 
     // ── Operation failure causes — the {cause} slot of the move/portable

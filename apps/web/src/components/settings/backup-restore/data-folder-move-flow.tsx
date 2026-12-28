@@ -81,7 +81,6 @@ import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.
 import { RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { compactActionCls } from "./section-chrome.js";
 import {
-	INSPECTION_REFUSAL_KEYS,
 	OpenPreviewStage,
 	STAGE_PANEL_CLS,
 	StageRefusalBody,
@@ -151,16 +150,22 @@ const MOVE_STEP_KEYS: Readonly<Record<(typeof MOVE_STEP_ORDER)[number], Paramete
 	switching: "settings_data_move_step_switching",
 };
 
-/** The failed title's {cause} slot — the five agreed causes; a station code
- *  (a coordination refusal at operation time) has no agreed sentence, so
- *  the slot rides empty rather than an invented word (the empty-fact
- *  precedent), and the state goes to the report's owner questions. */
+/** The failed title's {cause} slot — the five agreed causes, and since
+ *  DS-13.5 the copy walk's own unmappable offender and the staging
+ *  conflict's unreadable newer stamp (the operation's own mints — their
+ *  agreed sentences ride the slot, `unmappable_path`'s {path} through
+ *  refusalSentenceParams at the title); a station code (a coordination
+ *  refusal at operation time) has no agreed sentence, so the slot rides
+ *  empty rather than an invented word (the empty-fact precedent), and the
+ *  state goes to the report's owner questions. */
 export const MOVE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
 	disk_full: "settings_data_move_cause_disk_full",
 	drive_removed: "settings_data_move_cause_drive_removed",
 	files_changed: "settings_data_move_cause_files_changed",
 	checksum: "settings_data_move_cause_checksum",
 	access: "settings_data_move_cause_access",
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
 /** The failed screen's hint sentence, when its cause has one — the
@@ -511,8 +516,10 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 
 	// The completed panel: the ONE staged frame (the app closes by itself —
 	// the corrections' item 2). The copy-published-but-not-staged edge has
-	// no agreed sentence of its own (the contract station-marks it): the
-	// refusal's own mapped sentence rides, no invented words beside it.
+	// its own agreed sentence (DS-13.5): settings_data_move_switch_not_recorded
+	// renders ALONE — no sentence of the refusal's own code beside it (the
+	// staging conflict's mint and the wire-only coordination codes alike;
+	// the unwritable fallback is gone).
 	if (state.kind === "completed") {
 		return (
 			<div className="flex items-start gap-2.5 rounded-md bg-s2 px-3 py-2.5">
@@ -524,7 +531,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 						<StagedSwitchFrame path={state.pendingLocation} override={override ?? false} />
 					) : state.pendingChoiceRefusal !== null ? (
 						<div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">
-							{t(INSPECTION_REFUSAL_KEYS[state.pendingChoiceRefusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(state.pendingChoiceRefusal))}
+							{t("settings_data_move_switch_not_recorded")}
 						</div>
 					) : null}
 				</div>
@@ -565,7 +572,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 				</span>
 				<div className="min-w-0 flex-1">
 					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-						{t("settings_data_move_failed_title", { cause: causeKey === undefined ? "" : t(causeKey) })}
+						{t("settings_data_move_failed_title", { cause: causeKey === undefined ? "" : t(causeKey, refusalSentenceParams(state.refusal)) })}
 					</div>
 					{hint !== null && <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t(hint.key, hint.params)}</div>}
 					<div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">

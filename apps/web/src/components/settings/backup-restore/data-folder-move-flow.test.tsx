@@ -26,6 +26,9 @@
  *   arms the finalizing hold in the switching phase.
  * Wire paths are built from a drive constant — synthetic string data,
  * nothing on disk.
+ *
+ * forks: 1 — data-folder-move-flow.refusals.test.tsx (the DS-13.5 refusal
+ * pins; this file sat at the 800-line ratchet when they arrived).
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
@@ -360,6 +363,10 @@ describe("DataFolderMoveFlow", () => {
 		// real i18n (this harness's raw-key t() drops params), so the cause
 		// table is pinned directly — disk_full names its agreed sentence.
 		expect(MOVE_FAILURE_CAUSE_KEYS.disk_full).toBe("settings_data_move_cause_disk_full");
+		// DS-13.5: the copy walk's and the staging conflict's own sentences
+		// ride the {cause} table — the failed panel can meet both mints.
+		expect(MOVE_FAILURE_CAUSE_KEYS.unmappable_path).toBe("settings_data_refused_unmappable_path");
+		expect(MOVE_FAILURE_CAUSE_KEYS.newer_stamp_unreadable).toBe("settings_data_refused_newer_stamp");
 		expect(view.baseElement.textContent).toContain("settings_data_move_hint_disk_full");
 		expect(view.baseElement.textContent).toContain("settings_data_move_failed_untouched");
 		// «Попробовать снова» re-inspects the same folder — a fresh binding.
