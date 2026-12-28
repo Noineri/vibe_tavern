@@ -24,8 +24,10 @@
 export interface LocaleDef {
   /**
    * Persistent id — stored in localStorage and used as the selector value.
-   * Must match the `locales/<id>.json` filename (it drives the dynamic import
-   * in `LocaleProvider`).
+   * Must match the `locales/<id>.json` filename: `i18n.ts` bundles that file
+   * as the locale's resource (static import — resources are bundled, nothing
+   * is dynamically loaded), and `locales.test.ts` resolves the file by this
+   * id to check its parity against English.
    */
   id: string;
   /** Native-language label shown in the selector (e.g. "Русский"). */
@@ -46,6 +48,9 @@ export interface LocaleDef {
 export const LOCALES: readonly LocaleDef[] = [
   { id: "en", label: "English" },
   { id: "ru", label: "Русский", match: ["ru"] },
+  // Simplified alone: a bare "zh" prefix would also capture zh-TW/zh-HK, and
+  // the owner chose English for a Traditional-Chinese browser (2026-12-25).
+  { id: "zh-cn", label: "简体中文", match: ["zh-cn", "zh-hans", "zh-sg"] },
 ];
 
 /** Union of all locale ids. The canonical `Locale` type. */

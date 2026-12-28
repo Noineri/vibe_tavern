@@ -20,7 +20,7 @@ import { defineConfig } from "i18next-cli";
  * extractor correctly attributes `t("key")` calls made through our wrapper.
  */
 export default defineConfig({
-	locales: ["en", "ru"],
+	locales: ["en", "ru", "zh-cn"],
 	extract: {
 		input: ["src/**/*.{ts,tsx}"],
 		ignore: [
