@@ -68,9 +68,9 @@ Delete a character and all associated data.
 
 ### `GET /api/characters/:characterId/export`
 
-Export character as SillyTavern V2/V3 PNG card.
+Export character as a SillyTavern V2/V3 card.
 
-**Response:** Binary PNG with embedded character JSON.
+**Response:** JSON — the character card; the PNG with the embedded card is written in the browser (`apps/web/src/lib/png-writer.ts`).
 
 ### `PATCH /api/characters/:characterId/archive`
 
@@ -181,7 +181,7 @@ Select which alternate greeting to use.
 
 Delete a chat and all associated data.
 
-**Response:** 204 No Content (empty body).
+**Response:** `200` with a JSON body — the result of the deletion; not an empty `204`.
 
 ### `POST /api/chats/:chatId/clone`
 
