@@ -200,6 +200,8 @@
   "settings_data_location_kind_portable": "beside the program — you can take the program with its data",
   "settings_data_location_kind_selected": "a folder you chose",
   "settings_data_location_readonly_program": "The program sits in a folder it cannot write to, so the data is kept here. This copy is not portable: to take it with you, move the program to a folder that allows writing.",
+  "notice_program_readonly_title": "The data is kept in your profile",
+  "notice_program_readonly_body": "Vibe Tavern cannot write into its own folder ({programDir}), so the data folder is here: {dataDir}.",
   "settings_data_location_override_user_env": "The data folder is set by the VIBE_TAVERN_DATA_DIR environment variable — in your Windows settings. While it is set, this folder opens.",
   "settings_data_location_override_machine_env": "The data folder is set by the VIBE_TAVERN_DATA_DIR environment variable — in the Windows settings for the whole computer. Vibe Tavern does not change computer-wide variables. To remove it, close Vibe Tavern, open Windows' Environment variables (System properties → Advanced system settings) and delete VIBE_TAVERN_DATA_DIR from the system variables — you will need administrator rights.",
   "settings_data_location_override_remove": "Remove the variable",

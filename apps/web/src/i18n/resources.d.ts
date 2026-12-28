@@ -2300,6 +2300,8 @@ export default interface Resources {
     "no_provider": "No provider",
     "no_saved_summaries": "No saved summaries.",
     "no_starred_models": "No favorite models yet. Star models in Provider Settings.",
+    "notice_program_readonly_body": "Vibe Tavern cannot write into its own folder ({programDir}), so the data folder is here: {dataDir}.",
+    "notice_program_readonly_title": "The data is kept in your profile",
     "nsfw_prompt": "NSFW",
     "nsfw_prompt_placeholder": "NSFW / adult content prompt block...",
     "number_decrease": "Decrease",

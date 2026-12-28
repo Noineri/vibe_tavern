@@ -202,6 +202,8 @@
   "settings_data_location_kind_portable": "рядом с программой — программу можно взять с собой вместе с данными",
   "settings_data_location_kind_selected": "выбранная вами папка",
   "settings_data_location_readonly_program": "Программа лежит в папке, куда нельзя писать, поэтому данные хранятся здесь. Эта копия не переносимая: чтобы брать её с собой, перенесите программу в папку, открытую для записи.",
+  "notice_program_readonly_title": "Данные хранятся в профиле",
+  "notice_program_readonly_body": "Vibe Tavern не может писать в свою папку ({programDir}), поэтому папка данных находится здесь: {dataDir}.",
   "settings_data_location_override_user_env": "Папка данных задана переменной окружения VIBE_TAVERN_DATA_DIR — в ваших настройках Windows. Пока она задана, открывается эта папка.",
   "settings_data_location_override_machine_env": "Папка данных задана переменной окружения VIBE_TAVERN_DATA_DIR — в общих настройках Windows для всего компьютера. Vibe Tavern не меняет общие переменные. Чтобы её убрать, закройте Vibe Tavern, откройте «Переменные среды» Windows (свойства системы → Дополнительные параметры системы) и удалите VIBE_TAVERN_DATA_DIR в списке системных переменных — понадобятся права администратора.",
   "settings_data_location_override_remove": "Убрать переменную",
