@@ -14,6 +14,9 @@ import { getModeConfig } from "../src/domain/ai-assistant/ai-assistant-modes.js"
 import { createOllamaModel } from "../src/domain/providers/ollama-adapter.js";
 import { makeBuiltPipelineContext } from "./insights-test-builders.js";
 import { testFetch } from "./test-fetch-seam.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
+
+guardModelDiscovery("ai-assistant.test");
 
 async function deps(overrides: Partial<StreamDeps> = {}): Promise<StreamDeps> {
   const base: Omit<StreamDeps, "db"> = {
@@ -187,6 +190,9 @@ async function createMessageEditorRuntime() {
   await uiStore2.update({ activeServicePromptProfileId: svcProfile.id });
   const profile = await stores.providers.create({ name: "Message editor profile", providerPreset: "ollama", endpoint: "http://ai-assistant.test", defaultModel: "base-model", contextBudget: 9000, maxTokens: 1000, bindPerModel: true });
   await stores.providers.upsertModelSettings(profile.id, "editor-model", { contextBudget: 600, maxTokens: 17 });
+  await stores.providers.saveCachedModels(profile.id, ["base-model", "editor-model"].map((modelSlug) => ({
+    modelSlug, modelName: modelSlug, capabilities: { vision: false },
+  })));
   const chat = await stores.chats.getById(created.activeChatId);
   if (!chat) throw new Error("Test chat was not created.");
   const cleanup = async () => {
@@ -393,10 +399,11 @@ describe("AI assistant stream prompt preparation", () => {
       const before = await fixture.stores.messages.addMessage({ chatId: fixture.chat.id, branchId: fixture.chat.activeBranchId, role: "user", authorType: "user", content: "pre-target-marker" });
       const target = await fixture.stores.messages.addMessage({ chatId: fixture.chat.id, branchId: fixture.chat.activeBranchId, role: "assistant", authorType: "assistant", content: "selected-swipe-marker", variants: ["canonical-source-marker", "selected-swipe-marker"], selectedVariantIndex: 1 });
       await fixture.stores.messages.addMessage({ chatId: fixture.chat.id, branchId: fixture.chat.activeBranchId, role: "user", authorType: "user", content: "future-marker" });
+      const source = await fixture.stores.messages.addVariant(target.id, "canonical-source-marker", undefined, undefined, undefined, "source-c");
+      const selectedSource = await fixture.stores.messages.addVariant(target.id, "selected-swipe-marker");
       const targetVariants = await fixture.stores.messages.getVariants(target.id);
-      const source = targetVariants.find((variant) => variant.content === "canonical-source-marker");
-      const selectedSource = targetVariants.find((variant) => variant.content === "selected-swipe-marker");
-      if (!source || !selectedSource) throw new Error("Canonical source variants were not created.");
+      expect(targetVariants.find((variant) => variant.id === source.id)?.isSelected).toBe(false);
+      expect(targetVariants.find((variant) => variant.id === selectedSource.id)?.isSelected).toBe(true);
 
       const baseDeps = createAiAssistantDeps(fixture.stores, fixture.runtime);
       const pipelineInputs: Array<{ throughMessageId: string; excludeMessageIds: string[]; contextBudget: number | null; responseReserve: number }> = [];
@@ -421,12 +428,21 @@ describe("AI assistant stream prompt preparation", () => {
       const preview = await countAiAssistantTokens(request, runtimeDeps);
       const mergeRequest = { ...request, mode: "message_merge" as const, sourceVariantIds: [source.id, selectedSource.id] };
       const mergePreview = await countAiAssistantTokens(mergeRequest, runtimeDeps);
+      const annotateRequest = { ...request, mode: "message_tts_annotate" as const, instruction: "", existingContent: undefined };
+      const annotatePreview = await countAiAssistantTokens(annotateRequest, runtimeDeps);
+      expect(preview.model).toBe("editor-model");
+      expect(mergePreview.model).toBe("editor-model");
+      expect(annotatePreview.model).toBe("editor-model");
       const expectedPipelineInput = { throughMessageId: target.id, excludeMessageIds: [target.id], contextBudget: 600, responseReserve: 17 };
       expect(pipelineInputs).toEqual([expectedPipelineInput, expectedPipelineInput]);
 
       const originalFetch = globalThis.fetch;
       const serializedModelRequests: string[] = [];
       globalThis.fetch = testFetch(async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.hostname === "ai-assistant.test" && url.pathname.endsWith("/models")) {
+          return originalFetch(input, init);
+        }
         serializedModelRequests.push(await new Request(input, init).text());
         return new Response(`${JSON.stringify({ message: { role: "assistant", content: "candidate-only" }, done: false })}\n${JSON.stringify({ message: { role: "assistant", content: "" }, done: true, done_reason: "stop" })}\n`, { headers: { "Content-Type": "application/x-ndjson" } });
       });
@@ -435,19 +451,27 @@ describe("AI assistant stream prompt preparation", () => {
         for await (const chunk of streamAiAssistant(request, runtimeDeps)) editChunks.push(chunk);
         const mergeChunks = [];
         for await (const chunk of streamAiAssistant(mergeRequest, runtimeDeps)) mergeChunks.push(chunk);
+        const annotateChunks = [];
+        for await (const chunk of streamAiAssistant(annotateRequest, runtimeDeps)) annotateChunks.push(chunk);
         for (const chunks of [editChunks, mergeChunks]) {
           expect(chunks).toContainEqual({ type: "text", text: "candidate-only" });
           expect(chunks).toContainEqual({ type: "done", modelId: "editor-model", promptPresetId: fixture.chatPreset.id, finishReason: "stop" });
         }
+        expect(annotateChunks).toContainEqual({ type: "text", text: "candidate-only" });
+        expect(annotateChunks).toContainEqual({ type: "done" });
       } finally {
         globalThis.fetch = originalFetch;
       }
 
-      expect(streamedTokenEstimates).toEqual([preview.tokens, mergePreview.tokens, preview.tokens, mergePreview.tokens]);
-      const [editPayload, mergePayload] = serializedModelRequests;
-      if (!editPayload || !mergePayload) throw new Error("Message editor streams did not reach the provider.");
+      expect(streamedTokenEstimates).toEqual([preview.tokens, mergePreview.tokens, annotatePreview.tokens, preview.tokens, mergePreview.tokens, annotatePreview.tokens]);
+      const [editPayload, mergePayload, annotatePayload] = serializedModelRequests;
+      if (!editPayload || !mergePayload || !annotatePayload) throw new Error("Message editor streams did not reach the provider.");
       expect(editPayload).toContain("<chat-message-editor-policy/>");
       expect(editPayload).not.toContain("<global-message-editor-policy/>");
+      expect(JSON.parse(editPayload).model).toBe("editor-model");
+      expect(JSON.parse(mergePayload).model).toBe("editor-model");
+      expect(JSON.parse(annotatePayload).model).toBe("editor-model");
+      expect(editPayload).toContain("source-c");
       expect(editPayload).toContain("canonical-source-marker");
       expect(editPayload).not.toContain("untrusted-client-source-marker");
       expect(editPayload).toContain("pre-target-marker");

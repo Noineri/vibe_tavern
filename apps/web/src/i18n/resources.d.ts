@@ -2185,6 +2185,7 @@ export default interface Resources {
     "message_ai_editor_toggle_source": "Include variant #{n} in merge",
     "message_ai_editor_tooltip": "AI editor",
     "message_ai_editor_unstar_source": "Remove from sources",
+    "message_editor_selection_save_error": "Couldn't save the editor's model selection. Choose it again to retry.",
     "message_send_failed": "Message sending failed.",
     "message_unavailable_no_provider": "Message sending is unavailable until a provider profile is activated.",
     "min_chat_messages_hint": "The entry can't activate until the chat has this many messages (0 = off)",

@@ -3350,6 +3350,7 @@
   "agent_script_subtitle": "Ask the AI assistant to write or fix this script.",
   "agent_loading": "Loading AI assistant…",
   "agent_load_error": "Couldn't load the AI assistant",
+  "message_editor_selection_save_error": "Couldn't save the editor's model selection. Choose it again to retry.",
   "agent_binding_save_error": "Couldn't save the model selection — it may reset next time",
   "agent_load_session_error": "Failed to load AI assistant session",
   "agent_retry": "Retry",

@@ -188,6 +188,29 @@ describe("patchUiSettingsAction", () => {
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
 
+  test("a late unrelated settings response preserves a newer editor pair", async () => {
+    const previous = useBootstrapStore.getState().data;
+    const initial = { ...baseSettings, messageEditorProviderId: "old-profile", messageEditorModelName: "old-model" };
+    useBootstrapStore.setState({ data: {
+      initialChatId: null, snapshot: null, isFirstRun: false, allCharacters: [], promptPresets: [],
+      uiSettings: initial, agentKindSettings: {}, isArmServer: false,
+    } });
+    const stale = Promise.withResolvers<typeof initial>();
+    try {
+      const unrelatedSave = patchUiSettingsAction({ theme: "light" }, async () => stale.promise);
+      await patchUiSettingsAction({ messageEditorProviderId: "new-profile", messageEditorModelName: "new-model" }, async () => ({
+        ...initial, messageEditorProviderId: "new-profile", messageEditorModelName: "new-model",
+      }));
+      stale.resolve({ ...initial, theme: "light" });
+      await unrelatedSave;
+      expect(useBootstrapStore.getState().data?.uiSettings).toMatchObject({
+        theme: "light", messageEditorProviderId: "new-profile", messageEditorModelName: "new-model",
+      });
+    } finally {
+      useBootstrapStore.setState({ data: previous });
+    }
+  });
+
   test("merges a coauthor binding patch into the live bootstrap store", async () => {
     useBootstrapStore.setState({
       data: {
