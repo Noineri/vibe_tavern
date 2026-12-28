@@ -41,7 +41,9 @@ initI18n(locale);
 function Fixture() {
   const [biasEntries, setBiasEntries] = useState<ComponentProps<typeof LogitBiasPanel>["entries"]>([
     { tokenId: 12345, text: "---------------", bias: 10, model: "active" },
-    { tokenId: 67890, text: "function", bias: -100, model: "stale" },
+    { tokenId: 12346, text: "active", bias: -100, model: "active" },
+    { tokenId: 67890, text: "function", bias: 10, model: "stale" },
+    { tokenId: 67891, text: "stale", bias: -100, model: "stale" },
   ]);
   return (
     <LocaleProvider initialLocale={locale}>

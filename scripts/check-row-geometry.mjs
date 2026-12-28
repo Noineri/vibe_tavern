@@ -63,7 +63,12 @@ try {
                 });
               const clippedContent = Array.from(root.querySelectorAll("button > span:not([aria-hidden])"))
                 .some((content) => content.scrollWidth > content.clientWidth + 1 || content.scrollHeight > content.clientHeight + 1);
-              return [surface, { arrows, clippedContent, overflow: root.scrollWidth - root.clientWidth }];
+              const controlsOutOfBounds = Array.from(root.querySelectorAll("button, input, [role=slider]"))
+                .some((control) => {
+                  const bounds = control.getBoundingClientRect();
+                  return bounds.width > 0 && (bounds.left < rootBounds.left - 1 || bounds.right > rootBounds.right + 1);
+                });
+              return [surface, { arrows, clippedContent, controlsOutOfBounds, overflow: root.scrollWidth - root.clientWidth }];
             }));
           }, { width, fontSize });
           for (const surface of ["lore-before", "lore-after", "summaries"]) {
@@ -74,8 +79,77 @@ try {
               failures.push(`${locale} ${fontSize}px ${width}px ${surface}: arrow insets ${arrows.join(", ")}`);
             }
           }
-          if ((requestedSurfaces.length === 0 || requestedSurfaces.includes("bias")) && geometry.bias.overflow > 0) {
-            failures.push(`${locale} ${fontSize}px ${width}px bias overflow: ${geometry.bias.overflow}px`);
+          if (requestedSurfaces.length === 0 || requestedSurfaces.includes("bias")) {
+            if (geometry.bias.overflow > 0) failures.push(`${locale} ${fontSize}px ${width}px bias overflow: ${geometry.bias.overflow}px`);
+            if (geometry.bias.controlsOutOfBounds) failures.push(`${locale} ${fontSize}px ${width}px bias: control outside row`);
+          }
+        }
+      }
+      if (requestedSurfaces.length === 0 || requestedSurfaces.includes("bias")) {
+        const translations = JSON.parse(await readFile(join(repositoryRoot, `apps/web/src/i18n/locales/${locale}.json`), "utf8"));
+        const label = (key, tokenId) => (translations[key] ?? key).replace("{id}", String(tokenId));
+        const biasRoot = page.locator("#bias");
+        await biasRoot.evaluate((element) => { element.style.width = "280px"; });
+        const actionNames = ["decrease", "increase", "ban", "remove"];
+        const actions = Object.fromEntries(actionNames.map((action) => [action, biasRoot.getByRole("button", { name: label(`logit_bias_${action}_token`, 12345), exact: true })]));
+        for (const entry of [
+          { tokenId: 12346, value: "-100", disabled: false },
+          { tokenId: 67890, value: "10", disabled: true },
+          { tokenId: 67891, value: "-100", disabled: true },
+        ]) {
+          const entrySlider = biasRoot.getByRole("slider", { name: new RegExp(`#${entry.tokenId}$`) });
+          if (await entrySlider.count() !== 1 || await entrySlider.getAttribute("aria-valuenow") !== entry.value || await entrySlider.isDisabled() !== entry.disabled) {
+            failures.push(`${locale} bias: unexpected state for token ${entry.tokenId}`);
+          }
+        }
+        const missingActions = [];
+        for (const action of actionNames) {
+          if (await actions[action].count() !== 1) missingActions.push(action);
+        }
+        if (missingActions.length > 0) {
+          failures.push(`${locale} bias: missing accessible actions ${missingActions.join(", ")}`);
+        } else {
+          const removeOpacity = await actions.remove.evaluate((button) => Number(getComputedStyle(button).opacity));
+          if (removeOpacity === 0) failures.push(`${locale} bias: removal hidden without hover`);
+          await actions.remove.focus();
+          if (!await actions.remove.evaluate((button) => document.activeElement === button)) failures.push(`${locale} bias: removal is not keyboard focusable`);
+          const slider = biasRoot.getByRole("slider", { name: /#12345/ });
+          await actions.increase.click();
+          if (await slider.getAttribute("aria-valuenow") !== "20") failures.push(`${locale} bias: increase failed`);
+          await slider.focus();
+          await page.keyboard.press("ArrowRight");
+          if (await slider.getAttribute("aria-valuenow") !== "21") failures.push(`${locale} bias: keyboard slider failed`);
+          await actions.decrease.click();
+          if (await slider.getAttribute("aria-valuenow") !== "11") failures.push(`${locale} bias: decrease failed`);
+          const sliderField = slider.locator("xpath=ancestor::*[@data-slider-field-shell]").locator("[data-slider-field]");
+          const sliderBounds = await sliderField.boundingBox();
+          if (!sliderBounds) throw new Error("Missing visible bias slider bounds");
+          await sliderField.click({ position: { x: sliderBounds.width * 0.75, y: sliderBounds.height / 2 } });
+          if (await slider.getAttribute("aria-valuenow") === "11") failures.push(`${locale} bias: pointer slider failed`);
+          await actions.ban.click();
+          if (await slider.getAttribute("aria-valuenow") !== "-100") failures.push(`${locale} bias: ban failed`);
+          const staleDecrease = biasRoot.getByRole("button", { name: label("logit_bias_decrease_token", 67890), exact: true });
+          const staleBan = biasRoot.getByRole("button", { name: label("logit_bias_ban_token", 67890), exact: true });
+          if (!await staleDecrease.isDisabled() || !await staleBan.isDisabled()) failures.push(`${locale} bias: stale controls must remain disabled`);
+          if (await biasRoot.getByRole("button", { name: label("logit_bias_ban_token", 12346), exact: true }).count() !== 0) {
+            failures.push(`${locale} bias: already banned token still offers ban`);
+          }
+          await actions.remove.click();
+          if (await biasRoot.getByText("#12345", { exact: true }).count() !== 0) failures.push(`${locale} bias: removal failed`);
+          const touchBiasPage = await browser.newPage({ viewport: { width: 360, height: 900 }, hasTouch: true });
+          try {
+            await touchBiasPage.goto(`${pathToFileURL(join(temporaryDirectory, "index.html")).href}?${locale}`);
+            const touchSlider = touchBiasPage.getByRole("slider", { name: /#12345/ });
+            const touchSliderField = touchSlider.locator("xpath=ancestor::*[@data-slider-field-shell]").locator("[data-slider-field]");
+            const touchSliderBounds = await touchSliderField.boundingBox();
+            if (!touchSliderBounds) throw new Error("Missing touch bias slider bounds");
+            await touchSliderField.tap({ position: { x: touchSliderBounds.width * 0.2, y: touchSliderBounds.height / 2 } });
+            if (await touchSlider.getAttribute("aria-valuenow") === "10") failures.push(`${locale} bias: touch slider failed`);
+            const staleRemove = touchBiasPage.getByRole("button", { name: label("logit_bias_remove_token", 67890), exact: true });
+            await staleRemove.tap();
+            if (await touchBiasPage.getByText("#67890", { exact: true }).count() !== 0) failures.push(`${locale} bias: touch removal failed`);
+          } finally {
+            await touchBiasPage.close();
           }
         }
       }

@@ -18,6 +18,7 @@ import { TextInput } from "../../shared/text-input.js";
 import { CustomTooltip } from "../../shared/Tooltip.js";
 import { apiFetch } from "../../../api/client.js";
 import { Slider } from "../../shared/slider.js";
+import { Ic } from "../../shared/icons.js";
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -62,11 +63,15 @@ function BiasRow({
       : "text-success";
 
   return (
-    <div className={cn("group flex items-center gap-2 rounded-lg border bg-s2 px-3 py-2 transition-colors", stale ? "border-warning/50 opacity-60" : "border-border hover:border-border2")}>
+    <div
+      role="group"
+      aria-label={`${t("logit_bias_label")} #${entry.tokenId}`}
+      className={cn("flex flex-wrap items-center gap-2 rounded-lg border bg-s2 px-3 py-2 transition-colors", stale ? "border-warning/50 opacity-60" : "border-border hover:border-border2")}
+    >
       {/* Token text / ID */}
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-[1_1_10rem] flex-wrap items-center gap-1.5">
         {entry.text ? (
-          <span className="inline-block max-w-[120px] truncate rounded bg-s3 px-1.5 py-0.5 font-mono text-[calc(var(--ui-fs)-3px)] text-t1">
+          <span className="min-w-0 max-w-full [overflow-wrap:anywhere] whitespace-pre-wrap rounded bg-s3 px-1.5 py-0.5 font-mono text-[calc(var(--ui-fs)-3px)] text-t1">
             "{entry.text}"
           </span>
         ) : null}
@@ -75,9 +80,10 @@ function BiasRow({
       </div>
 
       {/* Bias slider */}
-      <div className="flex flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-[2_1_16rem] items-center gap-2">
         <button
           type="button"
+          aria-label={t("logit_bias_decrease_token", { id: entry.tokenId })}
           disabled={disabled || stale}
           onClick={() => onUpdate({ ...entry, bias: Math.max(-100, entry.bias - 10) })}
           className="shrink-0 rounded border border-border bg-s3 px-1.5 py-0.5 text-[calc(var(--ui-fs)-4px)] text-t3 transition-colors hover:border-accent hover:text-accent-t disabled:pointer-events-none"
@@ -95,44 +101,44 @@ function BiasRow({
           disabled={disabled || stale}
           onValueChange={(value) => onUpdate({ ...entry, bias: Math.round(value) })}
           aria-label={`${t("logit_bias_label")} #${entry.tokenId}`}
-          className="flex-1"
+          className="min-w-0 flex-1"
         />
         <button
           type="button"
+          aria-label={t("logit_bias_increase_token", { id: entry.tokenId })}
           disabled={disabled || stale}
           onClick={() => onUpdate({ ...entry, bias: Math.min(100, entry.bias + 10) })}
           className="shrink-0 rounded border border-border bg-s3 px-1.5 py-0.5 text-[calc(var(--ui-fs)-4px)] text-t3 transition-colors hover:border-accent hover:text-accent-t disabled:pointer-events-none"
         >
           +
         </button>
+
+        {/* Quick ban button */}
+        {entry.bias !== -100 && (
+          <CustomTooltip content={t("logit_bias_ban_token", { id: entry.tokenId })}>
+            <button
+              type="button"
+              aria-label={t("logit_bias_ban_token", { id: entry.tokenId })}
+              disabled={disabled || stale}
+              onClick={() => onUpdate({ ...entry, bias: -100 })}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border border-danger/30 bg-danger/10 text-[calc(var(--ui-fs)-4px)] text-danger transition-colors hover:bg-danger/20 disabled:pointer-events-none"
+            >
+              <Ic.ban />
+            </button>
+          </CustomTooltip>
+        )}
+
+        {/* Remove */}
+        <button
+          type="button"
+          aria-label={t("logit_bias_remove_token", { id: entry.tokenId })}
+          disabled={disabled}
+          onClick={onRemove}
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center text-t3 transition-colors hover:text-danger disabled:pointer-events-none"
+        >
+          <Ic.close />
+        </button>
       </div>
-
-      {/* Quick ban button */}
-      {entry.bias !== -100 && (
-        <CustomTooltip content="Ban token (-100)">
-          <button
-            type="button"
-            disabled={disabled || stale}
-            onClick={() => onUpdate({ ...entry, bias: -100 })}
-            className="shrink-0 rounded border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[calc(var(--ui-fs)-4px)] text-danger transition-colors hover:bg-danger/20 disabled:pointer-events-none"
-          >
-            🚫
-          </button>
-        </CustomTooltip>
-      )}
-
-      {/* Remove */}
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onRemove}
-        className="shrink-0 opacity-0 group-hover:opacity-100 text-t3 transition-opacity hover:text-danger disabled:pointer-events-none"
-      >
-        <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8">
-          <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
-          <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
-        </svg>
-      </button>
     </div>
   );
 }
