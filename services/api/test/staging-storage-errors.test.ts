@@ -12,6 +12,7 @@
  * tests' to inject (the plan's rule for this unit).
  */
 import { describe, it, expect } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
@@ -129,6 +130,45 @@ describe("statFreeBytes — the real probe on the installed runtime", () => {
 		const free = await statFreeBytes(root);
 		expect(Number.isSafeInteger(free)).toBe(true);
 		expect(free).toBeGreaterThan(0);
+	});
+
+	it("answers the nearest existing ancestor's volume for a path that does not exist yet (DS-17)", async () => {
+		// The destination folder a copy names usually does not exist yet;
+		// statfs refuses a missing path with ENOENT, so the probe walks up
+		// to the nearest existing folder — the volume the folder will be
+		// created on — and answers its numbers.
+		const root = await mkdtemp(join(tmpdir(), "vt-storage-errors-"));
+		const free = await statFreeBytes(join(root, "arrives", "later"));
+		expect(free).toBe(await statFreeBytes(root));
+		expect(free).toBeGreaterThan(0);
+	});
+
+	it("answers a file's volume when the nearest existing ancestor is a file", async () => {
+		// statfs answers a file's path with the file's volume the same way
+		// it answers a folder's — the probe accepts that: a folder cannot be
+		// created under a file (that failure surfaces later as the copy's
+		// own error), and the probe's only job is the volume's bytes.
+		const root = await mkdtemp(join(tmpdir(), "vt-storage-errors-"));
+		const file = join(root, "occupied.txt");
+		await Bun.write(file, "x");
+		const free = await statFreeBytes(join(file, "under-it"));
+		expect(free).toBe(await statFreeBytes(root));
+	});
+
+	it("refuses a blank path — no volume is named", async () => {
+		await expect(statFreeBytes("")).rejects.toThrow();
+	});
+
+	it("refuses a path whose every ancestor is missing — no volume answers", async () => {
+		// Reachable only where a volume root itself can be missing (an
+		// unmounted drive). On Windows a missing drive letter is discovered
+		// at runtime — no machine assumption is baked in; on POSIX the root
+		// always exists, so the walk always finds an ancestor and there is
+		// nothing to construct.
+		if (process.platform !== "win32") return;
+		const missingDrive = [..."CDEFGHIJKLMNOPQRSTUVWXYZ"].map((letter) => `${letter}:\\`).find((rootPath) => !existsSync(rootPath));
+		if (missingDrive === undefined) return; // every letter is mounted — nothing to probe with
+		await expect(statFreeBytes(join(missingDrive, "arrives", "later"))).rejects.toThrow();
 	});
 });
 

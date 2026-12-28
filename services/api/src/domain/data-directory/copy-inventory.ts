@@ -555,7 +555,10 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	// the left-behind backups when the answer collects) plus the snapshot
 	// workspace, the optional program payload and the ONE small margin. The
 	// probe follows the staging boundary's discipline: it never refuses
-	// blind — the need is unknown, never proven absent.
+	// blind — the need is unknown, never proven absent. A destination that
+	// does not exist yet (the usual move/connect/portable case) answers
+	// through the probe's own ancestor walk (storage-errors.ts, DS-17): the
+	// nearest existing folder's volume — the one the copy will create on.
 	const ridingBytes = walk.includedBytes - leftBehindBytes;
 	const ridingFiles = walk.includedFiles - leftBehindFiles;
 	const snapshotWorkspaceBytes = dbBytes + walBytes;
