@@ -77,10 +77,11 @@ export const STAGE_PANEL_CLS =
  *  cancel — `SECONDARY_OUTLINE_CORE` plus that component's own utilities —
  *  and the calm accent primary (the destructive-confirm pair verbatim, the
  *  confirmDisabled dimming included: a confirm that waits never looks ready
- *  to press). The primary is exported beside the panel for the move flow's
- *  refusal frame's `settings_data_choose_another` /
- *  `settings_data_check_again`. */
-const STAGE_CANCEL_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
+ *  to press). Both are exported beside the panel — the primary for the move
+ *  flow's refusal frame's `settings_data_choose_another` /
+ *  `settings_data_check_again`, the cancel joined by it for the local pick
+ *  frame's pair (DS-13.6 — the same family, never a second spelling). */
+export const STAGE_CANCEL_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
 export const STAGE_PRIMARY_CLS =
 	"h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
 

@@ -78,6 +78,7 @@ import { formatGroupedNumber } from "../../../lib/format-grouped-number.js";
 import { Icons } from "../../shared/icons.js";
 import { Modal } from "../../shared/Modal.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
+import { DataFolderPickFrame } from "./data-folder-pick-frame.js";
 import { RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { compactActionCls } from "./section-chrome.js";
 import {
@@ -207,6 +208,10 @@ type MoveRunning = Extract<DataDirectoryOperationStatusAnswer, { status: "runnin
 /** The journey's stages. */
 type MoveFlowState =
 	| { readonly kind: "idle" }
+	/** The native chooser answered unavailable (DS-13.6): the local pick
+	 *  frame — this journey's own title, a path field on the shared
+	 *  TextInput, the confirm that inspects the typed path. */
+	| { readonly kind: "pick" }
 	/** A refused inspection or confirm — the refusal frame. `retry` names
 	 *  the way forward the code's sentence offers: `settings_data_choose_another`
 	 *  re-opens the picker, `settings_data_check_again` re-inspects the same
@@ -393,8 +398,14 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 			toast.error(t("settings_data_location_failed"));
 			return;
 		}
-		if (!("path" in picked)) return;
-		await inspectFolder(picked.path);
+		if ("path" in picked) {
+			await inspectFolder(picked.path);
+			return;
+		}
+		// The dialog is unavailable on this launch (DS-13.6): the local pick
+		// frame stands in — its own title, a typed path inspected. A chooser
+		// that cancelled or errored still performs no work (the fall-through).
+		if ("available" in picked) setState({ kind: "pick" });
 	};
 
 	// The section's pending request, consumed once.
@@ -445,6 +456,22 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 		clearStoredMove();
 		setState({ kind: "idle" });
 	};
+
+	// The dialog-unavailable pick frame (DS-13.6): the typed path is
+	// inspected; cancel leaves with nothing done — the cancelled chooser's
+	// own law.
+	if (state.kind === "pick") {
+		return (
+			<DataFolderPickFrame
+				titleKey="settings_data_move_pick_title"
+				onConfirm={(folderPath) => {
+					setState({ kind: "idle" });
+					void inspectFolder(folderPath);
+				}}
+				onCancel={() => setState({ kind: "idle" })}
+			/>
+		);
+	}
 
 	// Idle renders nothing — the section's flow slot is empty until the
 	// block's action (or part 3's hand-off) opens a stage.

@@ -467,7 +467,7 @@ describe("DataFolderMoveFlow", () => {
 		expect(view.baseElement.textContent).toBe("");
 	});
 
-	it("an unavailable chooser performs no work either", async () => {
+	it("an unavailable chooser stands the local pick frame up — no work until a typed path is confirmed (DS-13.6)", async () => {
 		const dialog: { release: ((body: Record<string, unknown>) => void) | null } = { release: null };
 		nativeDialogRoute = () =>
 			new Promise<Response>((resolve) => {
@@ -482,9 +482,11 @@ describe("DataFolderMoveFlow", () => {
 		await waitFor(() => expect(dialog.release).not.toBeNull());
 		if (dialog.release === null) throw new Error("the dialog ask never went out");
 		dialog.release({ available: false });
-		await act(async () => {});
+		// The frame replaces the missing dialog (this journey's own title);
+		// on its own it performs no work — nothing is inspected until the
+		// user types and confirms (the frame's own tests drive that hand-off).
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_pick_title"));
 		expect(inspectCount).toBe(0);
-		expect(view.baseElement.textContent).toBe("");
 	});
 
 	it("while the override variable sets the folder, the preview carries the override note", async () => {
