@@ -111,14 +111,24 @@ export const INSPECTION_REFUSAL_KEYS: Readonly<Record<string, Parameters<TFunc>[
 	disk_full: "settings_data_move_cause_disk_full",
 	access: "settings_data_move_cause_access",
 	program_unverified: "settings_data_portable_refused_program_unverified",
+	// DS-13.5: the walk's unmappable offender and the unreadable newer stamp
+	// — their own sentences since the supervisor's provisional texts of
+	// 2026-12-27 (ui-texts.json); `unmappable_path`'s {path} rides
+	// refusalSentenceParams below.
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
-/** The sentence's named facts: `newer_version` fills {version} — null
- *  today (the fact's producer is unset, the contract's own doc), and an
+/** The sentence's named facts: `newer_version` fills {version} — the
+ *  library stamp's appVersion since DS-3b landed the producer (the
+ *  contract's own doc), still nullable for a stamp that names none, and an
  *  empty spelling rides instead of a crash, the backupRefusalParams
- *  precedent. Every other mapped key takes no facts. */
+ *  precedent; `unmappable_path` fills {path} with the walk's FIRST
+ *  offender's data-dir-relative path (DS-13.5's wire fact). Every other
+ *  mapped key takes no facts. */
 export function refusalSentenceParams(refusal: DataDirectoryRefusal): Record<string, string> | undefined {
 	if (refusal.code === "newer_version") return { version: refusal.version ?? "" };
+	if (refusal.code === "unmappable_path") return { path: refusal.path };
 	return undefined;
 }
 
@@ -127,19 +137,22 @@ export function refusalSentenceParams(refusal: DataDirectoryRefusal): Record<str
  * first-use copy's room ask has its own agreed sentence
  * (`first_use_not_enough_space`, the refusal's requiredBytes); every other
  * mapped code renders the inspection vocabulary's agreed sentence — the
- * ONE mapping (INSPECTION_REFUSAL_KEYS above), never a second copy. The
- * station-marked codes without a sentence (unmappable_path,
- * newer_stamp_unreadable, confirmation_required — the actions' own edges)
- * ride the unwritable fallback line, the FirstUseScreen's precedent; their
- * sentences are the supervisor's station to own. Exported for both screens
- * (the first-use choice's and the location states') — one helper beside its
- * two inputs, two consumers.
+ * ONE mapping (INSPECTION_REFUSAL_KEYS above), never a second copy. A code
+ * with no sentence of its own renders NOTHING — the helper answers null
+ * and the callers draw no line at all (DS-13.5: the station codes gained
+ * their own sentences — `unmappable_path`, `newer_stamp_unreadable`, the
+ * supervisor's provisional texts of 2026-12-27 —, the wire-only codes
+ * (`confirmation_required` and the coordination family) are never drawn,
+ * and an unknown code never rides another code's sentence: the unwritable
+ * fallback is gone). Exported for both screens (the first-use choice's and
+ * the location states') — one helper beside its two inputs, two consumers.
  */
-export function dataRefusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string {
+export function dataRefusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string | null {
 	if (refusal.code === "insufficient_space") {
 		return t("first_use_not_enough_space", { size: formatBytes(refusal.requiredBytes) });
 	}
-	return t(INSPECTION_REFUSAL_KEYS[refusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(refusal));
+	const sentenceKey = INSPECTION_REFUSAL_KEYS[refusal.code];
+	return sentenceKey === undefined ? null : t(sentenceKey, refusalSentenceParams(refusal));
 }
 
 /** The refused inspection's hint sentence, when its code has one — the
@@ -188,6 +201,17 @@ function FactRow({ label, value }: { label: string; value: string }) {
 			<span className="min-w-0 flex-1 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{value}</span>
 		</div>
 	);
+}
+
+/** The contents fact row's value (DS-13.5): the counts sentence, prefixed
+ *  with the library's version segment when the stamp names one — "Vibe
+ *  Tavern {version} · " (the mockup's contents line; the brand name is not
+ *  a translated sentence, the RU mockup carries it verbatim) — and the
+ *  counts alone when the fact is null: the segment is never drawn half, no
+ *  version is invented. */
+function contentsValue(library: { readonly version: string | null; readonly chatCount: number; readonly characterCount: number }, t: TFunc): string {
+	const counts = t("settings_data_open_counts", { chats: library.chatCount, characters: library.characterCount });
+	return library.version === null ? counts : `Vibe Tavern ${library.version} · ${counts}`;
 }
 
 /** One preview point row (the mockup's ul.pts): one sentence per row. */
@@ -391,10 +415,7 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 								<>
 									<FactRow
 										label={t("settings_data_open_contents")}
-										value={t("settings_data_open_counts", {
-											chats: state.answer.library.chatCount,
-											characters: state.answer.library.characterCount,
-										})}
+										value={contentsValue(state.answer.library, t)}
 									/>
 									{state.answer.library.lastActivityAt !== null && (
 										<FactRow

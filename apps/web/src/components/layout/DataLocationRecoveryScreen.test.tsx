@@ -12,7 +12,9 @@
  * send (confirm: false) and the accepted answer's reload law — EVERY
  * accepted hands control to a fresh boot and the row stays held (retry
  * included, restartRequired or not — the location screen's own law); the
- * unwritable arm's own sentences; and the RU locale
+ * unwritable arm's own sentences; the DS-13.5 sentences — unmappable_path
+ * with the offender's path, newer_stamp_unreadable — and the wire-only
+ * confirmation_required drawing no line at all; and the RU locale
  * rendering the agreed sentences under the real ru i18n (the unit's
  * self-check that the screens carry the owner's copy, not only keys).
  *
@@ -73,6 +75,9 @@ installI18nContextSeam({
 		// The refused action's shared sentence (the ONE mapping's code this
 		// file's refusal names).
 		"settings_data_open_refused_unavailable",
+		// DS-13.5: the two ex-station codes render their own sentences here.
+		"settings_data_refused_unmappable_path",
+		"settings_data_refused_newer_stamp",
 	],
 });
 
@@ -350,6 +355,53 @@ describe("DataLocationRecoveryScreen", () => {
 			expect(view.queryByText("The folder is not available — the drive may be disconnected. Reconnect it or choose another folder.")).toBeNull(),
 		);
 		expect(runAction).toHaveBeenLastCalledWith({ action: "retry", confirm: false });
+		view.unmount();
+	});
+
+	// ── The DS-13.5 refusal sentences ─────────────────────────────────────
+
+	test("the unmappable-path refusal renders its own sentence with the offender's path", async () => {
+		runAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "unmappable_path", path: "characters\\a<b>.png" },
+		}));
+		const view = renderScreen(unwritableStatus());
+		fireEvent.click(view.getByText("Retry"));
+		await waitFor(() =>
+			expect(
+				view.getByText("The file characters\\a<b>.png cannot be copied with its name to that folder. Rename it or choose another folder."),
+			).toBeDefined(),
+		);
+		view.unmount();
+	});
+
+	test("the unreadable newer stamp renders its own sentence", async () => {
+		runAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "newer_stamp_unreadable" },
+		}));
+		const view = renderScreen(unwritableStatus());
+		fireEvent.click(view.getByText("Retry"));
+		await waitFor(() =>
+			expect(
+				view.getByText("This data was made by a newer Vibe Tavern, and this version cannot read its mark. Update Vibe Tavern."),
+			).toBeDefined(),
+		);
+		view.unmount();
+	});
+
+	test("a wire-only code draws no refusal line — confirmation_required renders nothing", async () => {
+		runAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "confirmation_required" },
+		}));
+		const view = renderScreen(unwritableStatus());
+		fireEvent.click(view.getByText("Retry"));
+		// The answer settled refused with no sentence of its own: the row
+		// re-arms and NO line stands — a code never rides another code's
+		// sentence (the danger line is the screen's only .text-danger).
+		await waitFor(() => expect((view.getByText("Retry").closest("button") as HTMLButtonElement).disabled).toBe(false));
+		expect(view.container.querySelector(".text-danger")).toBeNull();
 		view.unmount();
 	});
 
