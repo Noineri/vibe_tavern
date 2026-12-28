@@ -926,6 +926,8 @@
   "sidebar_clear_chat": "Очистить чат",
   "sidebar_clear_chat_confirm": "Это последний чат. Очистить и начать заново? Все сообщения и память будут удалены.",
   "sidebar_export_jsonl": "Экспорт (JSONL)",
+  "sidebar_export_txt": "Экспорт (TXT)",
+  "sidebar_export_md": "Экспорт (Markdown)",
   "sidebar_rename": "Переименовать",
   "sidebar_rename_branch_for": "Переименовать ветку: {name}",
   "sidebar_timeline_branches": "Ветки таймлайна",

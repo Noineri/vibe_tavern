@@ -175,7 +175,7 @@ export interface ChatRuntimeApi extends ChatMessageRuntimeApi, ChatSummaryRuntim
 	renameBranch: (chatId: string, branchId: string, label: string) => Promise<BranchMetaResponse>;
 
 	// Export
-	exportChatJsonl: (chatId: string) => Promise<string>;
+	exportChat: (chatId: string, format: import("@vibe-tavern/domain").ChatExportFormat) => Promise<import("@vibe-tavern/domain").ChatExportOutput>;
 	exportPromptTrace: (traceId: string) => Promise<PromptTraceRecordDto>;
 
 	// Prompt traces (lazy-loaded history)

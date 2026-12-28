@@ -134,6 +134,7 @@ function renderSheet(opts: RenderOptions = {}) {
 	const character = strictTestDouble<CharacterControllerActions>(
 		{
 			handleRenameChat: mock(async (_chatId: ChatId, _title: string): Promise<void> => {}),
+			handleExportChat: mock(async (_chatId: ChatId, _format: string): Promise<void> => {}),
 			handleExportChatJsonl: mock(async (_chatId: ChatId): Promise<void> => {}),
 			handleRemoveChat: mock(async (_chatId: ChatId): Promise<void> => {}),
 			getChatRemovalMode: mock((_chatId: ChatId) => removalMode),
@@ -687,6 +688,8 @@ describe("CharacterChatsSheet — chat menu (nested action sheet)", () => {
 		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
 		expect(view.getByText("sidebar_rename")).toBeTruthy();
 		expect(view.getByText("sidebar_export_jsonl")).toBeTruthy();
+		expect(view.getByText("sidebar_export_txt")).toBeTruthy();
+		expect(view.getByText("sidebar_export_md")).toBeTruthy();
 		expect(view.getByText("delete")).toBeTruthy();
 		expect(view.getByText("cancel")).toBeTruthy();
 		const titles = [...view.baseElement.querySelectorAll("h2")].map((h) => h.textContent);
@@ -708,13 +711,23 @@ describe("CharacterChatsSheet — chat menu (nested action sheet)", () => {
 		expect(view.getByText("sidebar_rename")).toBeTruthy();
 		expect(view.getByText("delete")).toBeTruthy();
 		expect(view.queryByText("sidebar_export_jsonl")).toBeNull();
+		expect(view.queryByText("sidebar_export_txt")).toBeNull();
+		expect(view.queryByText("sidebar_export_md")).toBeNull();
 	});
 
-	it("export JSONL runs the character controller for that chat", () => {
+	it("export JSONL, TXT, and MD run the character controller for that chat and format", () => {
 		const view = renderSheet();
 		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
 		fireEvent.click(view.getByText("sidebar_export_jsonl"));
-		expect(view.character.handleExportChatJsonl).toHaveBeenCalledWith(CHAT_2);
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "jsonl");
+
+		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
+		fireEvent.click(view.getByText("sidebar_export_txt"));
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "txt");
+
+		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
+		fireEvent.click(view.getByText("sidebar_export_md"));
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "md");
 	});
 
 	it("delete raises the destroy confirmation for that chat (clear wording when the controller says so)", () => {

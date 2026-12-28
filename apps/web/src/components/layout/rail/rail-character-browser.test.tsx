@@ -104,6 +104,7 @@ const CHARACTER_STUB = {
 	handleExportCharacter: exportCharacterSpy,
 	handleDuplicateCharacter: duplicateCharacterSpy,
 	handleDeleteCharacter: deleteCharacterSpy,
+	handleExportChat: exportChatSpy,
 	handleExportChatJsonl: exportChatSpy,
 	handleRemoveChat: NOOP_ASYNC,
 	handleRenameChat: renameChatSpy,
@@ -553,7 +554,7 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 		const view = openRailOnList();
 		openCharacter(view, "Aria");
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
-		for (const label of ["sidebar_rename", "sidebar_export_jsonl", "delete"]) expect(view.getByText(label)).toBeTruthy();
+		for (const label of ["sidebar_rename", "sidebar_export_jsonl", "sidebar_export_txt", "sidebar_export_md", "delete"]) expect(view.getByText(label)).toBeTruthy();
 
 		fireEvent.click(view.getByText("sidebar_rename"));
 		fireEvent.change(renameInput(view, "Winter Market"), { target: { value: "Spring Fair" } });
@@ -562,7 +563,15 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
 		fireEvent.click(view.getByText("sidebar_export_jsonl"));
-		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2);
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "jsonl");
+
+		fireEvent.click(chatMenuButton(view, "Winter Market"));
+		fireEvent.click(view.getByText("sidebar_export_txt"));
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "txt");
+
+		fireEvent.click(chatMenuButton(view, "Winter Market"));
+		fireEvent.click(view.getByText("sidebar_export_md"));
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "md");
 
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
 		fireEvent.click(view.getByText("delete"));

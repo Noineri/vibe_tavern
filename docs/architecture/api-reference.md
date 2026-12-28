@@ -207,9 +207,19 @@ Clear all messages from a chat (keeps the chat itself).
 
 Export chat as JSONL (one JSON object per line, SillyTavern-compatible format).
 
-**Query:** `branchId` (optional) to export a specific branch.
+**Response:** `application/x-ndjson; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename derived from the requested chat's title) and the JSONL body.
 
-**Response:** `application/x-ndjson; charset=utf-8` with the JSONL body.
+### `GET /api/chats/:chatId/export.txt`
+
+Export the requested chat's active branch as a readable UTF-8 plain-text transcript (selected variants only, speaker labels, blank-line separation, distinct `[System]` label, readable attachment labels, no reasoning/traces/internal IDs).
+
+**Response:** `text/plain; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename).
+
+### `GET /api/chats/:chatId/export.md`
+
+Export the requested chat's active branch as a readable UTF-8 Markdown transcript (chat title, speaker headings separated by horizontal rules, verbatim Markdown bodies, distinct `[System]` heading, readable attachment labels, no reasoning/traces/internal IDs).
+
+**Response:** `text/markdown; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename).
 
 ### `GET /api/chats/:chatId/traces`
 

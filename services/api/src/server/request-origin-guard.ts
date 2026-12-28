@@ -119,7 +119,7 @@ const CORS_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 // GET routes work.
 const CORS_HEADERS = `Content-Type, Authorization, ${RECOVERY_TOKEN_HEADER}`;
 /** Custom response headers a split-deployment frontend must be able to read. */
-const CORS_EXPOSE_HEADERS = IMAGE_GEN_LISTING_SNAPSHOT_AT_HEADER;
+const CORS_EXPOSE_HEADERS = `${IMAGE_GEN_LISTING_SNAPSHOT_AT_HEADER}, Content-Disposition`;
 
 /** Fail-closed browser-origin boundary for the local API.
  *

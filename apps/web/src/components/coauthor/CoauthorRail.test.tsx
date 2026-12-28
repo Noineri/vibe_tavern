@@ -74,6 +74,7 @@ const CHARACTER_STUB = {
   handleExportCharacter: exportCharacterSpy,
   handleDuplicateCharacter: duplicateCharacterSpy,
   handleDeleteCharacter: deleteCharacterSpy,
+  handleExportChat: NOOP_ASYNC,
   handleExportChatJsonl: NOOP_ASYNC,
   handleRemoveChat: NOOP_ASYNC,
   handleRenameChat: renameChatSpy,
@@ -570,6 +571,8 @@ describe("CoauthorRail drawer — the actions reachable before the drill-in", ()
     fireEvent.click(chatMenuButton(view, "Second Pass"));
     for (const label of ["sidebar_rename", "delete"]) expect(view.getByText(label)).toBeTruthy();
     expect(view.queryByText("sidebar_export_jsonl")).toBeNull();
+    expect(view.queryByText("sidebar_export_txt")).toBeNull();
+    expect(view.queryByText("sidebar_export_md")).toBeNull();
   });
 
   it("the chat menu's delete asks for confirmation", () => {

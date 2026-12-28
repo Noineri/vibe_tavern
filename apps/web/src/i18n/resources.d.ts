@@ -4211,6 +4211,8 @@ export default interface Resources {
     "sidebar_expand": "Expand sidebar",
     "sidebar_export": "Export",
     "sidebar_export_jsonl": "Export (JSONL)",
+    "sidebar_export_md": "Export (Markdown)",
+    "sidebar_export_txt": "Export (TXT)",
     "sidebar_fork_short": "Branch",
     "sidebar_import_character": "Import character (PNG/JSON)",
     "sidebar_import_chat": "Import chat (JSONL)",

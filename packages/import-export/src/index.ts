@@ -3,6 +3,7 @@ export * from "./cards/regex-scripts.js";
 export * from "./lorebooks/st-lorebook.js";
 export * from "./lorebooks/janitor-lorebook.js";
 export * from "./chats/st-chat.js";
+export * from "./chats/chat-transcript.js";
 export * from "./presets/st-preset.js";
 export * from "./presets/st-format.js";
 export * from "./presets/standalone-regex.js";

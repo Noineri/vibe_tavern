@@ -576,8 +576,8 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 
 	// ─── Export ─────────────────────────────────────────────────────────
 
-	exportChatJsonl = (chatId: string) =>
-		this.sessionRuntime.exportChatJsonl(chatId);
+	exportChat = (chatId: string, format: import("@vibe-tavern/domain").ChatExportFormat) =>
+		this.sessionRuntime.exportChat(chatId, format);
 
 	exportPromptTrace = (traceId: string) =>
 		this.sessionRuntime.exportPromptTrace(traceId);

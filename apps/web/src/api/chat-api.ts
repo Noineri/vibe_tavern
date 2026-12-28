@@ -753,12 +753,6 @@ export async function updateObjectiveConfig(chatId: ChatId, input: {
 
 // ─── Export ─────────────────────────────────────────────────────────────
 
-export async function exportChatJsonl(chatId: ChatId): Promise<string> {
-  const response = await client.api.chats[":chatId"]["export.jsonl"].$get({ param: { chatId } });
-  if (!response.ok) throw new Error(`Request failed: ${response.status}`);
-  return response.text();
-}
-
 export async function exportPromptTrace(traceId: string): Promise<Record<string, unknown>> {
   const response = await client.api["prompt-traces"][":traceId"].export.$get({ param: { traceId } });
   return unwrapRpc(response);

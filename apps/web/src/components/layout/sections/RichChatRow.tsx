@@ -23,7 +23,7 @@
  * than threading a wall of individual handlers.
  */
 import { useEffect, useRef, useState } from "react";
-import type { ChatBranch, ChatBranchId } from "@vibe-tavern/domain";
+import { CHAT_EXPORT_FORMAT, type ChatBranch, type ChatBranchId } from "@vibe-tavern/domain";
 import type { ChatListItem } from "@vibe-tavern/api-contracts";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Icons } from "../../shared/icons.js";
@@ -166,20 +166,32 @@ export function RichChatRow({
               side="bottom"
               align="end"
               sideOffset={4}
-              className="glass-blur z-[200] w-[190px] rounded-md border border-border2 bg-glass-bg py-1 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+              className="glass-blur z-[200] min-w-[190px] rounded-md border border-border2 bg-glass-bg py-1 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
             >
               <DropdownMenu.Item
-                className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
                 onSelect={() => setRenaming(true)}
               >
                 <Icons.Edit /> {t("sidebar_rename")}
               </DropdownMenu.Item>
 
               <DropdownMenu.Item
-                className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
-                onSelect={() => character.handleExportChatJsonl(chatItem.id)}
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.jsonl)}
               >
                 <Icons.Download /> {t("sidebar_export_jsonl")}
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.txt)}
+              >
+                <Icons.Download /> {t("sidebar_export_txt")}
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.md)}
+              >
+                <Icons.Download /> {t("sidebar_export_md")}
               </DropdownMenu.Item>
               <DropdownMenu.Separator className="my-1 h-px bg-border" />
               <DropdownMenu.Item

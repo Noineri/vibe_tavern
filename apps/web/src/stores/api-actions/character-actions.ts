@@ -1,5 +1,7 @@
 import { archiveCharacter, createCharacter, deleteCharacter, duplicateCharacter, exportCharacter, unarchiveCharacter, updateCharacter, uploadCharacterAvatar, activateCharacterVersion, createCharacterVersion, deleteCharacterVersion, listCharacterVersions, renameCharacterVersion } from "../../api/character-api.js";
-import { exportChatJsonl, exportPromptTrace } from "../../api/chat-api.js";
+import { exportPromptTrace } from "../../api/chat-api.js";
+import { exportChat, exportChatJsonl, type DownloadedChatExport } from "../../api/chat-export-api.js";
+import type { ChatExportFormat } from "@vibe-tavern/domain";
 import { importJson } from "../../api/import-api.js";
 import type { AppCharacterVersion, AppSnapshot, ImportJsonResponse } from "../../api/types.js";
 import { brandId, type ChatId } from "@vibe-tavern/domain";
@@ -168,6 +170,10 @@ export async function renameCharacterVersionAction(characterId: string, versionI
 /** Delete a non-active version (refuses the active one server-side). */
 export async function deleteCharacterVersionAction(characterId: string, versionId: string): Promise<void> {
   await deleteCharacterVersion(characterId, versionId);
+}
+
+export async function exportChatAction(chatId: ChatId, format: ChatExportFormat): Promise<DownloadedChatExport> {
+  return await exportChat(chatId, format);
 }
 
 export async function exportChatJsonlAction(chatId: ChatId): Promise<string> {

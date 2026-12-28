@@ -53,6 +53,7 @@ const CHARACTER_STUB = {
 	handleExportCharacter: NOOP_ASYNC,
 	handleDuplicateCharacter: NOOP_ASYNC,
 	handleDeleteCharacter: NOOP_ASYNC,
+	handleExportChat: NOOP_ASYNC,
 	handleExportChatJsonl: NOOP_ASYNC,
 	handleRemoveChat: NOOP_ASYNC,
 	handleRenameChat: NOOP_ASYNC,

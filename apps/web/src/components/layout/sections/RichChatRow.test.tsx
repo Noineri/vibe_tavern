@@ -125,6 +125,7 @@ function renderRow(opts: { isActive?: boolean; activeBranchId?: string; branches
     {
       getChatRemovalMode: mock((_chatId: ChatId): ChatRemovalMode => opts.removalMode ?? "delete"),
       handleRenameChat: mock((_chatId: ChatId, _title: string) => Promise.resolve()),
+      handleExportChat: mock((_chatId: ChatId, _format: string) => Promise.resolve()),
       handleExportChatJsonl: mock((_chatId: ChatId) => Promise.resolve()),
       handleRemoveChat: mock((_chatId: ChatId) => Promise.resolve()),
     },

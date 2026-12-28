@@ -884,6 +884,8 @@
   "sidebar_clear_chat": "Clear chat",
   "sidebar_clear_chat_confirm": "This is the last chat. Clear it to start fresh? All messages and memory will be removed.",
   "sidebar_export_jsonl": "Export (JSONL)",
+  "sidebar_export_txt": "Export (TXT)",
+  "sidebar_export_md": "Export (Markdown)",
   "sidebar_rename": "Rename",
   "sidebar_rename_branch_for": "Rename branch: {name}",
   "sidebar_timeline_branches": "Timeline branches",
