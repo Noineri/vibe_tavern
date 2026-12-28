@@ -1,7 +1,7 @@
 /**
  * The read-only program folder's one-time start notice (DS-14.3,
  * DATA_DIRECTORY_SWITCH_PLAN — the owner-agreed screen, corrections' item 6
- * and the mockup's «однократное сообщение при запуске (закрывается крестиком)»
+ * and the mockup's "one-time message at start (closed by the cross)"
  * frame, data-location.html:153-154): a dismissible warn panel floating over
  * the app at start — the title and the sentence with BOTH paths
  * (`notice_program_readonly_title` / `notice_program_readonly_body`,
