@@ -105,6 +105,24 @@ function installWebGlMock() {
 }
 
 describe("ThemeTuner preview geometry", () => {
+  it("edits and resets user background alpha for opaque and translucent themes", async () => {
+    const view = renderWithTooltip(<ThemeTuner />);
+    for (const [theme, originalAlpha] of [["coffee", "1"], ["dark-lava", "0.4"]] as const) {
+      fireEvent.change(view.getByRole("combobox"), { target: { value: theme } });
+      fireEvent.click(await view.findByRole("button", { name: /user-bg/ }));
+      const alphaLabel = view.getByText("A — \u041f\u0440\u043e\u0437\u0440\u0430\u0447\u043d\u043e\u0441\u0442\u044c");
+      const alphaRow = alphaLabel.closest(".tt-slider-row");
+      const slider = alphaRow?.querySelector<HTMLInputElement>('input[type="range"]');
+      expect(slider?.value).toBe(originalAlpha);
+      fireEvent.change(slider!, { target: { value: "0" } });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--user-bg")).toMatch(/\/ 0(?:%|\))/));
+      fireEvent.click(view.container.querySelector<HTMLButtonElement>(".tt-export")!);
+      expect(view.container.querySelector<HTMLTextAreaElement>(".tt-modal-text")?.value).toMatch(/--user-bg:\s*oklch\([^;]*\/ 0%\)/);
+      fireEvent.click(view.container.querySelector<HTMLButtonElement>(".tt-modal-x")!);
+      fireEvent.click(view.getByRole("button", { name: "\u0421\u0431\u0440\u043e\u0441\u0438\u0442\u044c \u043a \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u0443" }));
+      expect(slider?.value).toBe(originalAlpha);
+    }
+  });
   it("pins each message to the production chat-column boundary", async () => {
     const defaultWidth = MESSAGE_WIDTH_MAP.medium;
     const [tunerCss, coffeeCss, messageShellSource] = await Promise.all([

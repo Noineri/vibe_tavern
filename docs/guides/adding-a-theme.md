@@ -205,6 +205,15 @@ Lucide is ISC-licensed and Feather is MIT, so no attribution is required in sour
 
 ---
 
+## User message background opacity
+
+The `--user-bg` color supplies the user message fill, including its original alpha when no opacity override is present.
+Set `--user-message-bg-opacity` to a number from `0` to `1` for a shared final alpha, or use `--rp-user-message-bg-opacity`, `--sidechat-user-message-bg-opacity`, and `--coauthor-user-message-bg-opacity` for individual surfaces.
+A surface-specific value takes precedence over the shared value; `0` is fully transparent and `1` is fully opaque even if `--user-bg` already contains transparency.
+Remove an override to inherit the shared value, or remove both to restore the color's own alpha.
+These variables affect only the background fill; message content and controls retain their own opacity.
+The Theme Tuner also exposes an alpha slider for `--user-bg` in both opaque and translucent built-in themes.
+
 ## User-uploaded CSS themes
 
 Open **All settings → Interface → Your themes → Upload CSS**.
