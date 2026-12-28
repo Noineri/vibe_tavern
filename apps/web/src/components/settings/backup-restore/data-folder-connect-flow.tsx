@@ -34,6 +34,7 @@ import { useT } from "../../../i18n/context.js";
 import { fetchDataDirectoryCapability } from "../../../api/data-directory-api.js";
 import { openNativeDialog, type NativeDialogResult } from "../../../api/import-api.js";
 import { OpenPreviewStage } from "./data-folder-open-preview.js";
+import { DataFolderPickFrame } from "./data-folder-pick-frame.js";
 
 /** What opens the journey: the block's connect action — a pick. (The
  *  move journey's `{kind:"folder"}` shape has no connect twin: no entry
@@ -55,9 +56,11 @@ interface DataFolderConnectFlowProps {
 	readonly onFinalizingChange: (active: boolean) => void;
 }
 
-/** The journey's stages: closed, or the stage up for the picked folder. */
+/** The journey's stages: closed, the dialog-unavailable pick frame
+ *  (DS-13.6), or the stage up for the picked folder. */
 type ConnectFlowState =
 	| { readonly kind: "idle" }
+	| { readonly kind: "pick" }
 	| { readonly kind: "open"; readonly folder: string };
 
 export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, onFinalizingChange }: DataFolderConnectFlowProps) {
@@ -99,8 +102,15 @@ export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, 
 			toast.error(t("settings_data_location_failed"));
 			return;
 		}
-		if (!("path" in picked)) return;
-		setState({ kind: "open", folder: picked.path });
+		if ("path" in picked) {
+			setState({ kind: "open", folder: picked.path });
+			return;
+		}
+		// The dialog is unavailable on this launch (DS-13.6): the local pick
+		// frame stands in — its own title, a typed path inspected (the stage
+		// mounts on it). A chooser that cancelled or errored still performs
+		// no work (the fall-through).
+		if ("available" in picked) setState({ kind: "pick" });
 	};
 
 	// The section's pending request, consumed once.
@@ -122,6 +132,19 @@ export function DataFolderConnectFlow({ request, onRequestConsumed, onMoveHere, 
 		onFinalizingChange(finalizing);
 		return () => onFinalizingChange(false);
 	}, [finalizing, onFinalizingChange]);
+
+	// The dialog-unavailable pick frame (DS-13.6): the typed path opens the
+	// stage, whose mount inspects it; cancel leaves with nothing done — the
+	// cancelled chooser's own law.
+	if (state.kind === "pick") {
+		return (
+			<DataFolderPickFrame
+				titleKey="settings_data_open_pick_title"
+				onConfirm={(folderPath) => setState({ kind: "open", folder: folderPath })}
+				onCancel={() => setState({ kind: "idle" })}
+			/>
+		);
+	}
 
 	// Closed renders nothing — the section's flow slot is empty until the
 	// block's connect action opens the journey.
