@@ -23,7 +23,7 @@
  *      restart applies it (the source retained), the unplugged storage
  *      refuses into `location_missing` with the retained source named as
  *      the way back, `return_previous` reopens the source, and a connect
- *      reopens the replugged library in place.
+ *      opens another installation's handed-over library in place.
  *   8. Two isolated profiles: two installations, two per-user roots — an
  *      independent write on the second installation never appears on the
  *      first (not even while both run), and neither install borrows the
@@ -286,6 +286,260 @@ async function leg6_driveLetterChange(packageDir: string, runRoot: string): Prom
 	}
 }
 
+async function leg7_updateRollback(pristineExtract: string, runRoot: string): Promise<void> {
+	step("Leg 7 — update and rollback: the move applies at restart, the unplugged storage refuses, return_previous reopens the retained source, a connect opens the handed-over library in place");
+	const installDir = await freshInstall(pristineExtract, runRoot, "leg7-source");
+	const sourceDataDir = join(installDir, "data");
+	const recordFile = join(installDir, ZIP_SETTINGS_FILENAME);
+	const removableDir = join(runRoot, "leg7-removable");
+	await mkdir(removableDir, { recursive: true });
+
+	// Boot 1 — the fresh source; the marker write rides the library through
+	// everything that follows.
+	const leg = await bootLeg(installDir, join(runRoot, "per-user-leg7"), "/health", "leg 7's fresh server");
+	let token: string | null = null;
+	let newRoot: string | null = null;
+	try {
+		await expectStandalone(leg.baseUrl, "leg 7 runtime info");
+		const stamp = await readLibraryStamp(sourceDataDir);
+		if (stamp === null) fail("leg 7 could not read the fresh library's stamp");
+		token = stamp.libraryToken;
+		await setScriptSafety(leg.baseUrl, "leg 7's marker", true);
+
+		const inspected = (await requestJson("leg 7 move inspect", `${leg.baseUrl}${DATA_DIRECTORY_INSPECT_PATH}`, "POST", {
+			action: "move",
+			path: removableDir,
+		})) as DataDirectoryInspectAnswer;
+		if (inspected.status !== "inspected" || inspected.action !== "move") fail(`the move inspect refused: ${JSON.stringify(inspected)}`);
+		if (resolve(inspected.source) !== resolve(sourceDataDir)) fail(`the move's source is ${inspected.source}, expected ${sourceDataDir}`);
+		const confirmed = (await requestJson("leg 7 move confirm", `${leg.baseUrl}${DATA_DIRECTORY_CONFIRM_PATH}`, "POST", {
+			previewId: inspected.previewId,
+		})) as DataDirectoryConfirmAnswer;
+		if (confirmed.status !== "accepted") fail(`the move confirm refused: ${JSON.stringify(confirmed)}`);
+		if (confirmed.restartRequired !== true) fail("the move did not stage a restart");
+		const done = await waitForOperation("the move", leg.baseUrl, confirmed.operationId);
+		if (done.pendingLocation === null) fail("the completed move staged no switch");
+		newRoot = resolve(done.pendingLocation);
+		if (!(await pathExists(join(newRoot, DB_FILENAME)))) fail("the move left no database at the new root");
+		if (!(await pathExists(join(sourceDataDir, DB_FILENAME)))) {
+			fail("the move removed the source database — the source must be retained until the switch applies");
+		}
+		ok(`the move completed; the switch is staged for ${newRoot}; the source is retained`);
+	} finally {
+		await stopServer(leg.server);
+	}
+	if (token === null || newRoot === null) fail("leg 7's move never completed");
+
+	// Boot 2 — the restart applies the staged switch.
+	const restarted = await bootLeg(installDir, join(runRoot, "per-user-leg7"), "/health", "leg 7's restarted server");
+	try {
+		const read = await readLocationSelection(recordFile);
+		if (read.status !== "ok") fail(`the restarted install's record is unreadable (${read.status})`);
+		if (resolve(read.record.activeLocation) !== newRoot) {
+			fail(`the restart did not apply the staged switch — the record names ${read.record.activeLocation}, expected ${newRoot}`);
+		}
+		const stamp = await readLibraryStamp(newRoot);
+		if (stamp === null || stamp.libraryToken !== token) fail("the applied switch lost the library's identity");
+		if ((await scriptSafety(restarted.baseUrl, "leg 7 after the applied switch")).suppressImportWarnings !== true) {
+			fail("the marker write did not travel with the moved library");
+		}
+		ok("the restart applied the switch: the SAME library opens at the new root, marker included");
+	} finally {
+		await stopServer(restarted.server);
+	}
+
+	// The storage disappears — the drive is unplugged (the directory's
+	// rename stands in for the letter vanishing).
+	const unpluggedDir = `${newRoot}-unplugged`;
+	await rename(newRoot, unpluggedDir);
+
+	// Boot 3 — location_missing, with the retained source named as the way
+	// back; the action rolls the record onto it.
+	const refused = await bootLeg(installDir, join(runRoot, "per-user-leg7"), RECOVERY_STATUS_PATH, "leg 7's recovery app");
+	try {
+		const status = (await waitForJson("leg 7's recovery status", `${refused.baseUrl}${RECOVERY_STATUS_PATH}`)) as DataDirectoryRecoveryStatus;
+		if (status.state !== "location_missing") fail(`the unplugged boot answered ${JSON.stringify(status.state)}, expected location_missing`);
+		if (resolve(status.dataDir) !== newRoot) fail(`location_missing names ${status.dataDir}, expected the unplugged root ${newRoot}`);
+		if (status.previousLocation === null) {
+			fail("location_missing names no previous location — the retained source is not offered as the way back");
+		}
+		if (resolve(status.previousLocation) !== resolve(sourceDataDir)) {
+			fail(`the previous location is ${status.previousLocation}, expected the retained source ${sourceDataDir}`);
+		}
+		if (await pathExists(newRoot)) fail("the unplugged root re-appeared — the refused boot recreated it");
+		const action = (await requestJson("leg 7 return_previous", `${refused.baseUrl}${RECOVERY_ACTION_PATH}`, "POST", {
+			action: "return_previous",
+			confirm: false,
+		})) as { status: string; restartRequired?: boolean };
+		if (action.status !== "accepted") fail(`return_previous refused: ${JSON.stringify(action)}`);
+		if (action.restartRequired !== true) fail("return_previous claimed no restart is required");
+		ok("return_previous accepted — the retained source is the way back");
+	} finally {
+		await stopServer(refused.server);
+	}
+
+	// Boot 4 — the rollback applied: the source root is active again.
+	const rolledBack = await bootLeg(installDir, join(runRoot, "per-user-leg7"), "/health", "leg 7's rolled-back server");
+	try {
+		const read = await readLocationSelection(recordFile);
+		if (read.status !== "ok") fail(`the rolled-back install's record is unreadable (${read.status})`);
+		if (resolve(read.record.activeLocation) !== resolve(sourceDataDir)) {
+			fail(`the rollback did not reopen the retained source — the record names ${read.record.activeLocation}`);
+		}
+		const stamp = await readLibraryStamp(sourceDataDir);
+		if (stamp === null || stamp.libraryToken !== token) fail("the rolled-back install lost the library's identity");
+		if ((await scriptSafety(rolledBack.baseUrl, "leg 7 after the rollback")).suppressImportWarnings !== true) {
+			fail("the retained source lost its marker write");
+		}
+		ok("the rollback reopened the retained source; the library and its data are intact");
+	} finally {
+		await stopServer(rolledBack.server);
+	}
+
+	// The handoff — the connect journey opens ANOTHER installation's library
+	// IN PLACE: a second fresh install first makes a library this install
+	// never used (a folder in the record's previous/pending set is the
+	// `folder_in_use` family by design — the way back there is
+	// return_previous, which the rollback above already exercised). Nothing
+	// is copied, so the operation settles fast; the staged switch lives in
+	// the durable record.
+	const handoffDir = await freshInstall(pristineExtract, runRoot, "leg7-handoff");
+	const handoffDataDir = join(handoffDir, "data");
+	const handoffPerUser = join(runRoot, "per-user-leg7-handoff");
+	await mkdir(handoffPerUser, { recursive: true });
+	const second = await bootLeg(handoffDir, handoffPerUser, "/health", "leg 7's second install");
+	let handoffToken: string | null = null;
+	try {
+		const stamp = await readLibraryStamp(handoffDataDir);
+		if (stamp === null) fail("leg 7's second install made no library stamp");
+		handoffToken = stamp.libraryToken;
+		if (handoffToken === token) fail("the second install shares the first's library token — not a separate library");
+	} finally {
+		await stopServer(second.server);
+	}
+	if (handoffToken === null) fail("leg 7's handoff library never materialized");
+
+	const connector = await bootLeg(installDir, join(runRoot, "per-user-leg7"), "/health", "leg 7's server before the connect");
+	let connectPreview: string | null = null;
+	try {
+		const inspected = (await requestJson("leg 7 connect inspect", `${connector.baseUrl}${DATA_DIRECTORY_INSPECT_PATH}`, "POST", {
+			action: "connect",
+			path: handoffDataDir,
+		})) as DataDirectoryInspectAnswer;
+		if (inspected.status !== "inspected" || inspected.action !== "connect") fail(`the connect inspect refused: ${JSON.stringify(inspected)}`);
+		if (inspected.library === null) fail("the connect inspect did not recognize the handed-over library");
+		if (inspected.library.libraryToken !== handoffToken) fail("the handed-over library's token changed between the installs");
+		connectPreview = inspected.previewId;
+		const confirmed = (await requestJson("leg 7 connect confirm", `${connector.baseUrl}${DATA_DIRECTORY_CONFIRM_PATH}`, "POST", {
+			previewId: inspected.previewId,
+		})) as DataDirectoryConfirmAnswer;
+		if (confirmed.status !== "accepted") fail(`the connect confirm refused: ${JSON.stringify(confirmed)}`);
+		if (confirmed.restartRequired !== true) fail("the connect did not stage a restart");
+		const deadline = Date.now() + 30_000;
+		for (;;) {
+			const op = (await requestJson("the connect's operation", `${connector.baseUrl}${DATA_DIRECTORY_OPERATION_STATUS_PATH}`, "POST", {
+				operationId: confirmed.operationId,
+			})) as DataDirectoryOperationStatusAnswer;
+			if (op.status === "completed" || op.status === "unknown") break;
+			if (op.status === "failed") fail(`the connect failed: ${JSON.stringify(op.refusal)}`);
+			if (op.status === "stopped") fail("the connect reported stopped");
+			if (Date.now() > deadline) fail("the connect's staging never settled");
+			await Bun.sleep(POLL_INTERVAL_MS);
+		}
+		ok("the connect accepted and staged its switch to the handed-over library");
+	} finally {
+		await stopServer(connector.server);
+	}
+	if (connectPreview === null) fail("leg 7's connect never produced a preview");
+
+	// Boot 5 — the connect applied: the handed-over library opens where it
+	// lies, and the previous root's folder stays on disk (a connect copies
+	// and deletes nothing).
+	const connected = await bootLeg(installDir, join(runRoot, "per-user-leg7"), "/health", "leg 7's connected server");
+	try {
+		const read = await readLocationSelection(recordFile);
+		if (read.status !== "ok") fail(`the connected install's record is unreadable (${read.status})`);
+		if (resolve(read.record.activeLocation) !== resolve(handoffDataDir)) {
+			fail(`the connect did not apply — the record names ${read.record.activeLocation}, expected ${handoffDataDir}`);
+		}
+		const stamp = await readLibraryStamp(handoffDataDir);
+		if (stamp === null || stamp.libraryToken !== handoffToken) fail("the connected library's token changed");
+		if (!(await pathExists(sourceDataDir))) fail("the connect removed the previous root's folder — a connect deletes nothing");
+		ok("the connect opened the handed-over library in place; the old folders stay");
+	} finally {
+		await stopServer(connected.server);
+	}
+}
+
+async function leg8_twoIsolatedProfiles(pristineExtract: string, runRoot: string): Promise<void> {
+	step("Leg 8 — two isolated profiles: an independent write on the second installation never appears on the first");
+	const installA = await freshInstall(pristineExtract, runRoot, "leg8-profile-a");
+	const installB = await freshInstall(pristineExtract, runRoot, "leg8-profile-b");
+	const perUserA = join(runRoot, "per-user-profile-a");
+	const perUserB = join(runRoot, "per-user-profile-b");
+	await mkdir(perUserA, { recursive: true });
+	await mkdir(perUserB, { recursive: true });
+
+	// Profile A boots first and stays running — the isolation is proven
+	// WHILE the second installation writes, not only after.
+	const a = await bootLeg(installA, perUserA, "/health", "profile A's server");
+	try {
+		await expectStandalone(a.baseUrl, "profile A runtime info");
+		const stampA = await readLibraryStamp(join(installA, "data"));
+		if (stampA === null) fail("profile A has no library stamp");
+		const before = await scriptSafety(a.baseUrl, "profile A's flag before the handoff");
+		if (before.suppressImportWarnings !== false) fail("profile A's fresh library answered a non-default script-safety flag");
+
+		const b = await bootLeg(installB, perUserB, "/health", "profile B's server");
+		try {
+			await expectStandalone(b.baseUrl, "profile B runtime info");
+			const stampB = await readLibraryStamp(join(installB, "data"));
+			if (stampB === null) fail("profile B has no library stamp");
+			if (stampB.libraryToken === stampA.libraryToken) {
+				fail("the two installations share one library token — the profiles are not isolated");
+			}
+			// The independent write on the second installation — visible there…
+			await setScriptSafety(b.baseUrl, "profile B's independent write", true);
+			// …and NOWHERE on the first, not even while both are running.
+			const during = await scriptSafety(a.baseUrl, "profile A's flag while B runs");
+			if (during.suppressImportWarnings !== false) fail("profile B's write appeared on profile A while both were running");
+			ok("the second installation wrote its own library; the first saw nothing while both ran");
+		} finally {
+			await stopServer(b.server);
+		}
+
+		// The repeat restart: A reopened fresh — still without B's write, its
+		// own record and token standing.
+		const a2 = await bootLeg(installA, perUserA, "/health", "profile A's restarted server");
+		try {
+			const after = await scriptSafety(a2.baseUrl, "profile A's flag after the restart");
+			if (after.suppressImportWarnings !== false) fail("profile B's write surfaced on profile A after the restart");
+			const read = await readLocationSelection(join(installA, ZIP_SETTINGS_FILENAME));
+			if (read.status !== "ok") fail(`profile A's record is unreadable (${read.status})`);
+			if (resolve(read.record.activeLocation) !== resolve(join(installA, "data"))) {
+				fail(`profile A's record names ${read.record.activeLocation} — not its own data root`);
+			}
+			const stampAfter = await readLibraryStamp(join(installA, "data"));
+			if (stampAfter === null || stampAfter.libraryToken !== stampA.libraryToken) fail("profile A's library identity changed across the restart");
+			ok("profile A reopened after the restart without the second installation's write");
+		} finally {
+			await stopServer(a2.server);
+		}
+
+		// Neither install borrowed the per-user locations — the ZIP channel
+		// works beside its own executable under both profiles.
+		for (const [root, name] of [
+			[perUserA, "profile A"],
+			[perUserB, "profile B"],
+		] as const) {
+			if (await pathExists(join(root, "VibeTavern"))) fail(`${name}'s per-user location was borrowed`);
+		}
+		ok("two isolated profiles hold independent libraries; no per-user borrowing");
+	} finally {
+		await stopServer(a.server);
+	}
+}
+
 /** Which legs this run covers — VIBE_TAVERN_ZIP_SMOKE_LEGS="5,7"; unset
  *  or empty runs every leg. */
 function parseWantedLegs(): (leg: number) => boolean {
@@ -327,6 +581,8 @@ async function main() {
 			if (packageDir === null) fail("leg 6 needs leg 5's composed package — include leg 5 in the run");
 			await leg6_driveLetterChange(packageDir, runRoot);
 		}
+		if (wanted(7)) await leg7_updateRollback(pristineExtract, runRoot);
+		if (wanted(8)) await leg8_twoIsolatedProfiles(pristineExtract, runRoot);
 	} catch (error) {
 		failed = true;
 		throw error;
