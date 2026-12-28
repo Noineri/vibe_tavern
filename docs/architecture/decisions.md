@@ -1106,3 +1106,21 @@ The preview has no asset-file facts and may ask for a chat whose only difference
 **Evidence:** `services/api/test/branch-merge-matrix-*.test.ts` (every scenario under every policy, cell by cell), `branch-merge-chat-kinds.test.ts` (the kinds; the preview's agreement with the apply — a chat whose backup is merely older keeps its local tail under `take-backup` beside a replaced character), `branch-merge-keep-branches.test.ts` (the keep and the refusal), `branch-merge-incoming-branches.test.ts` (the arrivals, the re-anchoring), and the client's `restore-backup-block-merge-chips.test.tsx`.
 
 **Revisit trigger:** a provenance record for deleted messages — a tail could then be verified as a continuation; a second root branch per chat.
+
+## AD-040: The Library's Folder Is a Recorded Choice; a Copy Switches at Restart
+
+**Context:** The library lived at one fixed per-user path. The owner wanted it movable — to another disk, to a removable drive, and as a self-contained portable copy — without a user ever losing a library or booting an empty one by surprise (`DATA_DIRECTORY_SWITCH_PLAN`, 2026-12).
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Move the folder in place | Rename the directory while the app runs | A half-done rename leaves two damaged halves; across volumes a move is a copy anyway |
+| Ask for the path at every start | Resolve the library from a setting alone | A missing drive boots an empty library the user never chose |
+| **A recorded choice, copied first, switched at restart** | Inspect the target, copy beside it, publish, record the pending choice; the next boot resolves it | Needs a record per channel, an identity stamp and a recovery screen — all built in this plan |
+
+**Decision:** The location is resolved in a fixed order — the `VIBE_TAVERN_DATA_DIR` override, the selection record's active location, the channel default (the installed channels take the per-user location, the ZIP `<programDir>/data`). Every change goes through one preview and a confirmation that carries only the preview's id; the copy writes beside the target and publishes at the end; a move or a connect applies at the next start, the source folder is retained, and the record keeps it as the previous location. The library carries a stamp — a token and the app version that last wrote it — and a return checks that token. A boot that cannot resolve the record refuses into the recovery app instead of creating an empty library. A portable copy is a self-contained package — program, payload manifest, record and a copy of the library — independent of its source from the moment it boots.
+
+**Trade-off:** The switch waits for a restart; a copy costs the library's size in disk space until the retained source is removed by hand.
+
+**Evidence:** `scripts/smoke-windows-zip.ts` and `scripts/smoke-windows-zip-matrix.ts` on the built archive; a run on a real USB flash drive and an upgrade of a real v1.5.1 installation (the plan's execution log, 2026-12-28).
+
+**Revisit trigger:** a second user on one machine sharing one library; a library larger than any single volume.

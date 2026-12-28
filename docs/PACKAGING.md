@@ -23,7 +23,7 @@ bun run build:installer
 |---------|-------------|--------|
 | `bun scripts/build.ts prod` | Builds all packages + frontend into `out/` | `out/services/api/`, `out/apps/web/` |
 | `bun run build:standalone` | Builds frontend + compiles standalone exe + copies assets | `out/standalone/vibe-tavern.exe` + `out/standalone/web/` + assets |
-| `bun run build:installer` | Runs standalone build + Inno Setup | `installer/output/vibe-tavern-setup.exe` |
+| `bun run build:installer` | Runs standalone build + Inno Setup | `out/installer/vibe-tavern-setup.exe` |
 
 ## Output Structure
 
@@ -88,7 +88,11 @@ installer/
 
 ## Data Directory Conventions
 
-The standalone executable resolves data directories from OS conventions. No data is written to the installation directory — the installer's portable variant is the exception: it keeps its data next to the program (see *Portable installation* under the Inno Setup Installer section).
+Where an executable keeps its data follows its channel.
+The Windows ZIP and the Linux standalone keep the library beside the executable — `<programDir>\data` — and the record of that choice, `.vibe-tavern-location.json`, beside it too; nothing is written to the per-user profile.
+The installer's normal variant and the npm package keep the library at the operating system's per-user location (`%LOCALAPPDATA%\VibeTavern` on Windows), because a program folder under Program Files is not writable for the user; the record of that choice is a per-user file outside the movable tree (`%LOCALAPPDATA%\VibeTavernLocation\<channel>.json`).
+The installer's *Portable installation* task makes an installed copy behave like the ZIP (see *Portable installation* under the Inno Setup Installer section).
+The folder can be changed at run time from Settings → Data — a move, a connect or a portable copy; the rules are in [the backend architecture](architecture/backend.md#data-directory) and the routes in the [API reference](architecture/api-reference.md#data-directory).
 
 | Data | Location |
 |------|----------|

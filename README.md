@@ -321,6 +321,15 @@ Characters, chats, settings, and assets are stored locally:
  - `AppData\Local\VibeTavern` (Windows)
  - `~/.local/share/vibe-tavern` (Linux).
 
+Where that folder is depends on how Vibe Tavern was installed: the ZIP and a portable installation keep it beside the program (`data\`, so the whole folder travels together); the installer's normal variant and npm keep it in the per-user locations above.
+**Settings → Data** changes the folder at run time:
+- **Move to another folder** — the library is copied to the folder you choose, the switch happens at the next start, and the old folder stays in place until you remove it yourself.
+- **Connect another library** — what the folder holds is previewed first; after the restart its chats open on their own, without mixing in the previous collection.
+- **Portable copy** — a self-contained copy with the program, to run from a USB drive or another computer; from its first start it is independent of the original.
+Before a copy the app checks that the target has enough room, and refuses a folder that is already occupied.
+If the folder is on a drive that is not connected, Vibe Tavern does not start on an empty library: it shows a recovery screen that names the missing folder and offers to retry, find the folder, return to the previous library, or start over.
+Make a backup under **Settings → Data** before you move your library or update from an earlier version.
+
 To move an install to another machine, or to keep a copy before a risky change, use the app's own backup instead of copying that folder by hand.
 **Settings → Data → Create a backup** saves one `.vtbackup` file with the whole install: characters, chats, personas, lorebooks, scripts, presets, and media.
 API keys and prompt traces stay out of the file unless you tick them.
