@@ -63,7 +63,7 @@ import { Modal } from "../../shared/Modal.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { compactActionCls } from "./section-chrome.js";
-import { StageRefusalBody, STAGE_PANEL_CLS } from "./data-folder-open-preview.js";
+import { refusalSentenceParams, StageRefusalBody, STAGE_PANEL_CLS } from "./data-folder-open-preview.js";
 import { moveFailureHint } from "./data-folder-move-flow.js";
 
 /** Where the in-flight operation's id lives across settings reopenings (and
@@ -133,10 +133,14 @@ const PORTABLE_STEP_KEYS: Readonly<Record<(typeof PORTABLE_STEP_ORDER)[number], 
  *  five copy causes ride the move cause sentences (the contract's own doc:
  *  the codes serve both failed titles), and the program's own refusal at
  *  operation time maps to `program_unverified`, whose sentence the failure
- *  screen reads (the contract's own doc). A station code (a coordination
- *  refusal at operation time) has no agreed sentence, so the slot rides
- *  empty rather than an invented word (the empty-fact precedent), and the
- *  state goes to the report's owner questions. */
+ *  screen reads (the contract's own doc). Since DS-13.5 the data staging's
+ *  own mints at operation time — the copy walk's unmappable offender and
+ *  the unreadable newer stamp — ride their agreed sentences too
+ *  (`unmappable_path`'s {path} through refusalSentenceParams at the
+ *  title). A station code (a coordination refusal at operation time) has
+ *  no agreed sentence, so the slot rides empty rather than an invented
+ *  word (the empty-fact precedent), and the state goes to the report's
+ *  owner questions. */
 export const PORTABLE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
 	disk_full: "settings_data_move_cause_disk_full",
 	drive_removed: "settings_data_move_cause_drive_removed",
@@ -144,6 +148,8 @@ export const PORTABLE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFu
 	checksum: "settings_data_move_cause_checksum",
 	access: "settings_data_move_cause_access",
 	program_unverified: "settings_data_portable_refused_program_unverified",
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
 /** The left-behind block's reason sentences — the contract's three reason
@@ -478,7 +484,7 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 				</span>
 				<div className="min-w-0 flex-1">
 					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-						{t("settings_data_portable_failed_title", { cause: causeKey === undefined ? "" : t(causeKey) })}
+						{t("settings_data_portable_failed_title", { cause: causeKey === undefined ? "" : t(causeKey, refusalSentenceParams(state.refusal)) })}
 					</div>
 					{hint !== null && <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t(hint.key, hint.params)}</div>}
 					<div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_portable_failed_body")}</div>

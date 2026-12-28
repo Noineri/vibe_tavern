@@ -25,8 +25,12 @@
  *   DS-12.5's to send);
  * - the failed panel names the agreed cause (the cause table pinned
  *   directly — `program_unverified` reads its own sentence, the copy
- *   causes read the move sentences), its hint, the unchanged-install
- *   body, and «Try again» re-inspecting the same folder;
+ *   causes read the move sentences, and since DS-13.5 the data staging's
+ *   unmappable offender and unreadable newer stamp read their own), its
+ *   hint, the unchanged-install body, and «Try again» re-inspecting the
+ *   same folder; the RU pins ride the real locale: the unmappable
+ *   sentence's {path} and the newer-stamp sentence fill the {cause} slot
+ *   verbatim (the move refusals file's same boundary);
  * - a refused inspection shows the portable refused title and the code's
  *   sentence; a cancelled chooser performs no work.
  * Wire paths are built from a drive constant — synthetic string data,
@@ -390,9 +394,13 @@ describe("DataFolderPortableFlow", () => {
 		// The {cause} slot's mapping: the title interpolates only under a
 		// real i18n (this harness's raw-key t() drops params), so the cause
 		// table is pinned directly — the copy causes read the move sentences
-		// and `program_unverified` reads its own (the contract's own doc).
+		// and `program_unverified` reads its own (the contract's own doc);
+		// since DS-13.5 the data staging's own mints read their own too
+		// (portable-package-data.ts mints both at operation time).
 		expect(PORTABLE_FAILURE_CAUSE_KEYS.disk_full).toBe("settings_data_move_cause_disk_full");
 		expect(PORTABLE_FAILURE_CAUSE_KEYS.program_unverified).toBe("settings_data_portable_refused_program_unverified");
+		expect(PORTABLE_FAILURE_CAUSE_KEYS.unmappable_path).toBe("settings_data_refused_unmappable_path");
+		expect(PORTABLE_FAILURE_CAUSE_KEYS.newer_stamp_unreadable).toBe("settings_data_refused_newer_stamp");
 		expect(view.baseElement.textContent).toContain("settings_data_move_hint_disk_full");
 		expect(view.baseElement.textContent).toContain("settings_data_portable_failed_body");
 		// «Попробовать снова» re-inspects the same folder — a fresh binding.
@@ -463,5 +471,36 @@ describe("DataFolderPortableFlow", () => {
 		expect(view.baseElement.textContent).toContain(`${TARGET}. Закройте Vibe Tavern, извлеките носитель`);
 		expect(view.baseElement.textContent).toContain("Некоторые резервные копии остались в исходной библиотеке");
 		expect(view.getByText("Открыть папку копии")).toBeTruthy();
+	});
+
+	it("the failed title's {cause} carries the walk's unmappable sentence with its {path} filled", async () => {
+		nativeDialogRoute = () => jsonResponse({ path: TARGET });
+		inspectRoute = () => jsonResponse(portableInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "portable", operationId: "op-portable-7", restartRequired: false });
+		statusRoute = () =>
+			jsonResponse({ status: "failed", action: "portable", refusal: { code: "unmappable_path", path: "albums/notes:.txt" }, partialCopyPath: null });
+		const { view } = await renderRu();
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Создать копию"));
+		fireEvent.click(view.getByText("Создать копию"));
+		// The agreed sentence rides the {cause} slot verbatim with the
+		// offender's data-dir-relative path (the real locale interpolates) —
+		// before DS-13.5 the table's missing entry drew an empty cause.
+		await waitFor(() =>
+			expect(view.baseElement.textContent).toContain("Создать копию не удалось: Файл albums/notes:.txt нельзя скопировать"),
+		);
+	});
+
+	it("the failed title's {cause} carries the data staging's newer-stamp sentence", async () => {
+		nativeDialogRoute = () => jsonResponse({ path: TARGET });
+		inspectRoute = () => jsonResponse(portableInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "portable", operationId: "op-portable-8", restartRequired: false });
+		statusRoute = () =>
+			jsonResponse({ status: "failed", action: "portable", refusal: { code: "newer_stamp_unreadable" }, partialCopyPath: null });
+		const { view } = await renderRu();
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Создать копию"));
+		fireEvent.click(view.getByText("Создать копию"));
+		await waitFor(() =>
+			expect(view.baseElement.textContent).toContain("Создать копию не удалось: Эти данные созданы более новой версией"),
+		);
 	});
 });
