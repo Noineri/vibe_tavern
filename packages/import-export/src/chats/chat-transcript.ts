@@ -42,7 +42,15 @@ function formatAttachmentLabel(attachment: ChatTranscriptAttachment): string {
 }
 
 function escapeMarkdownInlineText(value: string): string {
-  return value.replace(/([\\*[\]])/g, "\\$1");
+  return value.replace(/([\\*[\]<>`])/g, "\\$1");
+}
+
+function escapeMarkdownHeadingText(value: string): string {
+  return value
+    .replace(/([\\*_~`[\]<>])/g, "\\$1")
+    .replace(/(^|\s)(#+)$/g, (_match, prefix: string, hashes: string) =>
+      `${prefix}${hashes.replace(/#/g, "\\#")}`,
+    );
 }
 
 function buildMessageBody(
@@ -81,9 +89,14 @@ export function serializeChatTranscriptTxt(options: ChatTranscriptOptions): stri
 export function serializeChatTranscriptMarkdown(options: ChatTranscriptOptions): string {
   if (options.messages.length === 0) return "";
 
-  const title = options.title ? normalizeSingleLine(options.title) : "";
+  const title = options.title
+    ? escapeMarkdownHeadingText(normalizeSingleLine(options.title))
+    : "";
   const blocks = options.messages.map((message) => {
-    const header = `## ${resolveSpeakerLabel(message)}`;
+    const header =
+      message.role === "system"
+        ? "## [System]"
+        : `## ${escapeMarkdownHeadingText(resolveSpeakerLabel(message))}`;
     const body = buildMessageBody(message, (attachment) => {
       const label = escapeMarkdownInlineText(formatAttachmentLabel(attachment));
       return `*${label}*`;

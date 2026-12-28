@@ -109,6 +109,49 @@ describe("serializeChatTranscriptTxt and serializeChatTranscriptMarkdown", () =>
     expect(md).not.toContain("C:/private/maps");
   });
 
+  test("escapes HTML-like tags and Markdown metacharacters in Markdown headings and attachments", () => {
+    const title = "<Room> [tag](https://example.test) *bold* _it_ ~s~ `code` ###";
+    const speaker = "<Alex>";
+    const messages = [
+      {
+        role: "assistant" as const,
+        speakerName: speaker,
+        content: "Line in body.",
+        attachments: [
+          { name: "clip<1>.png", type: "image" as const, mimeType: "image/png" },
+        ],
+      },
+      {
+        role: "user" as const,
+        speakerName: "Bob #",
+        content: "Reply.",
+      },
+    ];
+
+    const txt = serializeChatTranscriptTxt({ title, messages });
+    expect(txt).toContain("<Alex>:\nLine in body.\n\n[image: clip<1>.png]");
+    expect(txt).toContain("Bob #:\nReply.");
+
+    const md = serializeChatTranscriptMarkdown({ title, messages });
+    expect(md).toContain(
+      "# \\<Room\\> \\[tag\\](https://example.test) \\*bold\\* \\_it\\_ \\~s\\~ \\`code\\` \\#\\#\\#",
+    );
+    expect(md).toContain("## \\<Alex\\>");
+    expect(md).toContain("*\\[image: clip\\<1\\>.png\\]*");
+    expect(md).toContain("## Bob \\#");
+
+    const html = Bun.markdown.html(md);
+    expect(html).toContain(
+      "<h1>&lt;Room&gt; [tag](https://example.test) *bold* _it_ ~s~ `code` ###</h1>",
+    );
+    expect(html).toContain("<h2>&lt;Alex&gt;</h2>");
+    expect(html).toContain("<h2>Bob #</h2>");
+    expect(html).toContain("[image: clip&lt;1&gt;.png]");
+    expect(html).not.toContain("<Alex>");
+    expect(html).not.toContain("<Room>");
+    expect(html).not.toContain("<a href=");
+  });
+
   test("keeps long history order and JSONL alternate swipes intact", () => {
     const count = 120;
     const transcriptMessages = Array.from({ length: count }, (_, idx) => ({
