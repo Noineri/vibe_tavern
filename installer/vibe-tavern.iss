@@ -1,4 +1,4 @@
-; Vibe Tavern — Inno Setup Installer Script
+﻿; Vibe Tavern — Inno Setup Installer Script
 ;
 ; Usage:
 ;   iscc installer\vibe-tavern.iss
@@ -64,7 +64,16 @@ UninstallDisplayIcon={app}\{#AppExeName}
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+; The portable variant's copy (DS-20, owner-approved 2026-12-28): the task's
+; group and description, and the Program Files guard's message. The script is
+; English-only ([Languages] english), so the messages are English.
+PortableTaskGroup=Installation type
+PortableTaskDescription=Portable installation — keep my data next to the program
+PortableProgramFilesGuard=A portable installation keeps its data next to the program, and Program Files does not allow that. Choose a folder outside Program Files, or clear the portable option.
+
 [Tasks]
+Name: "portable"; Description: "{cm:PortableTaskDescription}"; GroupDescription: "{cm:PortableTaskGroup}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -109,11 +118,57 @@ begin
   Result := True;
 end;
 
-// Write a marker file next to the executable so the running app can detect
-// it was installed by Inno Setup (vs. a zip extracted under Program Files).
-// detectInstallKind() in update-orchestrator.ts reads this file.
+// Case-insensitive whole-path-component prefix test: True when Dir equals
+// Ancestor or lies underneath it (the Program Files guard below).
+function PathIsUnder(const Dir, Ancestor: String): Boolean;
+var
+  D, A: String;
+begin
+  D := Lowercase(RemoveBackslashUnlessRoot(Dir));
+  A := Lowercase(RemoveBackslashUnlessRoot(Ancestor));
+  Result := (Copy(D, 1, Length(A)) = A) and
+    ((Length(D) = Length(A)) or (Copy(D, Length(A) + 1, 1) = '\'));
+end;
+
+// DS-20's guard: a portable install must not land under Program Files — the
+// app keeps its data next to the program there, and Program Files does not
+// allow that. The tasks page comes after the directory page, so {app} is
+// already chosen; MsgBox keeps the user on the page (Result False).
+// A silent install fires no wizard events, so /TASKS=portable under Program
+// Files never reaches this guard and installs anyway: the classifier's own
+// path rule (install-kind.ts) keeps an install under Program Files
+// "installed" even without the marker.
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpSelectTasks then
+  begin
+    if WizardIsTaskSelected('portable') and
+       (PathIsUnder(ExpandConstant('{app}'), ExpandConstant('{commonpf}')) or
+        PathIsUnder(ExpandConstant('{app}'), ExpandConstant('{userpf}'))) then
+    begin
+      MsgBox(CustomMessage('PortableProgramFilesGuard'), mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+// Write the install-kind marker next to the executable so the running app
+// can detect it was installed by Inno Setup (vs. a zip extracted under
+// Program Files) — unless the portable task is selected: then NO marker is
+// written and one left by a previous normal installation is deleted, so the
+// app classifies itself "standalone" and behaves exactly like the ZIP (data
+// and the record beside the executable). Reinstalling with the other variant
+// selected therefore switches the app's install kind.
+// detectInstallKind() in services/api/src/domain/update/install-kind.ts
+// reads this file.
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
-    SaveStringToFile(ExpandConstant('{app}\.vibe-tavern-install'), 'inno-setup', False);
+  begin
+    if WizardIsTaskSelected('portable') then
+      DeleteFile(ExpandConstant('{app}\.vibe-tavern-install'))
+    else
+      SaveStringToFile(ExpandConstant('{app}\.vibe-tavern-install'), 'inno-setup', False);
+  end;
 end;
