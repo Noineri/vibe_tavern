@@ -6,14 +6,19 @@ import tailwindPlugin from "bun-plugin-tailwind";
 import { chromium } from "playwright";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
-const temporaryDirectory = await mkdtemp(join(tmpdir(), "vt-row-geometry-"));
 const failures = [];
+const requestedSurfaces = process.argv.slice(2);
+const supportedSurfaces = ["lore-before", "lore-after", "summaries", "bias"];
+const unknownSurfaces = requestedSurfaces.filter((surface) => !supportedSurfaces.includes(surface));
+if (unknownSurfaces.length > 0) throw new Error(`Unknown surfaces: ${unknownSurfaces.join(", ")}`);
+const temporaryDirectory = await mkdtemp(join(tmpdir(), "vt-row-geometry-"));
 
 try {
   const build = await Bun.build({
     entrypoints: [join(repositoryRoot, "apps/web/test/row-geometry-fixture.tsx")],
     outdir: temporaryDirectory,
     target: "browser",
+    format: "iife",
     external: ["/fonts/*"],
     plugins: [tailwindPlugin],
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
@@ -32,6 +37,7 @@ try {
   });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.on("pageerror", (error) => failures.push(`Browser error: ${error.message}`));
     for (const locale of ["en", "ru"]) {
       await page.goto(`${pathToFileURL(join(temporaryDirectory, "index.html")).href}?${locale}`);
       await page.locator("#lore-before button").first().waitFor();
@@ -52,14 +58,51 @@ try {
             }));
           }, { width, fontSize });
           for (const surface of ["lore-before", "lore-after", "summaries"]) {
+            if (requestedSurfaces.length > 0 && !requestedSurfaces.includes(surface)) continue;
             const arrows = geometry[surface].arrows;
             if (arrows.length === 0 || Math.max(...arrows) - Math.min(...arrows) > 1 || arrows.some((inset) => inset < 0)) {
               failures.push(`${locale} ${fontSize}px ${width}px ${surface}: arrow insets ${arrows.join(", ")}`);
             }
           }
-          if (geometry.bias.overflow > 0) {
+          if ((requestedSurfaces.length === 0 || requestedSurfaces.includes("bias")) && geometry.bias.overflow > 0) {
             failures.push(`${locale} ${fontSize}px ${width}px bias overflow: ${geometry.bias.overflow}px`);
           }
+        }
+      }
+      for (const surface of ["lore-before", "lore-after"]) {
+        if (requestedSurfaces.length > 0 && !requestedSurfaces.includes(surface)) continue;
+        await page.locator(`#${surface}`).evaluate((element) => { element.style.width = "280px"; });
+        const rows = page.locator(`#${surface} button`);
+        if (!(await rows.last().isDisabled())) failures.push(`${locale} ${surface}: missing-detail row must remain disabled`);
+        const firstRow = rows.first();
+        await firstRow.focus();
+        await page.keyboard.press("Enter");
+        if (await firstRow.getAttribute("aria-expanded") !== "true") failures.push(`${locale} ${surface}: keyboard expansion failed`);
+        await firstRow.locator("..").getByText("Details").waitFor({ state: "visible" });
+        await page.keyboard.press("Enter");
+        await firstRow.click();
+        if (await firstRow.getAttribute("aria-expanded") !== "true") failures.push(`${locale} ${surface}: pointer expansion failed`);
+        await firstRow.click();
+        const clippedLabels = await rows.evaluateAll((buttons) => buttons.flatMap((button) =>
+          Array.from(button.querySelectorAll(":scope > span:not([aria-hidden])"))
+            .filter((label) => label.scrollWidth > label.clientWidth + 1 || label.scrollHeight > label.clientHeight + 1)
+            .map((label) => label.textContent),
+        ));
+        if (clippedLabels.length > 0) failures.push(`${locale} ${surface}: clipped labels ${clippedLabels.join(", ")}`);
+      }
+      if (requestedSurfaces.length === 0 || requestedSurfaces.some((surface) => surface.startsWith("lore-"))) {
+        const touchPage = await browser.newPage({ viewport: { width: 360, height: 900 }, hasTouch: true });
+        touchPage.on("pageerror", (error) => failures.push(`Touch browser error: ${error.message}`));
+        try {
+          await touchPage.goto(`${pathToFileURL(join(temporaryDirectory, "index.html")).href}?${locale}`);
+          for (const surface of ["lore-before", "lore-after"]) {
+            if (requestedSurfaces.length > 0 && !requestedSurfaces.includes(surface)) continue;
+            const firstRow = touchPage.locator(`#${surface} button`).first();
+            await firstRow.tap();
+            if (await firstRow.getAttribute("aria-expanded") !== "true") failures.push(`${locale} ${surface}: touch expansion failed`);
+          }
+        } finally {
+          await touchPage.close();
         }
       }
     }

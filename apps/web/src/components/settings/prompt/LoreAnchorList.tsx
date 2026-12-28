@@ -38,24 +38,22 @@ function LoreEntryRow({ entry }: { entry: CanvasLoreEntrySummary }) {
       <button
         type="button"
         className={cn(
-          "canvas-disclosure-btn flex min-w-0 w-full items-baseline justify-between gap-3 px-2.5 py-2 text-left transition-colors",
+          "grid min-w-0 w-full grid-cols-[minmax(0,auto)_minmax(0,auto)_auto] items-baseline gap-3 px-2.5 py-2 text-left transition-colors",
           hasDetail && "cursor-pointer hover:bg-s2",
         )}
         aria-expanded={open}
         disabled={!hasDetail}
         onClick={() => hasDetail && setOpen((v) => !v)}
       >
-        <span className="min-w-0 truncate font-ui text-[calc(var(--ui-fs)-2px)] text-t1">
+        <span className="min-w-0 [overflow-wrap:anywhere] font-ui text-[calc(var(--ui-fs)-2px)] text-t1">
           {entry.title.trim() || t("unnamed")}
         </span>
-        <span className="flex shrink-0 items-center gap-1.5">
-          <span className="max-w-[45%] truncate font-mono text-[calc(var(--ui-fs)-4px)] text-t4">
-            {entry.lorebookName}
-          </span>
-          {hasDetail && (
-            <span className={cn("text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
-          )}
+        <span className="min-w-0 [overflow-wrap:anywhere] font-mono text-[calc(var(--ui-fs)-4px)] text-t4">
+          {entry.lorebookName}
         </span>
+        {hasDetail && (
+          <span className={cn("text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
+        )}
       </button>
       <AnimatedDisclosure
         open={open && hasDetail}
