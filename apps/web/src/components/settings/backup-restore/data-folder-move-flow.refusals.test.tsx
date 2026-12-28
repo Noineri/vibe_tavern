@@ -313,4 +313,20 @@ describe("DataFolderMoveFlow — the DS-13.5 refusal sentences", () => {
 		await waitFor(() => expect(second.view.baseElement.textContent).toContain("settings_data_open_preview_title"));
 		expect(second.view.baseElement.textContent).not.toContain("Vibe Tavern");
 	});
+
+	it("the completed move's unrecorded-switch line renders its RU sentence verbatim", async () => {
+		inspectRoute = () => jsonResponse(moveInspected());
+		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-move-10", restartRequired: true });
+		statusRoute = () => jsonResponse(completedStatus({ code: "switch_unknown" }));
+		const { view } = await renderRu(TARGET);
+		await waitFor(() => expect(view.baseElement.textContent).toContain("Скопировать и переключиться"));
+		fireEvent.click(view.getByText("Скопировать и переключиться"));
+		// The raw-key pins above bind the key and its solitude; this pin
+		// binds the owner's RU words themselves on the completed panel.
+		await waitFor(() =>
+			expect(view.baseElement.textContent).toContain(
+				"Данные скопированы в новую папку, но Vibe Tavern не смогла запомнить переключение на неё",
+			),
+		);
+	});
 });
