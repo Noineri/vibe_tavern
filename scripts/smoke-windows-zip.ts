@@ -51,6 +51,13 @@
  * On a FAILED leg the run's tree is kept under the scratch root for
  * diagnosis (the path is printed); a passing run cleans up after itself.
  *
+ * The DS-15 part 2 matrix legs — portable creation onto simulated
+ * removable media, the drive-letter change, update and rollback, two
+ * isolated profiles with an independent write — live in
+ * `smoke-windows-zip-matrix.ts` and import THIS file's harness (one boot
+ * discipline, no fork). The `import.meta.main` guard at the bottom keeps a
+ * direct run of these four legs unchanged.
+ *
  * Windows only: the artifact under test is the Windows ZIP.
  */
 
@@ -67,7 +74,7 @@ import { readLocationSelection } from "../services/api/src/server/data-directory
 import type { DataDirectoryRecoveryStatus } from "../packages/api-contracts/src/schemas/data-directory-recovery-schema.js";
 
 const STARTUP_TIMEOUT_MS = 120_000;
-const POLL_INTERVAL_MS = 500;
+export const POLL_INTERVAL_MS = 500;
 /** The previous build's version, planted into leg 2's aged stamp. */
 const PREVIOUS_VERSION = "0.0.1";
 /** The legacy library's stamp version, planted into leg 3's per-user root. */
@@ -75,18 +82,18 @@ const LEGACY_VERSION = "1.4.0";
 /** The database's file name at every data root — location-policy.ts derives
  *  `<dataDir>/vibe-tavern.db`, first-use.ts probes the same name at the
  *  per-user default. */
-const DB_FILENAME = "vibe-tavern.db";
+export const DB_FILENAME = "vibe-tavern.db";
 
-function fail(message: string): never {
+export function fail(message: string): never {
 	console.error(`\n❌ ${message}`);
 	process.exit(1);
 }
 
-function ok(message: string): void {
+export function ok(message: string): void {
 	console.log(`✅ ${message}`);
 }
 
-function step(message: string): void {
+export function step(message: string): void {
 	console.log(`\n🔨 ${message}`);
 }
 
@@ -105,7 +112,7 @@ async function run(command: string[], label: string): Promise<void> {
 
 /** Accept the archive itself or the directory it was downloaded into —
  *  the same resolution `smoke-npm-install.ts` applies to its tarball. */
-async function resolveZip(input: string): Promise<string> {
+export async function resolveZip(input: string): Promise<string> {
 	const path = isAbsolute(input) ? input : resolve(process.cwd(), input);
 	const entries = await readdir(path).catch(() => null);
 	if (entries === null) {
@@ -129,7 +136,7 @@ function pickFreePort(): number {
 	return port;
 }
 
-async function extractZip(zipPath: string, destination: string): Promise<void> {
+export async function extractZip(zipPath: string, destination: string): Promise<void> {
 	await mkdir(destination, { recursive: true });
 	await run(
 		["powershell", "-NoProfile", "-Command", `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${destination}' -Force`],
@@ -175,14 +182,14 @@ async function bootServer(installDir: string, perUserRoot: string, port: number)
 	});
 }
 
-async function stopServer(server: StoppableServer): Promise<void> {
+export async function stopServer(server: StoppableServer): Promise<void> {
 	server.kill();
 	await server.exited;
 }
 
 /** Poll any JSON endpoint until it answers — `/health` on the real app,
  *  the recovery status on a refused boot. */
-async function waitForJson(label: string, url: string): Promise<unknown> {
+export async function waitForJson(label: string, url: string): Promise<unknown> {
 	const deadline = Date.now() + STARTUP_TIMEOUT_MS;
 	while (Date.now() < deadline) {
 		try {
@@ -203,7 +210,7 @@ async function getText(url: string, label: string): Promise<string> {
 	return response.text();
 }
 
-async function pathExists(path: string): Promise<boolean> {
+export async function pathExists(path: string): Promise<boolean> {
 	try {
 		await stat(path);
 		return true;
@@ -212,11 +219,11 @@ async function pathExists(path: string): Promise<boolean> {
 	}
 }
 
-async function fileBytes(path: string): Promise<Uint8Array> {
+export async function fileBytes(path: string): Promise<Uint8Array> {
 	return new Uint8Array(await Bun.file(path).bytes());
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 	if (a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
@@ -241,7 +248,7 @@ interface BootedLeg {
 
 /** Boot one leg's install and wait until `waitPath` answers — `/health` on
  *  the real app, the recovery status on a refused boot. */
-async function bootLeg(installDir: string, perUserRoot: string, waitPath: string, label: string): Promise<BootedLeg> {
+export async function bootLeg(installDir: string, perUserRoot: string, waitPath: string, label: string): Promise<BootedLeg> {
 	const port = pickFreePort();
 	const server = await bootServer(installDir, perUserRoot, port);
 	const baseUrl = `http://127.0.0.1:${port}`;
@@ -449,4 +456,4 @@ async function main() {
 	console.log("\n✅ Windows ZIP distribution smoke test passed.");
 }
 
-main();
+if (import.meta.main) await main();
