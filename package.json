@@ -39,6 +39,7 @@
     "test": "bun --no-orphans scripts/test.ts",
     "test:gentle": "bun --no-orphans scripts/test.ts --gentle",
     "test:file": "bun scripts/test-file.ts",
+    "test:row-geometry": "bun scripts/check-row-geometry.mjs",
     "test-instance": "bun scripts/test-instance.ts",
     "test:verbose": "bun test scripts && bun run --filter '*' test",
     "i18n:types": "bun run --cwd apps/web i18next-cli types",
@@ -59,6 +60,7 @@
   "devDependencies": {
     "@types/bun": "catalog:",
     "bun-plugin-tailwind": "^0.1.2",
+    "playwright": "1.62.1",
     "typescript": "7.1.0-beta"
   },
   "repository": {
