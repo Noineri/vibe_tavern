@@ -80,10 +80,10 @@ function connectInspected(overrides: Record<string, unknown> = {}): Record<strin
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
-/** The one fetch boundary: the four routes the journey can ask (it never
- *  polls or cancels — the staged switch completes inside its confirm), each
- *  answering what the test set (or failing loudly when unset — dom-env's
- *  failOnNetwork guard would). */
+/** The one fetch boundary: the five routes the journey can ask (it never
+ *  polls; the staged frame's switch cancel joined at DS-13.6 — unset, it
+ *  fails loudly like any unexpected ask), each answering what the test set
+ *  (or failing loudly when unset — dom-env's failOnNetwork guard would). */
 let capabilityRoute: Route | null = null;
 let nativeDialogRoute: Route | null = null;
 let inspectRoute: Route | null = null;

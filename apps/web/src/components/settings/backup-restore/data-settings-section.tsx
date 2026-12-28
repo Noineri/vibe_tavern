@@ -464,6 +464,7 @@ export function DataSettingsSection() {
         request={moveRequest}
         onRequestConsumed={() => setMoveRequest(null)}
         onFinalizingChange={handleMoveFinalizing}
+        onSwitchCancelled={() => setUsageReload((count) => count + 1)}
       />
       {/* DS-13 part 3: the connect journey — the block's connect action
           opens it; its stage portals over the section from the same
@@ -474,6 +475,7 @@ export function DataSettingsSection() {
         onRequestConsumed={() => setConnectRequest(null)}
         onMoveHere={(folderPath) => setMoveRequest({ kind: "folder", path: folderPath })}
         onFinalizingChange={handleConnectFinalizing}
+        onSwitchCancelled={() => setUsageReload((count) => count + 1)}
       />
       {/* DS-13 part 4: the portable journey — the block's capable-Windows
           action opens it; its dialogs and panels portal over the section

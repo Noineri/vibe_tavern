@@ -114,10 +114,11 @@ function runningStatus(phase: string, filesDone = 0, filesTotal: number | null =
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
-/** The one fetch boundary: the six routes the journey can ask, each
- *  answering what the test set (or failing loudly when unset — dom-env's
- *  failOnNetwork guard would). The inspect route reads the request's
- *  action, since the move flow and the open stage hit it in turn. */
+/** The one fetch boundary: the seven routes the journey can ask (the
+ *  staged frame's switch cancel joined at DS-13.6), each answering what
+ *  the test set (or failing loudly when unset — dom-env's failOnNetwork
+ *  guard would). The inspect route reads the request's action, since the
+ *  move flow and the open stage hit it in turn. */
 let capabilityRoute: Route | null = null;
 let nativeDialogRoute: Route | null = null;
 let inspectRoute: Route | null = null;
