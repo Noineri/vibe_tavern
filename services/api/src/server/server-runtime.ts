@@ -135,6 +135,7 @@ import {
 	MODEL_CATALOG_FRESHNESS_MS,
 	MODEL_ORACLE_HEARTBEAT_MS,
 	OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
+	runtimeAppConfigOf,
 	type RuntimeAppConfig,
 	type ServerRuntimeConfig,
 } from "./server-runtime-config.js";
@@ -741,19 +742,14 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 				attemptConfig = { ...config, ...(await reResolve()) };
 				recoveryActions = { ...runtimeRecoveryActions(attemptConfig), retry: runStartAttempt };
 			}
-			const app = await createRuntimeApp({
-				mode: attemptConfig.mode,
+			// The ONE mapping (server-runtime-config.ts): the attempt's config
+			// becomes the app's — the facts carrier rides it, so a managed
+			// launch composes its data-directory surface (not the
+			// channel-unavailable one, whose loud check refuses the boot).
+			const app = await createRuntimeApp(runtimeAppConfigOf(attemptConfig, {
 				siwcHeadlessPort,
-				rootDir: attemptConfig.rootDir,
-				dataDir: attemptConfig.dataDir,
-				assetsDir: attemptConfig.assetsDir,
-				staticDir: attemptConfig.staticEnabled ? attemptConfig.staticDir : undefined,
-				logsDir: attemptConfig.logsDir,
-				extraDataDirs: attemptConfig.extraDataDirs,
-				embeddedWebFiles: attemptConfig.embeddedWebFiles,
-				activeLocation: attemptConfig.activeLocation,
 				onStartupProgress: collectStartupProgress,
-			});
+			}));
 
 			// ─── Swap handler — real app is now serving all requests ───────
 			fetchHandler = (req, s) => app.fetch(req, s);

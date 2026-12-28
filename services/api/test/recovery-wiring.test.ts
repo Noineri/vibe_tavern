@@ -170,11 +170,13 @@ describe("the retryable resolution (DS-4b)", () => {
 		// actually tried; the catch below hands `recoveryActions` to
 		// startRecoveryMode (pinned by the SU-11/B3 test above).
 		expect(attempt).toContain("recoveryActions = { ...runtimeRecoveryActions(attemptConfig), retry: runStartAttempt };");
-		// And the app itself is created from the answer's fields — the
-		// identity pass reads the re-resolved location, not the passed one.
-		const callSite = attempt.slice(appCall, attempt.indexOf("});", appCall));
-		expect(callSite).toContain("dataDir: attemptConfig.dataDir");
-		expect(callSite).toContain("activeLocation: attemptConfig.activeLocation");
+		// And the app itself is created from the answer's fields — through
+		// the ONE mapping (runtimeAppConfigOf, server-runtime-config.ts),
+		// which carries every resolution-owned field (the identity pass
+		// reads the re-resolved location, not the passed one; the field
+		// pins live in data-directory-composition-wiring.test.ts — DS-15.1's
+		// dropped facts carrier refused every managed compiled boot).
+		expect(attempt).toContain("createRuntimeApp(runtimeAppConfigOf(attemptConfig,");
 	});
 });
 

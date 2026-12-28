@@ -131,3 +131,35 @@ export interface RuntimeBootPaths {
 	 *  (dataDirectoryFactsOf); undefined for an unmanaged answer. */
 	readonly dataDirectory: DataDirectoryFacts | undefined;
 }
+
+/**
+ * The ONE mapping of a start attempt's config into the runtime app's —
+ * what `startServerRuntime`'s attempt hands `createRuntimeApp`. Every
+ * resolution-owned field rides it, the facts carrier included: a field
+ * dropped here composes the channel-unavailable surface, whose loud check
+ * refuses a managed launch (DS-15.1's ZIP smoke: the attempt's hand-built
+ * literal omitted `dataDirectory`, so the compiled boot never finished —
+ * it died in the recovery app behind the loading placeholder).
+ */
+export function runtimeAppConfigOf(
+	config: ServerRuntimeConfig,
+	parts: {
+		readonly siwcHeadlessPort?: number;
+		readonly onStartupProgress: StartupProgress;
+	},
+): RuntimeAppConfig {
+	return {
+		mode: config.mode,
+		siwcHeadlessPort: parts.siwcHeadlessPort,
+		rootDir: config.rootDir,
+		dataDir: config.dataDir,
+		assetsDir: config.assetsDir,
+		staticDir: config.staticEnabled ? config.staticDir : undefined,
+		logsDir: config.logsDir,
+		extraDataDirs: config.extraDataDirs,
+		embeddedWebFiles: config.embeddedWebFiles,
+		activeLocation: config.activeLocation,
+		dataDirectory: config.dataDirectory,
+		onStartupProgress: parts.onStartupProgress,
+	};
+}

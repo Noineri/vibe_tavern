@@ -297,8 +297,17 @@ async function leg1_freshZip(installDir: string, runRoot: string): Promise<void>
 
 async function leg2_previousZipUpgrade(zipPath: string, previousInstall: string, runRoot: string): Promise<string> {
 	step("Leg 2 — a previous ZIP's upgrade: the new archive extracted over a finished install");
-	const installDir = join(runRoot, "leg2-upgrade");
-	await cp(previousInstall, installDir, { recursive: true });
+	// The real upgrade is IN PLACE: the user extracts the new archive over
+	// their existing install DIRECTORY — the path never changes, so the
+	// finished install's record keeps naming this directory's own data/ and
+	// the boot opens that library. (A copy at a new path models a MOVED
+	// install, not an upgrade: the record's absolute activeLocation still
+	// governs — by design — so the boot follows the library to the previous
+	// install's data/ and refreshes THAT library's stamp; the first run
+	// aged and asserted on the copy's stamp and failed. Leg 1's tree is done
+	// asserting by the time leg 2 runs, and legs 3-4 still work from their
+	// own pristine copies.)
+	const installDir = previousInstall;
 	const dataDir = join(installDir, "data");
 	const recordFile = join(installDir, ZIP_SETTINGS_FILENAME);
 
