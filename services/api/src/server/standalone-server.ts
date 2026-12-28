@@ -70,7 +70,16 @@ if (subcommand === "check-update") {
 } else if (subcommand === "rollback") {
 	void runRollback();
 } else {
-	void main();
+	// DS-15.1: top-level await, not `void main()`. A Bun 1.4.4 bytecode
+	// defect (DS-15.2's diagnosis, repro harness agent-work/ds/scratch-15/
+	// repro-3) killed every exe compiled with the shipped bytecode options
+	// on a fresh tree: the first-use transaction's fs-write callback resumes
+	// the ENTRY chunk's async chain and the process exits 0 in silence at
+	// ~200 ms, before its first log write. A top-level await splits the
+	// module graph so the entry chunk stops carrying the resumed chain —
+	// the compiled entry then survives a fresh tree (validated against the
+	// built ZIP: scripts/build-windows-dist.ts + scripts/smoke-windows-zip.ts).
+	await main();
 }
 
 async function main() {
