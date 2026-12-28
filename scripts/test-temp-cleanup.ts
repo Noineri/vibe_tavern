@@ -24,10 +24,17 @@ export const RUN_ROOT_PREFIX = "vibe-tavern-test-run-";
 /** The spot wrapper's per-invocation roots. */
 export const SPOT_ROOT_PREFIX = "vibe-tavern-spot-";
 
-/** A crashed invocation's root is garbage after a day; a LIVE concurrent
- *  root is minutes old and never matches (a whole run takes minutes). The
- *  spot wrapper's original value, kept as the ONE threshold. */
-export const TEST_ROOT_STALE_MS = 24 * 60 * 60 * 1000;
+/** A crashed invocation's root is garbage after an hour; a LIVE concurrent
+ *  root is minutes old and never matches (a whole run takes minutes — the
+ *  slowest observed full run is ~15 minutes). The spot wrapper's original
+ *  24 h window kept crashed roots alive for a day while they piled up INSIDE
+ *  the stale window: nine overnight leftovers (~8 GiB; a DS-wave run's
+ *  fixtures reach ~2 GiB) on a drive with ~3 GiB free collapsed the api
+ *  suite's free-space preflights — six red tests at the DS-15.1 gate
+ *  (2026-12-28). The backstop now reclaims within the hour: a 4x margin over
+ *  the slowest run, and the next invocation heals whatever an exit sweep
+ *  could not. */
+export const TEST_ROOT_STALE_MS = 60 * 60 * 1000;
 
 /** The seams the sweep and the final removal run through — injected so a pin
  *  can force EBUSY, a fake clock and a recording log without a real holder. */

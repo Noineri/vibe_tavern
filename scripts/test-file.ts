@@ -18,7 +18,7 @@
  * - the root is swept on exit, red or green, with bounded Windows retries
  *   (bun:sqlite releases WAL/SHM handles asynchronously — the same measured
  *   ~700-1200ms window `closeAllDbs` handles in-process);
- * - STALE self-healing: roots older than TEST_ROOT_STALE_MS (a day) from
+ * - STALE self-healing: roots older than TEST_ROOT_STALE_MS (an hour) from
  *   crashed past invocations are swept at startup - through the ONE shared
  *   derivation (scripts/test-temp-cleanup.ts), which sweeps the runner's
  *   `vibe-tavern-test-run-*` leftovers too, and vice versa; a concurrent

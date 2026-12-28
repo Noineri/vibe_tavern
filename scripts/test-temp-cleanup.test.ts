@@ -120,8 +120,14 @@ describe("sweepStaleTestRunRoots — the ONE sweep for both wrappers (SU-12/A2)"
 		expect(logLines).toEqual([]);
 	});
 
-	test("the threshold is the one named constant — a day", () => {
-		expect(TEST_ROOT_STALE_MS).toBe(24 * 60 * 60 * 1000);
+	test("the threshold is the one named constant — an hour", () => {
+		// The spot wrapper's original 24 h kept crashed roots alive for a day
+		// while they piled up INSIDE the stale window: nine overnight leftovers
+		// (~8 GiB) on a ~3-GiB-free drive collapsed the api suite's free-space
+		// preflights — six red tests at the DS-15.1 gate (2026-12-28). A live
+		// run is minutes old (slowest observed ~15 min), so the hour never
+		// matches one, while the next invocation reclaims within the hour.
+		expect(TEST_ROOT_STALE_MS).toBe(60 * 60 * 1000);
 		expect(SPOT_ROOT_PREFIX).toBe("vibe-tavern-spot-");
 		expect(RUN_ROOT_PREFIX).toBe("vibe-tavern-test-run-");
 	});
