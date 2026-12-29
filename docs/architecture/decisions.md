@@ -528,6 +528,12 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 
 **Implementation:** See [Adding a new language](../guides/adding-a-language.md). The registry lives at `apps/web/src/i18n/registry.ts`; translations at `apps/web/src/i18n/locales/<id>.json`.
 
+**Note of 2026-12-29:** three statements of this decision describe the layer it replaced.
+Since the move to i18next, the locale JSON is not loaded dynamically — every locale's resource is bundled in `apps/web/src/i18n/i18n.ts` (`RESOURCES`) and initialized synchronously, so `getT()` serves store actions before React mounts; `LocaleProvider` still needs no change.
+The registry holds three locales, `zh-cn` added with a lower-case region suffix: i18next canonicalizes it to `zh-CN` and rejects it against `supportedLngs`, so `i18nInitOptions(lng)` carries `lowerCaseLng: true`, pinned by `i18n.test.ts`.
+And a parity test, `apps/web/src/i18n/locales.test.ts`, holds every registered locale against English — "one JSON file + one registry entry" is true only for a file that is complete on arrival.
+The third locale's own guide is [The Simplified Chinese locale](../guides/zh-cn-locale.md).
+
 **Related:** AD-021's theme counterpart is implicit — there is no ADR for the theme registry (it predates the decisions log), but `themes/registry.ts` is the direct template. AD-022 (Flexible Layouts over Fixed Widths) covers the layout half of i18n.
 
 ---
@@ -535,6 +541,10 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 ## AD-022: Flexible Layouts over Fixed Widths for Translated Text
 
 **Context:** The UI ships in English and Russian, with Russian text running roughly 20–30% longer than English for the same meaning — compound words, longer affixes, and unabbreviable grammatical forms (e.g. "настройки" vs "settings", "продолжить историю" vs "continue the story"). Any container sized to the English string — a fixed `w-[110px]` dropdown, a `min-w` button, a two-word-per-line segment control — clips, wraps ugly, or overflows in Russian. This is not a translation problem; it is a layout problem that every language addition will surface in a different shape (German compounds, French articles, etc.). Before this decision it was addressed ad hoc, container by container, which meant each new string was a latent layout bug waiting for a non-English locale.
+
+**Note of 2026-12-29:** a third locale changes the premise in one way.
+Simplified Chinese is shorter than English, so a label that fits in Russian fits in it; but Chinese breaks between any two characters, so a sentence in a narrow column wraps where English and Russian do not.
+The verification below is made in `zh-cn` too where a change touches a sentence, not a label.
 
 **Options considered:**
 
@@ -557,7 +567,7 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 
 **Trade-off:** Content-driven sizing can produce minor visual jitter when switching languages (a button that's 110px in English becomes 140px in Russian). This is accepted and preferable to clipping. Where visual stability matters (e.g. a row of equal-width segment controls), size all siblings to the widest via `flex-1` so they grow together, rather than pinning one to a fixed width.
 
-**Verification requirement:** Any change touching UI text containers must be checked at mobile width in both `en` and `ru` before merge — Russian's 20–30% length delta surfaces most reliably in the narrow viewport. Use the Playwright MCP server (`browser_resize` to mobile, then `browser_snapshot`) for this, or `bun run dev:web` with the viewport toggled.
+**Verification requirement:** Any change touching UI text containers must be checked at mobile width in `en` and `ru` before merge — Russian's 20–30% length delta surfaces most reliably in the narrow viewport — and in `zh-cn` too where the change touches a sentence in a narrow column. Use the Playwright MCP server (`browser_resize` to mobile, then `browser_snapshot`) for this, or `bun run dev:web` with the viewport toggled.
 
 **Implementation:** See [Adding a new language — Layout & text length](../guides/adding-a-language.md#layout--text-length). The concrete do/don't examples live there.
 

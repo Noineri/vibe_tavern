@@ -20,9 +20,12 @@ apps/web/src/
 │   ├── i18n.ts                     static imports + RESOURCES — edit to bundle a language
 │   ├── context.tsx                 LocaleProvider + useT() hook
 │   ├── locale-helpers.ts           getT()/getLocale() for non-React contexts
+│   ├── locales.test.ts             parity: every registered locale against English
+│   ├── registry.test.ts            the detection rule
 │   └── locales/
 │       ├── en.json                 flat key → string (copy this, translate every value)
-│       └── ru.json
+│       ├── ru.json
+│       └── zh-cn.json              Simplified Chinese — see zh-cn-locale.md beside this guide
 └── (consumers — no edits needed when adding a language)
     ├── main.tsx                    initializes i18next from the hydrated preference store
     ├── stores/interface-settings-store.ts   saved locale validation + browser fallback
@@ -53,7 +56,8 @@ Copy `apps/web/src/i18n/locales/en.json` to `<id>.json` (e.g. `de.json`) and tra
 The filename **must** match the `id` you register in step 2 and bundle in step 3.
 Leave no untranslated values behind: missing translations fall back to English, and a key absent from both the selected locale and English renders as the key itself.
 
-> **Don't merge partial translations incrementally into `en.json`.** New keys are added to `en.json` first (English is the source), then propagated to every other locale file. If you are adding keys as part of a feature, add them to *all* locale files in the same change — a key present in `en.json` but absent in `ru.json` falls back to English in Russian.
+> **Don't merge partial translations incrementally into `en.json`.** New keys are added to `en.json` first (English is the source), then propagated to every other locale file. If you are adding keys as part of a feature, add them to *all* locale files in the same change — a key present in `en.json` but absent in `ru.json` falls back to English in Russian — and, since the parity test landed with the third locale, turns `apps/web/src/i18n/locales.test.ts` red.
+That test compares every registered locale with English and fails on a missing key, a key English lacks, an empty value, or a lost `{variable}` or `{{user}}`/`{{char}}`; run it per file while you work: `bun run test:file -- apps/web/src/i18n/locales.test.ts`.
 
 ### 2. Register it
 
@@ -198,6 +202,22 @@ These are **legitimate per-locale logic, not registration sites.** They do not n
 
 ---
 
+## A language in another script
+
+The four steps above are all a Latin-script language needs.
+A language that writes in another script brings four things more, and the first of them is Chinese — [The Simplified Chinese locale](./zh-cn-locale.md) is the guide for each as it stands today.
+
+- **Fonts.** The system faces of an operating system are not open and do not travel with the application; the owner's ruling of 2026-12-25 is open fonts, bundled.
+  `apps/web/public/fonts/zh-cn/` holds Noto Sans SC and LXGW WenKai as woff2 slices with `unicode-range`, declared in the generated `apps/web/src/styles/zh-cn-fonts.css`; `styles.css` sets the two families under `html:lang(zh)` alone.
+  The drift test `scripts/zh-cn-fonts.test.ts` holds the coverage and the size limits.
+- **The id's case.** i18next canonicalizes a lower-case region suffix (`zh-cn` to `zh-CN`) and then rejects the id against `supportedLngs` — every key falls back to English, silently.
+  `i18nInitOptions(lng)` in `apps/web/src/i18n/i18n.ts` carries `lowerCaseLng: true`, and `i18n.test.ts` pins the resolution; a locale id with a region suffix depends on that option.
+- **The input method.** While a Chinese, Japanese or Korean input method is composing, a keydown belongs to the method: Enter confirms the candidate, and some engines report the key as `keyCode: 229`.
+  Every text field reads `isTextComposing(event)` (`apps/web/src/lib/is-text-composing.ts`) before it acts on a key — the shared primitives already do, and `apps/web/src/lib/is-text-composing.test.ts` fails on a raw `<input>` or `<textarea>` whose `onKeyDown` compares a key with Enter or Tab without it.
+- **The page's language.** `LocaleProvider` sets `document.documentElement.lang` to the active locale; the `html:lang(zh)` rule above and a screen reader both read it from there.
+
+---
+
 ## Checklist
 
 - [ ] New `apps/web/src/i18n/locales/<id>.json` with **every** key from `en.json` translated (including `_one`/`_other` plural pairs — and the extra `_few`/`_many` forms your language's CLDR rule requires); no English values left behind, no raw keys missing.
@@ -210,5 +230,7 @@ These are **legitimate per-locale logic, not registration sites.** They do not n
 - [ ] `bun run i18n:check` green for the new locale — `extract --ci` reports `✅ No files were updated` and `status` shows the locale at `100%`.
 - [ ] `bun run typecheck` green.
 - [ ] `bun run i18n:types` regenerated the resource types.
+- [ ] `bun run test:file -- apps/web/src/i18n/locales.test.ts` green — the new locale holds every key of `en.json`.
+- [ ] The language follows the rules of its script — for Chinese, the sixteen rules of [its guide](./zh-cn-locale.md#how-the-chinese-is-written).
 - [ ] Verified in `bun run dev`: the new option appears in **both** the desktop Tweaks panel and mobile settings; it persists across reload; selecting it switches the UI text; with the browser language set to match `match[]`, a fresh profile auto-detects it.
 - [ ] Checked at mobile width (375px) in the new locale — no clipping, wrapping, or overflow in the areas the change touches.

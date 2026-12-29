@@ -579,11 +579,22 @@ The original `ProviderModal` has no Co-Author mode flag (the temporary `provider
 
 ## i18n
 
-Multi-language support is **registry-driven** via `i18n/registry.ts` (the `LOCALES` array) — currently `en`, `ru`. `LocaleProvider` (`i18n/context.tsx`) loads the active locale's JSON dynamically; the `useT()` hook returns the translation function. `getT()`/`getLocale()` (`i18n/locale-helpers.ts`) expose the last-known locale to non-React code.
+Multi-language support is **registry-driven** via `i18n/registry.ts` (the `LOCALES` array) — `en`, `ru` and `zh-cn`.
+The three resources are bundled in `i18n/i18n.ts` (`RESOURCES`, static imports) and initialized synchronously, so a switch is an in-memory swap with no flash of raw keys.
+`i18nInitOptions(lng)` carries `lowerCaseLng: true`: without it i18next canonicalizes `zh-cn` to `zh-CN` and serves English for every key.
+`LocaleProvider` (`i18n/context.tsx`) sets `document.documentElement.lang` to the active locale, and the `useT()` hook returns the translation function; `getT()`/`getLocale()` (`i18n/locale-helpers.ts`) expose the last-known locale to non-React code.
 
-Adding a language is a two-step change (JSON + one registry entry) — see [Adding a new language](../guides/adding-a-language.md). The architecture and the pre-React placeholder exception are in [AD-021](./decisions.md#ad-021-locale-registry-over-scattered-type-literals-for-i18n); the layout strategy for translated text is in [AD-022](./decisions.md#ad-022-flexible-layouts-over-fixed-widths-for-translated-text).
+Adding a language is a four-step change — the JSON, one registry entry, the bundled resource and the `i18next-cli` locale list: [Adding a new language](../guides/adding-a-language.md).
+The third locale's own guide — its glossary, fonts, typography and input method — is [The Simplified Chinese locale](../guides/zh-cn-locale.md).
+`apps/web/src/i18n/locales.test.ts` holds every registered locale against English and turns red on a key added to `en.json` alone.
+The architecture and the pre-React placeholder exception are in [AD-021](./decisions.md#ad-021-locale-registry-over-scattered-type-literals-for-i18n); the layout strategy for translated text is in [AD-022](./decisions.md#ad-022-flexible-layouts-over-fixed-widths-for-translated-text).
 
-**Key consideration:** Russian text is 20–30% longer than English. Do **not** fix-width i18n strings (no `w-[…px]`/`w-[…ch]` on translated text); let containers size to content and use `min-w` only for tap targets. Prefer generous horizontal padding (`px-4` over `px-2`) and verify at mobile width. Full guidance in AD-022.
+**Key consideration:** Russian text is 20–30% longer than English, and Chinese is shorter — but it breaks between any two characters, so a sentence in a narrow column wraps where English and Russian do not.
+Do **not** fix-width i18n strings (no `w-[…px]`/`w-[…ch]` on translated text); let containers size to content and use `min-w` only for tap targets.
+Prefer generous horizontal padding (`px-4` over `px-2`) and verify at mobile width. Full guidance in AD-022.
+
+**Fonts:** `apps/web/public/fonts/zh-cn/` holds Noto Sans SC and LXGW WenKai as woff2 slices with `unicode-range`, declared in the generated `styles/zh-cn-fonts.css`; `styles.css` sets `--font-ui` and `--font-body` under `html:lang(zh)` alone, so English and Russian request nothing from that folder.
+**Input:** `isTextComposing(event)` (`lib/is-text-composing.ts`) is the one predicate a text field reads before acting on a key while an input method composes; `lib/is-text-composing.test.ts` sweeps the tree for a field that does not.
 
 ---
 
