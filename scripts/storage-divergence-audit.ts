@@ -37,20 +37,23 @@ import { snapshotData } from "./test-instance.js";
 /** The app's database filename inside a data dir (same constant as test-instance.ts). */
 export const DB_FILE = "vibe-tavern.db";
 
-/** rm -rf with bounded retries: Windows releases bun:sqlite's file handles
- *  ASYNCHRONOUSLY after close() returns (measured ~700–1200ms — see
- *  db-connection.ts closeAllDbs), so the copy's removal right after the audit
- *  can hit EBUSY/EPERM. Same contract as rmWithRetry (db-connection.ts) and
- *  renameWithRetry (file-store.ts): a handful of short backoffs, then give up
- *  loudly instead of grinding. */
+/** rm -rf with bounded retries: `auditStorageDivergence` wraps its read-only
+ *  connection in drizzle, whose cached prepared statements defer bun:sqlite's
+ *  actual file-handle close past `client.close()` until GC finalizes them
+ *  (the same deferred-close mechanism as testing rule R16). An idle retry loop
+ *  alone may never trigger GC within the deadline, so force a collection on
+ *  EBUSY/EPERM/ENOTEMPTY while keeping the bounded deadline for transient
+ *  Windows sharing violations. */
 async function removeDirWithRetry(path: string): Promise<void> {
-	for (let attempt = 0; ; attempt++) {
+	const deadline = Date.now() + 10_000;
+	for (;;) {
 		try {
 			await rm(path, { recursive: true, force: true });
 			return;
 		} catch (err: unknown) {
 			const code = (err as NodeJS.ErrnoException).code;
-			if (attempt >= 6 || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")) throw err;
+			if (Date.now() >= deadline || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")) throw err;
+			Bun.gc(true);
 			await new Promise((done) => setTimeout(done, 250));
 		}
 	}
