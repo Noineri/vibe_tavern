@@ -538,8 +538,8 @@ export function AgentChatPane({
               icon={<Icons.Sparkles className="h-6 w-6 text-t3" />}
               title={t(host.i18n.title)}
               sub={host.i18n.subtitle !== undefined ? t(host.i18n.subtitle) : undefined}
-              cta={host.sessionLifecycle ? <span>{t("agent_new_session")}</span> : undefined}
-              onCta={host.sessionLifecycle ? () => void handleNewSession() : undefined}
+              cta={<span>{t("agent_new_session")}</span>}
+              onCta={() => void handleNewSession()}
             />
           </div>
           {contentAdapter !== undefined && <div className={`shrink-0 border-t border-border [&:has([data-agent-attached-content]:empty)]:hidden ${isMobile

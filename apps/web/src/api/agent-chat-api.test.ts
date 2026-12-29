@@ -21,6 +21,7 @@ let chatApi: typeof import("./agent-chat-api.js");
 let experienceApi: typeof import("./experience-copilot-api.js");
 let scriptApi: typeof import("./script-agent-api.js");
 let getAgentHost: typeof import("../lib/agent-host-registry.js").getAgentHost;
+let RpcError: typeof import("./unwrap.js").RpcError;
 type AgentHostTransport = import("../lib/agent-host-registry.js").AgentHostTransport;
 
 beforeAll(async () => {
@@ -28,6 +29,7 @@ beforeAll(async () => {
 	experienceApi = await import("./experience-copilot-api.js");
 	scriptApi = await import("./script-agent-api.js");
 	({ getAgentHost } = await import("../lib/agent-host-registry.js"));
+	({ RpcError } = await import("./unwrap.js"));
 	// Self-registers all three built-in hosts (module init side effect).
 	await import("../components/build/editors/copilot/experience-agent-host.js");
 	await import("../components/build/editors/script-agent-host.js");
@@ -155,6 +157,28 @@ describe("agent-chat-api — a chat owner calls the chat routes", () => {
 		expect(capturedInit?.method).toBe("DELETE");
 		expect(result.deletedThreadId).toBe("thread-chat-1");
 		expect(result.activeThread?.id).toBe("thread-chat-2");
+	});
+
+	it("deleteAgentChatSession preserves HTTP status and details.reason on RpcError", async () => {
+		if (chatOwner.kind !== "chat") throw new Error("fixture must be a chat owner");
+		respondWith(409, {
+			error: {
+				kind: "Conflict",
+				message: "Stop the active generation in this session before deleting it.",
+				details: { reason: "agent_run_active" },
+			},
+		});
+		let caught: unknown;
+		try {
+			await chatApi.deleteAgentChatSession(
+				chatOwner.chatId, chatOwner.branchId, chatOwner.agentKind, "thread-chat-1",
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(RpcError);
+		expect((caught as InstanceType<typeof RpcError>).status).toBe(409);
+		expect((caught as InstanceType<typeof RpcError>).reason).toBe("agent_run_active");
 	});
 
 	it("deleteSession capability is wired on all built-in AgentShell hosts", () => {

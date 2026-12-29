@@ -68,6 +68,20 @@ export interface AgentSessionDeleteController {
   confirmDelete: () => Promise<void>;
 }
 
+/** Map deletion failures to localized user-facing copy without exposing raw
+ *  English server messages or internal thread IDs. */
+export function formatAgentSessionDeleteError(error: unknown, t: TranslateFn): string {
+  if (error instanceof RpcError) {
+    if (error.status === 404) return t("agent_delete_session_not_found");
+    if (error.status === 409) {
+      if (error.reason === "agent_run_active") return t("agent_delete_session_active_run");
+      if (error.reason === "compaction_in_progress") return t("agent_delete_session_compacting");
+      return t("agent_delete_session_conflict");
+    }
+  }
+  return t("agent_delete_session_error");
+}
+
 /** Drop every client-side ephemeral entry keyed to one deleted thread without
  *  touching sibling threads or owner-scoped data (plans, quotes of siblings). */
 export function clearDeletedAgentThreadState(kind: AgentKind, threadId: string): void {
@@ -146,7 +160,7 @@ export function useAgentSessionDelete({
     const target = pendingRef.current;
     if (!deleteSession || !target || deletingRef.current) return;
     if (target.threadId === threadIdRef.current && isSendingRef.current) {
-      const message = t("agent_delete_session_error");
+      const message = t("agent_delete_session_active_run");
       setPendingDelete((current) => (current && current.threadId === target.threadId ? { ...current, error: message } : current));
       toast.error(message);
       return;
@@ -201,7 +215,7 @@ export function useAgentSessionDelete({
       }
     } catch (error) {
       if (!mountedRef.current) return;
-      const message = error instanceof Error && error.message ? error.message : t("agent_delete_session_error");
+      const message = formatAgentSessionDeleteError(error, t);
       toast.error(message);
       if (error instanceof RpcError && error.status === 404) {
         deletedIdsRef.current.add(target.threadId);

@@ -1,4 +1,5 @@
-import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { toast } from "sonner";
 import type {
   AgentChatSessionDeleteResult,
   AgentThreadEventWire,
@@ -25,10 +26,11 @@ let renderHook: typeof import("@testing-library/react").renderHook;
 let act: typeof import("@testing-library/react").act;
 let useAgentSessionDelete: typeof import("./use-agent-session-delete.js").useAgentSessionDelete;
 let clearDeletedAgentThreadState: typeof import("./use-agent-session-delete.js").clearDeletedAgentThreadState;
+let formatAgentSessionDeleteError: typeof import("./use-agent-session-delete.js").formatAgentSessionDeleteError;
 
 beforeAll(async () => {
   ({ renderHook, act } = await import("@testing-library/react"));
-  ({ useAgentSessionDelete, clearDeletedAgentThreadState } = await import("./use-agent-session-delete.js"));
+  ({ useAgentSessionDelete, clearDeletedAgentThreadState, formatAgentSessionDeleteError } = await import("./use-agent-session-delete.js"));
 });
 
 const KIND = "sidechat-ooc";
@@ -133,13 +135,21 @@ function makeHarness(overrides: Partial<UseAgentSessionDeleteArgs> = {}) {
   };
 }
 
+let toastErrorSpy: ReturnType<typeof spyOn<typeof toast, "error">> | null = null;
+
 beforeEach(() => {
+  toastErrorSpy = spyOn(toast, "error").mockImplementation(() => "");
   useAgentTurnStore.setState({ turnsByThread: {}, feedByThread: {}, todoByThread: {} });
   useAgentLiveStreamStore.setState({ liveByThread: {} });
   useAgentPendingReviewStore.setState({ summariesByThread: {} });
   useAgentReviewOutcomeStore.setState({ outcomesByThread: {}, supersededByThread: {} });
   useAgentReviewRoundStore.setState({ roundsByThread: {} });
   useDirectorSwipeDraftStore.setState({ draftsByThread: {} });
+});
+
+afterEach(() => {
+  toastErrorSpy?.mockRestore();
+  toastErrorSpy = null;
 });
 
 describe("clearDeletedAgentThreadState", () => {
@@ -243,21 +253,64 @@ describe("useAgentSessionDelete", () => {
     expect(h.transport.listMessages).not.toHaveBeenCalled();
   });
 
-  it("retains the modal with the server error on 409/500 for retry, and closes + refreshes on 404", async () => {
+  it("maps 409, 404, and generic failures to localized keys without raw server text or thread IDs", () => {
+    const t = ((key: string) => key) as UseAgentSessionDeleteArgs["t"];
+    expect(formatAgentSessionDeleteError(new RpcError("Stop active generation", 409, undefined, "agent_run_active"), t))
+      .toBe("agent_delete_session_active_run");
+    expect(formatAgentSessionDeleteError(new RpcError("Wait for compaction", 409, undefined, "compaction_in_progress"), t))
+      .toBe("agent_delete_session_compacting");
+    expect(formatAgentSessionDeleteError(new RpcError("English conflict text", 409), t))
+      .toBe("agent_delete_session_conflict");
+    expect(formatAgentSessionDeleteError(new RpcError("Session 'thread-secret-id' was not found.", 404), t))
+      .toBe("agent_delete_session_not_found");
+    expect(formatAgentSessionDeleteError(new RpcError("Internal Server Error", 500), t))
+      .toBe("agent_delete_session_error");
+    expect(formatAgentSessionDeleteError(new Error("Network down"), t))
+      .toBe("agent_delete_session_error");
+  });
+
+  it("retains the modal with localized error on 409/500 for retry, and closes + refreshes with localized toast on 404", async () => {
     const h = makeHarness({ threadId: "t2" });
     (h.transport.deleteSession as ReturnType<typeof mock>)
-      .mockRejectedValueOnce(new RpcError("Stop the active generation first.", 409))
-      .mockRejectedValueOnce(new RpcError("Already deleted.", 404));
+      .mockRejectedValueOnce(new RpcError("Stop the active generation first.", 409, undefined, "agent_run_active"))
+      .mockRejectedValueOnce(new RpcError("Wait for compaction.", 409, undefined, "compaction_in_progress"))
+      .mockRejectedValueOnce(new RpcError("Simulated English conflict.", 409))
+      .mockRejectedValueOnce(new RpcError("Session 't1' was not found for this chat and branch.", 404));
     const { result } = renderHook(() => useAgentSessionDelete(h.args));
 
     act(() => result.current.requestDelete("t1", "Dup"));
     await act(async () => { await result.current.confirmDelete(); });
-    expect(result.current.pendingDelete?.error).toBe("Stop the active generation first.");
+    expect(result.current.pendingDelete?.error).toBe("agent_delete_session_active_run");
+    expect(toastErrorSpy).toHaveBeenLastCalledWith("agent_delete_session_active_run");
+
+    await act(async () => { await result.current.confirmDelete(); });
+    expect(result.current.pendingDelete?.error).toBe("agent_delete_session_compacting");
+    expect(toastErrorSpy).toHaveBeenLastCalledWith("agent_delete_session_compacting");
+
+    await act(async () => { await result.current.confirmDelete(); });
+    expect(result.current.pendingDelete?.error).toBe("agent_delete_session_conflict");
+    expect(toastErrorSpy).toHaveBeenLastCalledWith("agent_delete_session_conflict");
 
     await act(async () => { await result.current.confirmDelete(); });
     expect(result.current.pendingDelete).toBeNull();
+    expect(toastErrorSpy).toHaveBeenLastCalledWith("agent_delete_session_not_found");
     expect(h.deletedIdsRef.current.has("t1")).toBe(true);
     expect(h.fetchSessions).toHaveBeenCalledTimes(1);
     expect(h.loadSession).not.toHaveBeenCalled();
+  });
+
+  it("uses agent_delete_session_active_run if sending starts while the confirm modal is open", async () => {
+    const h = makeHarness({ threadId: "t2", isSending: false });
+    const { result, rerender } = renderHook((props: UseAgentSessionDeleteArgs) => useAgentSessionDelete(props), {
+      initialProps: h.args,
+    });
+
+    act(() => result.current.requestDelete("t2", "Dup"));
+    rerender({ ...h.args, isSending: true });
+    await act(async () => { await result.current.confirmDelete(); });
+
+    expect(result.current.pendingDelete?.error).toBe("agent_delete_session_active_run");
+    expect(toastErrorSpy).toHaveBeenLastCalledWith("agent_delete_session_active_run");
+    expect(h.transport.deleteSession).not.toHaveBeenCalled();
   });
 });

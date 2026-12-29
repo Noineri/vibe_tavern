@@ -149,9 +149,11 @@ let getAgentHost: typeof import("../../../lib/agent-host-registry.js").getAgentH
 
 beforeAll(async () => {
   ({ act, render, fireEvent, waitFor } = await import("@testing-library/react"));
-  // The real experience host registers kind "experience" (same side-effect
-  // pattern as the list tests) — the pane reads its descriptor for i18n keys.
+  // The real experience and script hosts register kinds "experience" and
+  // "script" (same side-effect pattern as the list tests) — the pane reads
+  // their descriptors for i18n keys.
   await import("../../build/editors/copilot/experience-agent-host.js");
+  await import("../../build/editors/script-agent-host.js");
   ({ getAgentHost } = await import("../../../lib/agent-host-registry.js"));
   ({ AgentChatPane } = await import("./AgentChatPane.js"));
 });
@@ -242,7 +244,9 @@ function renderPane(over: {
   ctrl?: AgentController;
   messages?: ExperienceCopilotMessageWire[];
   isMobile?: boolean;
-  kind?: "experience" | typeof SIDECHAT_AGENT_KIND;
+  kind?: "experience" | "script" | typeof SIDECHAT_AGENT_KIND;
+  threadId?: string | null;
+  handleNewSession?: () => Promise<void>;
   providerProfileId?: string;
   model?: string;
   copilotContext?: CopilotContextController;
@@ -252,6 +256,7 @@ function renderPane(over: {
 } = {}) {
   const ctrl = over.ctrl ?? makeCtrl();
   const kind = over.kind ?? "experience";
+  const threadId = over.threadId !== undefined ? over.threadId : THREAD;
   const utils = render(
     <I18nextProvider i18n={makeIsolatedI18n()}>
       <AgentChatPane
@@ -259,20 +264,22 @@ function renderPane(over: {
         isMobile={over.isMobile ?? false}
         host={getAgentHost(kind)}
         hostCtx={{
-          owner: { kind: "chat", chatId: "chat-1", branchId: "b1", agentKind: "sidechat" },
-          threadId: THREAD,
+          owner: kind === SIDECHAT_AGENT_KIND
+            ? { kind: "chat", chatId: "chat-1", branchId: "b1", agentKind: kind }
+            : { kind: "script", scriptId: "script-1" },
+          threadId,
           isSending: false,
           bridge: { session: null, setInputPrefill: () => {} },
         }}
         sessionLoading={false}
         sessionError={null}
-        threadId={THREAD}
+        threadId={threadId}
         loadSession={async () => {}}
         sessions={[]}
         messages={over.messages ?? [message({ id: "u1", role: "user", content: "plan it" })]}
         events={[]}
         handleActivate={async () => {}}
-        handleNewSession={async () => {}}
+        handleNewSession={over.handleNewSession ?? (async () => {})}
         handleRenameSession={async () => {}}
         setSettingsModalOpen={() => {}}
         copilotContext={over.copilotContext ?? COPILOT_CONTEXT}
@@ -908,4 +915,23 @@ describe("AgentChatPane — assistant edit wiring (AP-32)", () => {
     await waitFor(() => expect(ctrl.handleEditAssistant).toHaveBeenCalledTimes(1));
     expect(ctrl.handleEditAssistant).toHaveBeenCalledWith("a1", "fixed answer");
   });
+});
+
+// After deleting the last session, every built-in host lands on threadId=null
+// (experience and script have no host.sessionLifecycle). The empty state must
+// offer the New session action on both desktop and mobile viewports.
+describe("AgentChatPane — empty state new session CTA across built-in hosts", () => {
+  for (const kind of ["experience", "script", SIDECHAT_AGENT_KIND] as const) {
+    for (const isMobile of [false, true]) {
+      it(`renders and triggers New session for ${kind} on ${isMobile ? "mobile" : "desktop"} when threadId is null`, async () => {
+        if (kind === SIDECHAT_AGENT_KIND) await import("../../chat/sidechat/sidechat-host.js");
+        const handleNewSession = mock(async () => {});
+        const view = renderPane({ kind, isMobile, threadId: null, handleNewSession });
+        const cta = view.getByRole("button", { name: "agent_new_session" });
+        expect(cta).toBeDefined();
+        fireEvent.click(cta);
+        await waitFor(() => expect(handleNewSession).toHaveBeenCalledTimes(1));
+      });
+    }
+  }
 });
