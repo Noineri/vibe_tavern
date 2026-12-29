@@ -56,6 +56,7 @@ export function CharacterListSection({
   setCharMenuId,
   onCloseOtherMenus,
   framedWide,
+  onOpenLibrary,
 }: {
   t: TFn;
   characterSortMode: ListSortMode;
@@ -78,6 +79,7 @@ export function CharacterListSection({
   setCharMenuId: (v: string | null) => void;
   onCloseOtherMenus?: () => void;
   framedWide?: boolean;
+  onOpenLibrary?: (trigger: HTMLButtonElement, characterId?: string) => void;
 }) {
   const wideView = useSidebarDisplayStore((state) => state.wideView);
   const density = useSidebarDisplayStore((state) => state.density);
@@ -109,6 +111,7 @@ export function CharacterListSection({
         onImport={onImportCharacter}
         createTooltipKey="sidebar_create_character"
         onCreate={() => useModalStore.getState().setCreateCharacterModalOpen(true)}
+        onOpenLibrary={onOpenLibrary}
         selectedTags={charSelectedTags}
         onSelectedTagsChange={setCharSelectedTags}
         availableTags={charTagPool}
@@ -126,7 +129,7 @@ export function CharacterListSection({
       ) : renderer === "tiles" ? (
         <SidebarCharacterTiles tabs={visibleCharacterTabs} isActive={isCharacterTabActive} onSelect={onSelectCharacter}
           t={t} character={character} setConfirmDestroy={setConfirmDestroy} charMenuId={charMenuId}
-          setCharMenuId={setCharMenuId} onCloseOtherMenus={onCloseOtherMenus} />
+          setCharMenuId={setCharMenuId} onCloseOtherMenus={onCloseOtherMenus} onOpenLibrary={onOpenLibrary} />
       ) : (
         visibleCharacterTabs.map((tab) => {
           const isActive = isCharacterTabActive(tab);

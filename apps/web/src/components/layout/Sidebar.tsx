@@ -33,6 +33,8 @@ import { ScrollArea } from "../shared/scroll-area.js";
 import { ResizableSidePane } from "../shared/resizable-side-pane.js";
 import { SIDEBAR_MIN_WIDTH, SIDEBAR_WIDE_THRESHOLD } from "../../lib/desktop-sidebar-geometry.js";
 import { useDesktopSidebarLayout } from "./rp-sidebar-layout.js";
+import { CharacterLibraryDialog } from "../modals/character-library-dialog.js";
+import type { CharacterTab } from "./app-shell-types.js";
 
 export function Sidebar() {
   const { t, tDynamic } = useT();
@@ -111,6 +113,9 @@ export function Sidebar() {
 
   // --- Local UI state ---
   const [charMenuId, setCharMenuId] = useState<string | null>(null);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryCharacterId, setLibraryCharacterId] = useState<string | null>(null);
+  const libraryTrigger = useRef<HTMLButtonElement | null>(null);
   const [importModal, setImportModal] = useState<"character" | "chat" | null>(null);
   const [charSwitcherOpen, setCharSwitcherOpen] = useState(false);
   const [flyoutCharId, setFlyoutCharId] = useState<string | null>(null);
@@ -129,6 +134,11 @@ export function Sidebar() {
     { key: "prompt-manager", label: t("sidebar_prompt_manager"), onClick: () => useModalStore.getState().setIsPromptManagerOpen(true), icon: <Icons.Terminal /> },
     { key: "persona", label: persona.name, onClick: () => useModalStore.getState().setIsPersonaModalOpen(true), avatar: { src: persona.avatarSrc, fallback: persona.fallback }, expandedSuffix: t("sidebar_your_persona") },
   ];
+
+  const selectCharacter = (tab: CharacterTab) => {
+    useChatStore.getState().setSelectedCharacterId(tab.id);
+    if (tab.chatId) { void chat.handleSwitchChat(tab.chatId); }
+  };
 
   return (
     <SidebarFrame layout={layout} sidebarCollapsed={sidebarCollapsed}>
@@ -231,9 +241,11 @@ export function Sidebar() {
               characterTabs={characterTabs}
               visibleCharacterTabs={visibleCharacterTabs}
               isCharacterTabActive={isCharacterTabActive}
-              onSelectCharacter={(tab) => {
-                useChatStore.getState().setSelectedCharacterId(tab.id);
-                if (tab.chatId) { void chat.handleSwitchChat(tab.chatId); }
+              onSelectCharacter={selectCharacter}
+              onOpenLibrary={(trigger, characterId) => {
+                libraryTrigger.current = trigger;
+                setLibraryCharacterId(characterId ?? null);
+                setLibraryOpen(true);
               }}
               onImportCharacter={() => setImportModal("character")}
               character={character}
@@ -332,6 +344,13 @@ export function Sidebar() {
           </>
         )}
         <SidebarImportModals importModal={importModal} setImportModal={setImportModal} character={character} activeChatId={activeChatId} />
+        <CharacterLibraryDialog open={libraryOpen} touch={false} characters={allCharacters} chats={allChats} initialCharacterId={libraryCharacterId}
+          onClose={() => setLibraryOpen(false)} onSelect={(tab) => { selectCharacter(tab); setLibraryOpen(false); }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const target = libraryTrigger.current?.isConnected ? libraryTrigger.current : document.querySelector<HTMLButtonElement>("[data-library-launcher]");
+            target?.focus();
+          }} />
       </SidebarFrame>
   );
 }

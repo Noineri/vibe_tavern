@@ -27,7 +27,7 @@ import { wireUiSettings } from "../../../test/wire-fixtures.js";
 
 useDomEnv({ failOnNetwork: true });
 
-const { act, fireEvent, render, within } = await import("@testing-library/react");
+const { act, fireEvent, render, waitFor, within } = await import("@testing-library/react");
 
 // ── Doubles ──────────────────────────────────────────────────────────────
 
@@ -543,6 +543,51 @@ it("applies display preferences only to wide sidebar rows and tiles", async () =
     expect(view.container.querySelector('[data-character-select="char-aria"]')?.className).toContain("py-3");
     act(() => useSidebarDisplayStore.setState({ preferredWidth: 300 }));
     expect(view.container.querySelector('[data-character-select="char-aria"]')?.className).not.toContain("py-3");
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
+});
+
+it("opens the library from compact, wide and tile controls without selecting until a card is picked", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 300, wideView: "tiles" });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={300} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    for (const [width, anchor] of [[300, "section"], [430, "section"], [430, "tile"]] as const) {
+      act(() => useSidebarDisplayStore.setState({ preferredWidth: width }));
+      const tile = view.container.querySelector<HTMLElement>('[data-character-id="char-bram"]');
+      const trigger = anchor === "tile" && tile
+        ? within(tile).getByRole("button", { name: "character_library" })
+        : view.container.querySelector<HTMLButtonElement>("[data-library-launcher]")!;
+      trigger.focus();
+      await act(async () => fireEvent.click(trigger));
+      expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+      expect(CHAT_STUB.handleSwitchChat).not.toHaveBeenCalled();
+      const dialog = within(document.body).getByRole("dialog", { name: "character_library" });
+      if (anchor === "tile") expect(document.activeElement?.getAttribute("aria-label")).toBe("Bram");
+      await act(async () => fireEvent.keyDown(dialog, { key: "Escape" }));
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+    }
+    await act(async () => fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-library-launcher]")!));
+    const dialog = within(document.body).getByRole("dialog", { name: "character_library" });
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Bram" })));
+    expect(useChatStore.getState().selectedCharacterId).toBe(BRAM);
+    expect(CHAT_STUB.handleSwitchChat).toHaveBeenCalledWith("chat-b1");
+    await waitFor(() => expect(document.activeElement).toBe(view.container.querySelector("[data-library-launcher]")));
+    CHAT_STUB.handleSwitchChat.mockClear();
+    const tile = view.container.querySelector<HTMLElement>('[data-character-id="char-bram"]')!;
+    await act(async () => fireEvent.click(within(tile).getByRole("button", { name: "character_library" })));
+    act(() => useSidebarDisplayStore.setState({ wideView: "list" }));
+    await act(async () => fireEvent.keyDown(within(document.body).getByRole("dialog", { name: "character_library" }), { key: "Escape" }));
+    await waitFor(() => expect(document.activeElement).toBe(view.container.querySelector("[data-library-launcher]")));
+    await act(async () => fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-library-launcher]")!));
+    await act(async () => fireEvent.click(within(within(document.body).getByRole("dialog", { name: "character_library" })).getByRole("button", { name: "Cora" })));
+    expect(useChatStore.getState().selectedCharacterId).toBe(CORA);
+    expect(CHAT_STUB.handleSwitchChat).not.toHaveBeenCalled();
   } finally {
     view.unmount();
     useSidebarDisplayStore.setState(original, true);
