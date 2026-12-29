@@ -40,13 +40,10 @@ import {
 } from "../domain/providers/provider-fetch-factory.js";
 import { createProxyService } from "../domain/providers/proxy-service.js";
 import { QuotaService } from "../domain/quota/quota-service.js";
-import { createQuotaFeature } from "../domain/quota/quota-feature.js";
-import { createAgentRunEventsFeature } from "../domain/agent/agent-run-events-feature.js";
+import { registerNotificationFeatures } from "./notification-features-wiring.js";
 import { RuntimeApiAdapter } from "../api/adapters/runtime-api-adapter.js";
 import { createProviderOAuthAdapter } from "../api/adapters/provider-oauth-adapter.js";
 import { readSiwcHeadlessPort, startSiwcHeadlessRuntime } from "../domain/providers/siwc/helper-headless-runtime.js";
-import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
-import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
 import { createAiAssistantFeature } from "../domain/ai-assistant/ai-assistant-feature.js";
 import { createRuntimeStore, resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
@@ -384,7 +381,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 
 	// Feature registry — features subscribe to events and mount routes
 	const features = new FeatureRegistry();
-	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
+	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader, service: chatSummaryService }));
 	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers,
 		cacheObservations: stores.openRouterCache, warm: openRouterWarm, resolveActive: providerProfileService.resolveActiveProviderProfile }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
@@ -476,15 +473,6 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	});
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
-	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });
-	features.register(agentRunEventsFeature);
-	addRuntimeTeardown(() => agentRunEventsFeature.deactivate());
-	const modelOracleFeature = createModelOracleFeature({
-		api: new ModelOracleAdapter(modelOracle), heartbeatMs: MODEL_ORACLE_HEARTBEAT_MS,
-	});
-	features.register(modelOracleFeature);
-	addRuntimeTeardown(() => modelOracleFeature.deactivate());
-
 	// Provider quota poller — automatic, per-profile, no manual refresh surface.
 	// Started after the feature registry so its events have subscribers.
 	const quotaService = new QuotaService({
@@ -492,12 +480,20 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		profiles: providerProfileService,
 		events,
 	});
-	features.register(createQuotaFeature({
+	registerNotificationFeatures({
+		features,
+		addTeardown: addRuntimeTeardown,
+		chats: stores.chats,
+		chatSummaryService,
+		agentRuns: runtime.experienceCopilot.agentRuns,
+		modelOracle,
 		quota: stores.quota,
 		profiles: providerProfileService,
 		quotaService,
 		openRouterRequests,
-	}));
+		mobileAccessToken: () => mobileAccessService.getToken(),
+		heartbeatMs: MODEL_ORACLE_HEARTBEAT_MS,
+	});
 
 	const app = await createApp({
 		runtime,

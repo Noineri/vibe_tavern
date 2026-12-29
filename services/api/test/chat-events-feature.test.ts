@@ -83,6 +83,28 @@ describe("chat-events feature (SSE) — SPC-7a", () => {
     await cleanup();
   });
 
+  test("subscribing before ready preserves an event emitted during the handshake", async () => {
+    const events = new EventBus();
+    const features = new FeatureRegistry();
+    features.register(createChatEventsFeature());
+    const app = await createApp({
+      runtime: {} as RuntimeApi,
+      configureFeatures: (router) => features.activateAll({ events, router }),
+    });
+    const response = await app.request("/api/chats/chat-1/events");
+    expect(events.listenerCount("chat.notification")).toBe(1);
+    events.emit("chat.notification", { chatId: "chat-1", kind: "summary.started", source: "manual", attemptId: "a-1", seq: 1 });
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("summary.started")) {
+      text += decoder.decode((await reader.read()).value, { stream: true });
+    }
+    expect(text.indexOf("event: ready")).toBeLessThan(text.indexOf("event: summary.started"));
+    await reader.cancel().catch(() => {});
+    features.deactivateAll();
+  });
+
   test("does not forward notifications targeted at a different chat", async () => {
     const { events, decode, cleanup } = await mountChannel("chat-1");
 
