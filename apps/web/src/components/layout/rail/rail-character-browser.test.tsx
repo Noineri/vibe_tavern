@@ -840,3 +840,31 @@ describe("chat_count plural keys", () => {
 		expect(ru.rail_no_chats.length).toBeGreaterThan(0);
 	});
 });
+
+
+describe("Rail character library", () => {
+	it("keeps the drawer filters while dismissing the nested sheet and drills into a character without chats", () => {
+		const view = openRailOnList({ activeChatId: null });
+		fireEvent.change(searchBox(view), { target: { value: "Aria" } });
+		const launcher = view.getByRole("button", { name: "character_library" });
+		fireEvent.click(launcher);
+		expect(drawerIsOpen(view)).toBe(true);
+		const sheet = view.baseElement.querySelector<HTMLElement>('[data-sheet-appearance="sheet"]');
+		if (!sheet) throw new Error("library sheet is not mounted");
+		expect(sheet.querySelector('button[aria-label="Cora"]')).not.toBeNull();
+		fireEvent.keyDown(document, { key: "Escape" });
+		expect(sheet.hasAttribute("data-open")).toBe(false);
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(searchBox(view).value).toBe("Aria");
+		fireEvent.click(launcher);
+		const card = view.baseElement.querySelector<HTMLButtonElement>('[data-sheet-appearance="sheet"] button[aria-label="Cora"]');
+		if (!card) throw new Error("Cora card is not mounted");
+		fireEvent.click(card);
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(screenTitle(view)).toBe("Cora");
+		expect(useChatStore.getState().selectedCharacterId).toBe(CORA);
+		expect(switchChatSpy).not.toHaveBeenCalled();
+		fireEvent.click(backButton(view));
+		expect(searchBox(view).value).toBe("Aria");
+	});
+});

@@ -48,6 +48,8 @@ import { formatRelativeTime, summarizeCharacterChats, summarizeChatsByCharacter,
 import type { CharacterTab } from "../app-shell-types.js";
 import { CharacterChatsPanel } from "./character-chats-panel.js";
 import type { BranchActionsController } from "./character-chats-branches.js";
+import { CharacterLibraryDialog } from "../../modals/character-library-dialog.js";
+import type { CharacterLibraryPanelProps } from "../character-library-panel.js";
 import { CharacterActivityBadge } from "../sections/character-activity-badge.js";
 
 /** The slice of a character the browser reads — a list entry or a tab both fit. */
@@ -80,6 +82,8 @@ export interface RailCharacterBrowserProps {
 	branches: readonly ChatBranch[];
 	activeBranchId: ChatBranchId | null;
 	filters: RailCharacterFilters;
+	/** Available only in the RP rail; Co-Author keeps its existing browser. */
+	libraryCharacters?: CharacterLibraryPanelProps["characters"];
 	/** The hamburger — closes the drawer. */
 	onClose: () => void;
 	onCreateCharacter: () => void;
@@ -108,6 +112,7 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 	// render, so the first painted frame is already the right screen).
 	const [screenCharacterId, setScreenCharacterId] = useState<string | null>(open ? activeCharacterId : null);
 	const [wasOpen, setWasOpen] = useState(open);
+	const [libraryOpen, setLibraryOpen] = useState(false);
 	if (open !== wasOpen) {
 		setWasOpen(open);
 		if (open) setScreenCharacterId(activeCharacterId);
@@ -116,17 +121,32 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 	// A character that vanished (deleted from its own ⋮ menu) falls back to screen 1.
 	const screenCharacter = screenCharacterId ? props.characters.find((c) => c.id === screenCharacterId) ?? null : null;
 
-	if (screenCharacter) {
-		return <CharacterScreen key={screenCharacter.id} {...props} screenCharacter={screenCharacter} onBack={() => setScreenCharacterId(null)} />;
-	}
+	const openCharacter = (characterId: string) => {
+		useChatStore.getState().setSelectedCharacterId(characterId);
+		setScreenCharacterId(characterId);
+	};
+
 	return (
-		<CharactersScreen
-			{...props}
-			onOpenCharacter={(id) => {
-				useChatStore.getState().setSelectedCharacterId(id);
-				setScreenCharacterId(id);
-			}}
-		/>
+		<>
+			{screenCharacter ? (
+				<CharacterScreen key={screenCharacter.id} {...props} screenCharacter={screenCharacter} onBack={() => setScreenCharacterId(null)} />
+			) : (
+				<CharactersScreen {...props} onOpenCharacter={openCharacter} onOpenLibrary={() => setLibraryOpen(true)} />
+			)}
+			{props.libraryCharacters && (
+				<CharacterLibraryDialog
+					open={open && libraryOpen}
+					touch
+					characters={props.libraryCharacters}
+					chats={props.chats}
+					onClose={() => setLibraryOpen(false)}
+					onSelect={(character) => {
+						setLibraryOpen(false);
+						openCharacter(character.id);
+					}}
+				/>
+			)}
+		</>
 	);
 }
 
@@ -134,11 +154,12 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 
 interface CharactersScreenProps extends RailCharacterBrowserProps {
 	onOpenCharacter: (characterId: string) => void;
+	onOpenLibrary: () => void;
 }
 
 function CharactersScreen({
 	visibleCharacters, chats, selectedCharacterId, filters,
-	onClose, onCreateCharacter, onImportCharacter, onOpenCharacter,
+	onClose, onCreateCharacter, onImportCharacter, onOpenCharacter, libraryCharacters, onOpenLibrary,
 }: CharactersScreenProps) {
 	const { t } = useT();
 	const characterSortMode = useNavigationStore((s) => s.characterSortMode);
@@ -193,6 +214,14 @@ function CharactersScreen({
 					)}
 				</div>
 			</div>
+
+			{libraryCharacters && (
+				<div className="flex shrink-0 flex-wrap px-3 pb-2">
+					<button type="button" onClick={onOpenLibrary} className="min-h-[44px] max-w-full cursor-pointer rounded-md border border-border bg-s2 px-3 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] text-t2 active:bg-s3">
+						{t("character_library")}
+					</button>
+				</div>
+			)}
 
 			<div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
 				{visibleCharacters.length === 0 && (
