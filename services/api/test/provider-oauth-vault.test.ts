@@ -25,10 +25,19 @@ async function windowsAcl(path: string, script: string) {
   if (!systemRoot) throw new Error("Windows test requires its native PowerShell");
   const child = Bun.spawn({
     cmd: [join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`],
-    env: { ...process.env, VT_VAULT_TEST_PATH: path }, stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true,
+    // An inherited PowerShell 7 module path can break Get-Acl in Windows PowerShell 5.1.
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot, VT_VAULT_TEST_PATH: path },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    windowsHide: true,
   });
-  const [body, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  expect(code).toBe(0);
+  const [body, diagnostic, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect(code, diagnostic.trim()).toBe(0);
   return body.trim();
 }
 
