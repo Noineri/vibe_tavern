@@ -338,6 +338,21 @@ function AgentShellSession({
     }
   }, [transport]);
 
+  // The active + archived list loads alongside the active session and refreshes
+  // after switches and creation. Newer reads supersede older snapshots, including
+  // the mount read started before an automatic session creation finishes.
+  const sessionListSequence = useRef(0);
+  const fetchSessions = useCallback(async () => {
+    const sequence = ++sessionListSequence.current;
+    try {
+      const list = await transport.listSessions(ownerRef.current);
+      if (sequence !== sessionListSequence.current) return;
+      setSessions(list.filter((session) => !deletedIdsRef.current.has(session.id)));
+    } catch {
+      // Best-effort: retain the last-known list on a transient failure.
+    }
+  }, [ownerKey, transport]);
+
   // ── Session load (mount + retry) ─────────────────────────────────────────
   const loadSession = useCallback(async () => {
     const current = beginSessionOperation();
@@ -364,6 +379,10 @@ function AgentShellSession({
         }
         const thread = await transport.startSession(ownerRef.current);
         if (!current(thread.id)) return;
+        // Publish the POST result immediately, even if the list refresh fails;
+        // a newer list request also invalidates the pre-creation snapshot.
+        setSessions((sessions) => [thread, ...sessions.filter((session) => session.id !== thread.id)]);
+        void fetchSessions();
         setThreadId(thread.id);
         setContextLinks(thread.contextLinks ?? []); // CX-6: a fresh thread has no pins
         setThreadTodo(thread.todo); // TAG-8 (restored PM-7): a fresh thread has no checklist
@@ -375,20 +394,7 @@ function AgentShellSession({
     } finally {
       if (current()) setSessionLoading(false);
     }
-  }, [ownerKey, transport, fetchEvents, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
-
-  // Session list (active + archived) for the switcher. Fetched in parallel with
-  // `loadSession` on mount, then refetched after every switch/new so the active
-  // indicator and archived set stay current.
-  const fetchSessions = useCallback(async () => {
-    try {
-      const list = await transport.listSessions(ownerRef.current);
-      setSessions(list.filter((session) => !deletedIdsRef.current.has(session.id)));
-    } catch {
-      // Best-effort session-list fetch — a transient list failure leaves the
-      // switcher with its last-known sessions rather than surfacing an error.
-    }
-  }, [ownerKey, transport]);
+  }, [ownerKey, transport, fetchEvents, fetchSessions, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
 
   // Hosts hydrate durable reviews once this load resolves their thread id;
   // their async preparation barrier also protects a send before that read ends.

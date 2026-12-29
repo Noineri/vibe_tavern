@@ -89,6 +89,7 @@ mock.module("./AgentSettingsModal.js", () => ({
 installRadixPopoverSeam();
 
 let render: typeof import("@testing-library/react").render;
+let act: typeof import("@testing-library/react").act;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
 let AgentShell: typeof import("./AgentShell.js").AgentShell;
@@ -285,7 +286,7 @@ beforeAll(async () => {
 	// The typed test-fetch seam wraps the mock router (call tracking stays on
 	// the original variable; only the install is wrapped).
 	globalThis.fetch = testFetch(fetchRouter);
-	({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+	({ render, act, fireEvent, waitFor } = await import("@testing-library/react"));
 	({ AgentShell } = await import("./AgentShell.js"));
 	({ registerAgentHost, scriptOwnerId } = await import("../../../lib/agent-host-registry.js"));
 	const experienceApi = await import("../../../api/experience-copilot-api.js");
@@ -337,6 +338,59 @@ afterAll(() => {
 	useCopilotProfileStore.setState({ profiles: [], isLoading: false, hasLoaded: false, kind: "experience" });
 	for (const unsub of unsubs) unsub();
 	unsubs = [];
+});
+
+describe("AgentShell first session picker", () => {
+	for (const order of ["empty-before", "containing-before", "empty-after", "stale-after-delete"] as const) {
+		it(`keeps the first session actionable with list order ${order}`, async () => {
+			let resolveStart!: (thread: ExperienceCopilotThreadWire) => void;
+			let resolveList!: (threads: ExperienceCopilotThreadWire[]) => void;
+			const start = new Promise<ExperienceCopilotThreadWire>((resolve) => { resolveStart = resolve; });
+			const initialList = new Promise<ExperienceCopilotThreadWire[]>((resolve) => { resolveList = resolve; });
+			let stored: ExperienceCopilotThreadWire | null = THREAD;
+			const startSession = mock(() => start);
+			let listCalls = 0;
+			const renameSession = mock(async (_id: string, title: string) => { stored = { ...THREAD, title }; return stored; });
+			const deleteSession = mock(async (_owner: unknown, id: string) => {
+				stored = null;
+				return { deletedThreadId: id, wasActive: true, activeThread: null, sessions: [] };
+			});
+			const base = descriptor(`first-session-${order}`, false);
+			unsubs.push(registerAgentHost({ ...base, transport: {
+				...base.transport,
+				getActiveThread: async () => null,
+				startSession,
+				listSessions: async () => ++listCalls === 1 ? initialList : stored ? [stored] : [],
+				renameSession,
+				deleteSession,
+			} }));
+			const view = render(withIsolatedI18n(<AgentShell kind={base.kind} owner={{ kind: "script", scriptId: "first-session" }} isMobile={false} />));
+			await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
+			if (order === "empty-before" || order === "containing-before") {
+				await act(async () => { resolveList(order === "empty-before" ? [] : [THREAD]); await initialList; });
+			}
+			await act(async () => { resolveStart(THREAD); await start; });
+			await waitFor(() => expect(view.getAllByTestId(`copilot-session-${THREAD.id}`)).toHaveLength(1));
+			if (order === "empty-after") await act(async () => { resolveList([]); await initialList; });
+			expect(view.getAllByTestId(`copilot-session-${THREAD.id}`)).toHaveLength(1);
+			expect(view.getByTestId(`copilot-session-${THREAD.id}`).getAttribute("data-active")).toBe("true");
+			fireEvent.click(view.getByTestId(`copilot-session-rename-${THREAD.id}`));
+			const input = view.getByTestId(`copilot-session-${THREAD.id}`).querySelector("input")!;
+			fireEvent.change(input, { target: { value: "Renamed first" } });
+			fireEvent.keyDown(input, { key: "Enter" });
+			await waitFor(() => expect(renameSession).toHaveBeenCalledWith(THREAD.id, "Renamed first"));
+			await waitFor(() => expect(view.getByTestId(`copilot-session-${THREAD.id}`).textContent).toContain("Renamed first"));
+			fireEvent.click(view.getByTestId(`copilot-session-delete-${THREAD.id}`));
+			fireEvent.click(view.getByRole("button", { name: "delete" }));
+			await waitFor(() => expect(deleteSession).toHaveBeenCalledTimes(1));
+			await waitFor(() => expect(view.queryByTestId(`copilot-session-${THREAD.id}`)).toBeNull());
+			if (order === "stale-after-delete") {
+				await act(async () => { resolveList([THREAD]); await initialList; });
+				expect(view.queryByTestId(`copilot-session-${THREAD.id}`)).toBeNull();
+			}
+			expect(startSession).toHaveBeenCalledTimes(1);
+		});
+	}
 });
 
 describe("AgentShell plan section from the host (SC-0i)", () => {
