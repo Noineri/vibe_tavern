@@ -284,6 +284,20 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
   });
 }
 
+function toLegacyChatEventPayload(notification: ChatNotification): Record<string, unknown> {
+  if (
+    notification.kind === "summary.started"
+    || notification.kind === "summary.generated"
+    || notification.kind === "summary.failed"
+    || notification.kind === "summary.cancelled"
+  ) {
+    const { chatId: _chatId, kind: _kind, attemptId: _attemptId, seq: _seq, source, ...rest } = notification;
+    return source === "manual" ? { ...rest, source } : rest;
+  }
+  const { chatId: _chatId, kind: _kind, ...rest } = notification;
+  return rest;
+}
+
 export function createChatEventsFeature(deps?: ChatEventsFeatureDeps): FeatureModule {
   return {
     id: "chat-events",
@@ -313,9 +327,11 @@ export function createChatEventsFeature(deps?: ChatEventsFeatureDeps): FeatureMo
             "chat.notification",
             (n: ChatNotification) => {
               if (controller.signal.aborted || n.chatId !== chatId) return;
-              const { chatId: _chatId, kind, ...rest } = n;
+              // Preserve legacy per-chat wire payloads: strip routing/recovery metadata
+              // (`chatId`, `attemptId`, `seq`, and `source: "auto"`) on the old route.
+              const legacyPayload = toLegacyChatEventPayload(n);
               void stream
-                .writeSSE({ event: kind, data: JSON.stringify(rest) })
+                .writeSSE({ event: n.kind, data: JSON.stringify(legacyPayload) })
                 .catch((err: unknown) => {
                   logSendDebug("chat.events.write.error", {
                     chatId,

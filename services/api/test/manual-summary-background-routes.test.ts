@@ -83,6 +83,15 @@ async function setup(execute: Execute = async () => result()) {
   return { stores, runtime, chat, events, notifications, service, adapter, app, input, path, start, createChat, dataRoot };
 }
 
+type SummaryNotification = Extract<ChatNotification, { kind: "summary.started" | "summary.generated" | "summary.failed" | "summary.cancelled" }>;
+function asSummary(event: ChatNotification | undefined): SummaryNotification {
+  if (!event || (event.kind !== "summary.started" && event.kind !== "summary.generated" && event.kind !== "summary.failed" && event.kind !== "summary.cancelled")) {
+    throw new Error(`Expected summary notification, got ${event?.kind ?? "undefined"}`);
+  }
+  return event;
+}
+type GeneratedSummaryResponse = { attemptId: string; summary: string; chatSummary: { id: string; label: string }; snapshot: { summaries: unknown[] } };
+
 describe("manual summary routes", () => {
   test("estimates an explicit owned branch without starting a run or saving memory", async () => {
     const h = await setup(async () => { throw new Error("Preflight must not execute a provider"); });
@@ -124,12 +133,14 @@ describe("manual summary routes", () => {
     const response = await h.start();
     expect(response.status).toBe(200);
     const body = await response.json();
-    expect(Object.keys(body).sort()).toEqual(["chatSummary", "snapshot", "summary"]);
+    expect(Object.keys(body).sort()).toEqual(["attemptId", "chatSummary", "snapshot", "summary"]);
+    expect(typeof body.attemptId).toBe("string");
     expect(body.summary).toBe("Saved memory.");
     expect(body.chatSummary).toMatchObject({ label: "Manual memory", summarizedFrom: 1, summarizedTo: 2, source: "manual", content: "Saved memory.\n" });
     expect(body.snapshot.summaries).toHaveLength(1);
     expect((await h.stores.chatSummaries.getById(body.chatSummary.id))?.content).toBe(body.chatSummary.content);
     expect(h.notifications.map(({ kind }) => kind)).toEqual(["summary.started", "summary.generated"]);
+    expect(h.notifications.map((event) => asSummary(event).attemptId)).toEqual([body.attemptId, body.attemptId]);
   });
 
   test("the legacy summary route still forwards its request signal and uses its old response", async () => {
@@ -163,10 +174,14 @@ describe("manual summary routes", () => {
     expect(saved).toHaveLength(1);
     expect(saved[0]?.content).toBe("Saved memory.\n");
     expect(h.notifications).toEqual([
-      { chatId: h.chat.id, kind: "summary.started", source: "manual" },
-      { chatId: h.chat.id, kind: "summary.generated", source: "manual", summaryId: saved[0]!.id, label: "Manual memory" },
+      { chatId: h.chat.id, kind: "summary.started", source: "manual", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: h.chat.id, kind: "summary.generated", source: "manual", attemptId: expect.any(String), seq: expect.any(Number), summaryId: saved[0]!.id, label: "Manual memory" },
     ]);
-    expect((await pending).status).toBe(200);
+    const pendingRes = await pending;
+    expect(pendingRes.status).toBe(200);
+    const body = await pendingRes.json() as GeneratedSummaryResponse;
+    expect(body.attemptId).toBe(asSummary(h.notifications[0]).attemptId);
+    expect(asSummary(h.notifications[1]).attemptId).toBe(body.attemptId);
     expect(await (await h.app.request(h.path)).json()).toBeNull();
   });
 
@@ -304,29 +319,73 @@ describe("manual summary routes", () => {
     const automatic = await h.stores.chatSummaries.listByChatBranch(h.chat.id, h.chat.activeBranchId);
     expect(automatic).toHaveLength(1);
     expect(h.notifications.filter((event) => event.source !== "manual")).toEqual([
-      { chatId: h.chat.id, kind: "summary.started" },
-      { chatId: h.chat.id, kind: "summary.generated", summaryId: automatic[0]!.id, label: automatic[0]!.label },
+      { chatId: h.chat.id, kind: "summary.started", source: "auto", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: h.chat.id, kind: "summary.generated", source: "auto", attemptId: expect.any(String), seq: expect.any(Number), summaryId: automatic[0]!.id, label: automatic[0]!.label },
     ]);
+    const autoAttemptId = asSummary(h.notifications.find((event) => "source" in event && event.source === "auto")).attemptId;
+    const manualAttemptId = asSummary(h.notifications.find((event) => "source" in event && event.source === "manual")).attemptId;
+    expect(autoAttemptId).toBeTruthy();
+    expect(manualAttemptId).toBeTruthy();
+    expect(autoAttemptId).not.toBe(manualAttemptId);
     manual.release.resolve(result());
-    expect((await pending).status).toBe(200);
+    const manualRes = await pending;
+    expect(manualRes.status).toBe(200);
+    const manualBody = await manualRes.json() as GeneratedSummaryResponse;
+    expect(manualBody.attemptId).toBe(manualAttemptId);
     expect(await h.stores.chatSummaries.listByChatBranch(h.chat.id, h.chat.activeBranchId)).toHaveLength(2);
   });
 
-  test("characterization: in-flight auto summaries are invisible to GET and notifications lack attempt identity", async () => {
-    const auto = gate();
-    const h = await setup(auto.execute);
+  test("scoped active summary snapshot correlates concurrent manual/auto runs, retries, and watermark ordering", async () => {
+    const manual1 = gate();
+    const auto1 = gate();
+    const manual2 = gate();
+    let call = 0;
+    const h = await setup((input) => (++call === 1 ? manual1 : call === 2 ? auto1 : manual2).execute(input));
+    const other = await h.createChat("Unrelated chat");
     await h.stores.chats.updateMemorySettings(h.chat.id, {
       autoSummaryConfig: { ...h.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: false, providerProfileId: "profile" },
     });
+
+    const pendingManual1 = h.start();
+    await manual1.entered.promise;
+    const runState = manualSummaryRunStateSchema.parse(await (await h.app.request(h.path)).json());
     const pendingAuto = h.service.triggerAutoSummary(h.chat.id);
-    await auto.entered.promise;
-    // Current defect before step 2: the manual run status route cannot observe an auto summary,
-    // and summary lifecycle events carry no attemptId to correlate start/terminal/POST responses.
-    expect(await (await h.app.request(h.path)).json()).toBeNull();
-    expect(h.notifications).toEqual([{ chatId: h.chat.id, kind: "summary.started" }]);
-    auto.release.resolve(result("Auto memory."));
+    await auto1.entered.promise;
+
+    const snapDuring = h.service.getActiveSummarySnapshot([h.chat.id]);
+    expect(snapDuring.active).toHaveLength(2);
+    expect(snapDuring.active.map((a) => a.source).sort()).toEqual(["auto", "manual"]);
+    expect(h.service.getActiveSummarySnapshot([other.id]).active).toEqual([]);
+    const manualAttempt1 = snapDuring.active.find((a) => a.source === "manual")!.attemptId;
+    const autoAttempt1 = snapDuring.active.find((a) => a.source === "auto")!.attemptId;
+    expect(runState?.attemptId).toBe(manualAttempt1);
+    expect(manualAttempt1).not.toBe(autoAttempt1);
+
+    // Events emitted after the snapshot carry strictly higher seq than its watermark,
+    // so applying newer events on top of the snapshot never loses them.
+    auto1.release.resolve(result("Auto memory."));
     await pendingAuto;
-    expect(h.notifications[1]).not.toHaveProperty("attemptId");
+    const snapAfterAuto = h.service.getActiveSummarySnapshot([h.chat.id]);
+    expect(snapAfterAuto.watermark).toBeGreaterThan(snapDuring.watermark);
+    expect(snapAfterAuto.active.map((a) => a.attemptId)).toEqual([manualAttempt1]);
+    const autoTerminal = asSummary(h.notifications.find((n) => n.kind === "summary.generated" && n.attemptId === autoAttempt1));
+    expect(autoTerminal.seq!).toBeGreaterThan(snapDuring.watermark);
+
+    manual1.release.resolve(result("Manual 1."));
+    const body1 = await (await pendingManual1).json() as GeneratedSummaryResponse;
+    expect(body1.attemptId).toBe(manualAttempt1);
+
+    // Regenerating / retrying creates a distinct attemptId even for the same target summaryId.
+    const pendingManual2 = h.start(undefined, { ...h.input, targetSummaryId: body1.chatSummary.id });
+    await manual2.entered.promise;
+    const snapRetry = h.service.getActiveSummarySnapshot([h.chat.id]);
+    expect(snapRetry.active).toHaveLength(1);
+    expect(snapRetry.active[0]?.attemptId).not.toBe(manualAttempt1);
+    manual2.release.resolve(result("Manual 2."));
+    const body2 = await (await pendingManual2).json() as GeneratedSummaryResponse;
+    expect(body2.chatSummary.id).toBe(body1.chatSummary.id);
+    expect(body2.attemptId).not.toBe(manualAttempt1);
+    expect(h.service.getActiveSummarySnapshot([h.chat.id]).active).toEqual([]);
   });
 
   test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {

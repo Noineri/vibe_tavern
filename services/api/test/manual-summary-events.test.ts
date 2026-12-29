@@ -55,6 +55,14 @@ async function setup(execute: Execute = async () => result()) {
   return { service, stores, chat, input, notifications };
 }
 
+type SummaryNotification = Extract<ChatNotification, { kind: "summary.started" | "summary.generated" | "summary.failed" | "summary.cancelled" }>;
+function asSummary(event: ChatNotification | undefined): SummaryNotification {
+  if (!event || (event.kind !== "summary.started" && event.kind !== "summary.generated" && event.kind !== "summary.failed" && event.kind !== "summary.cancelled")) {
+    throw new Error(`Expected summary notification, got ${event?.kind ?? "undefined"}`);
+  }
+  return event;
+}
+
 describe("manual ranged summary notifications", () => {
   test("started precedes the model call; generated identifies the saved summary", async () => {
     const entered = deferred<void>();
@@ -65,11 +73,14 @@ describe("manual ranged summary notifications", () => {
     const notificationsBeforeResult = [...env.notifications];
     provider.resolve(result());
     const generated = await pending;
-    expect(notificationsBeforeResult).toEqual([{ chatId: env.chat.id, kind: "summary.started", source: "manual" }]);
-    expect(env.notifications).toEqual([
-      { chatId: env.chat.id, kind: "summary.started", source: "manual" },
-      { chatId: env.chat.id, kind: "summary.generated", source: "manual", summaryId: generated.chatSummary.id, label: "Manual memory" },
+    expect(notificationsBeforeResult).toEqual([
+      { chatId: env.chat.id, kind: "summary.started", source: "manual", attemptId: generated.attemptId, seq: expect.any(Number) },
     ]);
+    expect(env.notifications).toEqual([
+      { chatId: env.chat.id, kind: "summary.started", source: "manual", attemptId: generated.attemptId, seq: expect.any(Number) },
+      { chatId: env.chat.id, kind: "summary.generated", source: "manual", attemptId: generated.attemptId, seq: expect.any(Number), summaryId: generated.chatSummary.id, label: "Manual memory" },
+    ]);
+    expect(asSummary(env.notifications[1]).seq).toBeGreaterThan(asSummary(env.notifications[0]).seq ?? 0);
     expect((await env.stores.chatSummaries.getById(generated.chatSummary.id))?.content).toBe("Memory summary.\n");
     expect(generated.summary).toBe("Memory summary.");
     expect(generated.snapshot.summaries).toHaveLength(1);
@@ -80,9 +91,10 @@ describe("manual ranged summary notifications", () => {
     const env = await setup(async () => { throw error; });
     await expect(env.service.generateChatSummary(env.input)).rejects.toBe(error);
     expect(env.notifications).toEqual([
-      { chatId: env.chat.id, kind: "summary.started", source: "manual" },
-      { chatId: env.chat.id, kind: "summary.failed", source: "manual" },
+      { chatId: env.chat.id, kind: "summary.started", source: "manual", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: env.chat.id, kind: "summary.failed", source: "manual", attemptId: expect.any(String), seq: expect.any(Number) },
     ]);
+    expect(asSummary(env.notifications[0]).attemptId).toBe(asSummary(env.notifications[1]).attemptId);
     expect(await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId)).toEqual([]);
   });
 
@@ -98,9 +110,10 @@ describe("manual ranged summary notifications", () => {
     controller.abort();
     await expect(pending).rejects.toHaveProperty("name", "AbortError");
     expect(env.notifications).toEqual([
-      { chatId: env.chat.id, kind: "summary.started", source: "manual" },
-      { chatId: env.chat.id, kind: "summary.cancelled", source: "manual" },
+      { chatId: env.chat.id, kind: "summary.started", source: "manual", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: env.chat.id, kind: "summary.cancelled", source: "manual", attemptId: expect.any(String), seq: expect.any(Number) },
     ]);
+    expect(asSummary(env.notifications[0]).attemptId).toBe(asSummary(env.notifications[1]).attemptId);
     expect(await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId)).toEqual([]);
   });
 
@@ -133,9 +146,10 @@ describe("manual ranged summary notifications", () => {
     const saved = await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId);
     expect(saved).toHaveLength(1);
     expect(env.notifications).toEqual([
-      { chatId: env.chat.id, kind: "summary.started" },
-      { chatId: env.chat.id, kind: "summary.generated", summaryId: saved[0]!.id, label: saved[0]!.label },
+      { chatId: env.chat.id, kind: "summary.started", source: "auto", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: env.chat.id, kind: "summary.generated", source: "auto", attemptId: expect.any(String), seq: expect.any(Number), summaryId: saved[0]!.id, label: saved[0]!.label },
     ]);
+    expect(asSummary(env.notifications[0]).attemptId).toBe(asSummary(env.notifications[1]).attemptId);
   });
 
   test("automatic failures keep their original notification and swallowed-error boundary", async () => {
@@ -145,9 +159,10 @@ describe("manual ranged summary notifications", () => {
     });
     await env.service.triggerAutoSummary(env.chat.id);
     expect(env.notifications).toEqual([
-      { chatId: env.chat.id, kind: "summary.started" },
-      { chatId: env.chat.id, kind: "summary.failed" },
+      { chatId: env.chat.id, kind: "summary.started", source: "auto", attemptId: expect.any(String), seq: expect.any(Number) },
+      { chatId: env.chat.id, kind: "summary.failed", source: "auto", attemptId: expect.any(String), seq: expect.any(Number) },
     ]);
+    expect(asSummary(env.notifications[0]).attemptId).toBe(asSummary(env.notifications[1]).attemptId);
   });
 
   test("hasInFlightWork pins the manual run while the provider call is in flight and clears after it settles (BR-13b)", async () => {

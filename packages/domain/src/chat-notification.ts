@@ -15,6 +15,25 @@
 // core EventMap is also more honest: this is an event definition.
 // ────────────────────────────────────────────────────────────────────────────
 
+import type { ChatSummarySource } from "./platform-constants.js";
+
+/** In-memory active summary attempt metadata shared across snapshots and SSE events. */
+export interface ActiveSummaryAttempt {
+  readonly chatId: string;
+  readonly attemptId: string;
+  readonly source: ChatSummarySource;
+  readonly startedAt: number;
+  readonly from: number;
+  readonly to: number;
+  readonly label: string;
+}
+
+/** Scoped point-in-time snapshot paired with the monotonic ordering watermark. */
+export interface ActiveSummarySnapshot {
+  readonly watermark: number;
+  readonly active: readonly ActiveSummaryAttempt[];
+}
+
 /**
  * Per-chat background notification, discriminated by `kind`. Carried over the
  * reusable SSE event channel. Each variant carries `chatId` so the route can
@@ -27,10 +46,36 @@
  * messages) emit nothing — there is nothing for the user to see.
  */
 export type ChatNotification =
-  | { readonly chatId: string; readonly kind: "summary.started"; readonly source?: "manual" }
-  | { readonly chatId: string; readonly kind: "summary.generated"; readonly summaryId: string; readonly label: string; readonly source?: "manual" }
-  | { readonly chatId: string; readonly kind: "summary.failed"; readonly source?: "manual" }
-  | { readonly chatId: string; readonly kind: "summary.cancelled"; readonly source: "manual" }
+  | {
+      readonly chatId: string;
+      readonly kind: "summary.started";
+      readonly source?: ChatSummarySource;
+      readonly attemptId?: string;
+      readonly seq?: number;
+    }
+  | {
+      readonly chatId: string;
+      readonly kind: "summary.generated";
+      readonly summaryId: string;
+      readonly label: string;
+      readonly source?: ChatSummarySource;
+      readonly attemptId?: string;
+      readonly seq?: number;
+    }
+  | {
+      readonly chatId: string;
+      readonly kind: "summary.failed";
+      readonly source?: ChatSummarySource;
+      readonly attemptId?: string;
+      readonly seq?: number;
+    }
+  | {
+      readonly chatId: string;
+      readonly kind: "summary.cancelled";
+      readonly source: "manual";
+      readonly attemptId?: string;
+      readonly seq?: number;
+    }
   | { readonly chatId: string; readonly kind: "queue.updated" }
   | {
       readonly chatId: string;
