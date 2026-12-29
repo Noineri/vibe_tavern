@@ -325,4 +325,24 @@ describe("useChatEvents — SPC-7b", () => {
 		expect(first.closed).toBe(true);
 		expect(useChatNotifications.getState().holdsByChat["chat-1"]).toBeUndefined();
 	});
+
+	it("characterization: a lost terminal event strands the hold and keeps the background source open", async () => {
+		let finish!: (response: Response) => void;
+		globalThis.fetch = Object.assign(() => new Promise<Response>((resolve) => { finish = resolve; }), { preconnect: originalFetch.preconnect });
+		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		let pending!: ReturnType<typeof generateChatSummaryAction>;
+		await act(async () => {
+			pending = generateChatSummaryAction(brandId<ChatId>("chat-1"), { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2 });
+		});
+		const first = MockEventSource.instances[0]!;
+		rerender({ id: "chat-2" });
+		await act(async () => {
+			finish(Response.json({ chatSummary: { id: "lost-event" }, snapshot: {} }));
+			await pending;
+		});
+		// Current defect before steps 2–4: without the matching summary.generated event,
+		// the hold waits indefinitely and chat-1 stays subscribed in the background.
+		expect(useChatNotifications.getState().holdsByChat["chat-1"]).toBe(1);
+		expect(first.closed).toBe(false);
+	});
 });

@@ -312,6 +312,23 @@ describe("manual summary routes", () => {
     expect(await h.stores.chatSummaries.listByChatBranch(h.chat.id, h.chat.activeBranchId)).toHaveLength(2);
   });
 
+  test("characterization: in-flight auto summaries are invisible to GET and notifications lack attempt identity", async () => {
+    const auto = gate();
+    const h = await setup(auto.execute);
+    await h.stores.chats.updateMemorySettings(h.chat.id, {
+      autoSummaryConfig: { ...h.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: false, providerProfileId: "profile" },
+    });
+    const pendingAuto = h.service.triggerAutoSummary(h.chat.id);
+    await auto.entered.promise;
+    // Current defect before step 2: the manual run status route cannot observe an auto summary,
+    // and summary lifecycle events carry no attemptId to correlate start/terminal/POST responses.
+    expect(await (await h.app.request(h.path)).json()).toBeNull();
+    expect(h.notifications).toEqual([{ chatId: h.chat.id, kind: "summary.started" }]);
+    auto.release.resolve(result("Auto memory."));
+    await pendingAuto;
+    expect(h.notifications[1]).not.toHaveProperty("attemptId");
+  });
+
   test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
     const first = await setup();
     const second = await setup();
