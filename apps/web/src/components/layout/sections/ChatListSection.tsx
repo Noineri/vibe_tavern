@@ -25,8 +25,10 @@ import type { ChatListItem } from "@vibe-tavern/api-contracts";
 import { useT } from "../../../i18n/context.js";
 import type Resources from "../../../i18n/resources.js";
 import { ScrollArea } from "../../shared/scroll-area.js";
+import { SidebarSectionFrame } from "./sidebar-section-frame.js";
 
 export interface ChatListSectionProps {
+	readonly framedWide?: boolean;
 	/** The `<section>` element className — differs: RP `flex-1`, co-author `max-h-[50%]`. */
 	readonly sectionClassName: string;
 	/** The `<ListSectionHeader/>` (caller renders it with its own title/sort/import/create props). */
@@ -47,6 +49,7 @@ export interface ChatListSectionProps {
 
 export function ChatListSection({
 	sectionClassName,
+	framedWide,
 	header,
 	chats,
 	sectionChats,
@@ -56,16 +59,17 @@ export function ChatListSection({
 	renderRow,
 }: ChatListSectionProps) {
 	const { t } = useT();
-	return (
-		<ScrollArea render={<section />} scrollbarSize="thin" className={sectionClassName} contentClassName="pb-1.5">
-			{header}
-			{chats.length === 0 ? (
+	const rows = (
+			<>{chats.length === 0 ? (
 				<div className="px-[14px] py-5 text-center text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">{t(emptyAllKey)}</div>
 			) : sectionChats.length === 0 ? (
 				<div className="px-[14px] py-5 text-center text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">{t(emptyFilteredKey)}</div>
 			) : (
 				sectionChats.map((chatItem) => renderRow(chatItem, chatItem.id === activeChatId))
-			)}
-		</ScrollArea>
+			)}</>
 	);
+	if (framedWide !== undefined) {
+		return <SidebarSectionFrame wide={framedWide} className={sectionClassName} header={header}>{rows}</SidebarSectionFrame>;
+	}
+	return <ScrollArea render={<section />} scrollbarSize="thin" className={sectionClassName} contentClassName="pb-1.5">{header}{rows}</ScrollArea>;
 }

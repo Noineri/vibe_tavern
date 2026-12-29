@@ -30,6 +30,8 @@ import type Resources from "../../../i18n/resources.js";
 
 type ListSectionHeaderProps = {
   titleKey: keyof Resources["en"];
+  framedWide?: boolean;
+  total?: number;
   sortMode: ListSortMode;
   onSortChange: (mode: ListSortMode) => void;
   searchOpen: boolean;
@@ -49,6 +51,8 @@ type ListSectionHeaderProps = {
 
 export function ListSectionHeader({
   titleKey,
+  framedWide,
+  total,
   sortMode,
   onSortChange,
   searchOpen,
@@ -65,9 +69,10 @@ export function ListSectionHeader({
 }: ListSectionHeaderProps) {
   const { t } = useT();
   return (
-    <div className="sticky top-0 z-[110] glass-blur bg-surface">
-      <div className="flex items-center pr-2.5">
-        <div className="flex-1 px-[13px] pt-1 pb-[5px] text-[calc(var(--ui-fs)-3px)] font-medium uppercase tracking-[0.08em] text-t3">{t(titleKey)}</div>
+    <div className={framedWide === undefined ? "sticky top-0 z-[110] glass-blur bg-surface" : "contents"}>
+      <div className={framedWide === undefined ? "flex items-center pr-2.5" : "contents"}>
+        <div style={framedWide === undefined ? undefined : { gridArea: "title" }} className="flex-1 px-[13px] pt-1 pb-[5px] text-[calc(var(--ui-fs)-3px)] font-medium uppercase tracking-[0.08em] text-t3">{t(titleKey)}{framedWide && total !== undefined && <span className="ml-2">{total}</span>}</div>
+        <div style={framedWide === undefined ? undefined : { gridArea: "tools" }} className={framedWide === undefined ? "flex items-center" : "flex flex-wrap items-center justify-end px-2.5"}>
         <ListSortToggle mode={sortMode} onChange={onSortChange} />
         <CustomTooltip content={t("search_name_placeholder")}>
           <button type="button" aria-label={t("search_name_placeholder")} className={cn("iBtn size-5", searchOpen && "text-accent-t")} aria-pressed={searchOpen} onClick={onToggleSearch}>
@@ -84,8 +89,10 @@ export function ListSectionHeader({
             <Icons.Plus />
           </button>
         </CustomTooltip>
+        </div>
       </div>
       {searchOpen && (
+        <div style={framedWide === undefined ? undefined : { gridArea: "search" }}>
         <ListSearchPanel
           query={searchQuery}
           onQueryChange={onSearchQueryChange}
@@ -93,6 +100,7 @@ export function ListSectionHeader({
           onSelectedTagsChange={onSelectedTagsChange ?? (() => {})}
           availableTags={availableTags}
         />
+        </div>
       )}
     </div>
   );

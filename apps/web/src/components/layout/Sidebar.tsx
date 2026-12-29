@@ -30,7 +30,7 @@ import { OverflowTooltip } from "../shared/OverflowTooltip.js";
 import { useBuildPanels } from "../../hooks/use-build-panels.js";
 import { ScrollArea } from "../shared/scroll-area.js";
 import { ResizableSidePane } from "../shared/resizable-side-pane.js";
-import { SIDEBAR_MIN_WIDTH } from "../../lib/desktop-sidebar-geometry.js";
+import { SIDEBAR_MIN_WIDTH, SIDEBAR_WIDE_THRESHOLD } from "../../lib/desktop-sidebar-geometry.js";
 import { useDesktopSidebarLayout } from "./rp-sidebar-layout.js";
 
 export function Sidebar() {
@@ -44,6 +44,7 @@ export function Sidebar() {
   const manualCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
   const layout = useDesktopSidebarLayout();
   const sidebarCollapsed = layout?.collapsed ?? manualCollapsed;
+  const framedWide = layout ? layout.left.width >= SIDEBAR_WIDE_THRESHOLD : undefined;
   const mode = useNavigationStore((s) => s.mode);
   const buildTab = useCharacterStore((s) => s.buildTab);
   const setBuildTab = useCharacterStore((s) => s.setBuildTab);
@@ -212,8 +213,9 @@ export function Sidebar() {
 
         {!sidebarCollapsed && mode === 'play' && (
           <>
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <SidebarSectionsViewport managed={layout !== null}>
             <CharacterListSection
+              framedWide={framedWide}
               t={t}
               characterSortMode={characterSortMode}
               setCharacterSortMode={setCharacterSortMode}
@@ -239,10 +241,13 @@ export function Sidebar() {
             />
 
             <ChatListSection
-              sectionClassName="flex-1 border-b-0"
+              framedWide={framedWide}
+              sectionClassName={framedWide === undefined ? "flex-1 border-b-0" : "flex-[1_1_0%] border-b-0"}
               header={
                 <ListSectionHeader
                   titleKey="sidebar_chats"
+                  framedWide={framedWide}
+                  total={chats.filter((chatItem) => chatItem.mode !== "coauthor").length}
                   sortMode={chatSortMode}
                   onSortChange={setChatSortMode}
                   searchOpen={chatSearchOpen}
@@ -273,7 +278,7 @@ export function Sidebar() {
                 />
               )}
             />
-            </div>
+            </SidebarSectionsViewport>
 
             <SidebarFooter items={rpFooterItems} />
           </>
@@ -342,4 +347,9 @@ function SidebarFrame({ children, layout, sidebarCollapsed }: {
     className="border-r border-border bg-surface backdrop-blur-md">
     {children}
   </ResizableSidePane>;
+}
+
+function SidebarSectionsViewport({ children, managed }: { children: React.ReactNode; managed: boolean }) {
+  if (!managed) return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>;
+  return <ScrollArea scrollbarSize="thin" className="min-h-0 flex-1" contentClassName="flex h-full min-h-full flex-col">{children}</ScrollArea>;
 }

@@ -332,3 +332,73 @@ describe("Sidebar — collapsed flyout without an active chat", () => {
 		expect(body.queryByText("sidebar_send_a_message")).toBeNull();
 	});
 });
+
+it("preserves the focused character search and scroll viewport across sidebar width changes", async () => {
+	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+	const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+	const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+	const originalWidth = useSidebarDisplayStore.getState().preferredWidth;
+	useSidebarDisplayStore.setState({ preferredWidth: 300 });
+	try {
+		const data = useBootstrapStore.getState().data!;
+		useBootstrapStore.setState({ data: { ...data, allCharacters: data.allCharacters.map((entry) => entry.id === ARIA ? { ...entry, tags: ["fantasy"] } : entry) } });
+		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={300} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+		const characterSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_characters"))!;
+		fireEvent.click(within(characterSection).getByRole("button", { name: "search_name_placeholder" }));
+		const tagInput = within(characterSection).getByPlaceholderText("search_tags_placeholder");
+		fireEvent.change(tagInput, { target: { value: "fantasy" } });
+		fireEvent.keyDown(tagInput, { key: "Enter" });
+		const search = within(characterSection).getByPlaceholderText("search_name_placeholder") as HTMLInputElement;
+		fireEvent.change(search, { target: { value: "Aria" } });
+		search.focus();
+		const viewport = characterSection.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+		viewport.scrollTop = 42;
+		const chatSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_chats"))!;
+		const chatViewport = chatSection.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+		chatViewport.scrollTop = 17;
+		for (const width of [430, 300]) {
+			await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: width }); });
+			expect(characterSection.getAttribute("data-sidebar-wide")).toBe(width === 430 ? "true" : "false");
+			expect(characterSection.querySelector("[data-scroll-viewport]")).toBe(viewport);
+			expect(viewport.scrollTop).toBe(42);
+			expect(chatSection.querySelector("[data-scroll-viewport]")).toBe(chatViewport);
+			expect(chatViewport.scrollTop).toBe(17);
+			expect(within(characterSection).getByText("fantasy")).toBeTruthy();
+			expect(within(characterSection).queryByText("Bram")).toBeNull();
+			if (width === 430) {
+				expect(characterSection.textContent).toContain("sidebar_characters3");
+				expect(chatSection.textContent).toContain("sidebar_chats2");
+			}
+			expect(within(characterSection).getByPlaceholderText("search_name_placeholder")).toBe(search);
+			expect(document.activeElement).toBe(search);
+			expect(search.value).toBe("Aria");
+		}
+		view.unmount();
+	} finally {
+		useSidebarDisplayStore.setState({ preferredWidth: originalWidth });
+	}
+});
+
+it("keeps an open character action menu when the section changes width", async () => {
+	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+	const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+	const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+	const originalWidth = useSidebarDisplayStore.getState().preferredWidth;
+	useSidebarDisplayStore.setState({ preferredWidth: 300 });
+	try {
+		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={300} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+		const characterSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_characters"))!;
+		const ariaRow = within(characterSection).getByText("Aria").parentElement!;
+		const trigger = within(ariaRow).getByRole("button", { name: "sidebar_character_actions" });
+		await act(async () => { fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }); });
+		expect(trigger.getAttribute("data-state")).toBe("open");
+		for (const width of [430, 300]) {
+			await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: width }); });
+			expect(within(ariaRow).getByRole("button", { name: "sidebar_character_actions" })).toBe(trigger);
+			expect(trigger.getAttribute("data-state")).toBe("open");
+		}
+		view.unmount();
+	} finally {
+		useSidebarDisplayStore.setState({ preferredWidth: originalWidth });
+	}
+});

@@ -28,6 +28,7 @@ import type { CharacterTab } from "../app-shell-types.js";
 import type { TFn } from "./section-types.js";
 import { CharacterActivityBadge } from "./character-activity-badge.js";
 import { ScrollArea } from "../../shared/scroll-area.js";
+import { SidebarSectionFrame } from "./sidebar-section-frame.js";
 
 export function CharacterListSection({
   t,
@@ -50,6 +51,7 @@ export function CharacterListSection({
   charMenuId,
   setCharMenuId,
   onCloseOtherMenus,
+  framedWide,
 }: {
   t: TFn;
   characterSortMode: ListSortMode;
@@ -71,10 +73,12 @@ export function CharacterListSection({
   charMenuId: string | null;
   setCharMenuId: (v: string | null) => void;
   onCloseOtherMenus?: () => void;
+  framedWide?: boolean;
 }) {
-  return (
-    <ScrollArea render={<section />} scrollbarSize="thin" className="max-h-[50%] border-b border-border" contentClassName="pb-1.5">
+  const header = (
       <ListSectionHeader
+        framedWide={framedWide}
+        total={characterTabs.length}
         titleKey="sidebar_characters"
         sortMode={characterSortMode}
         onSortChange={setCharacterSortMode}
@@ -90,7 +94,9 @@ export function CharacterListSection({
         onSelectedTagsChange={setCharSelectedTags}
         availableTags={charTagPool}
       />
-      {characterTabs.length === 0 ? (
+  );
+  const rows = (
+      <>{characterTabs.length === 0 ? (
         <div className="px-[14px] py-5 text-center text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">
           {t("sidebar_no_characters")}
         </div>
@@ -180,7 +186,10 @@ export function CharacterListSection({
             </div>
           );
         })
-      )}
-    </ScrollArea>
+      )}</>
   );
+  if (framedWide !== undefined) {
+    return <SidebarSectionFrame wide={framedWide} className="flex-[2_1_0%] border-b border-border" header={header}>{rows}</SidebarSectionFrame>;
+  }
+  return <ScrollArea render={<section />} scrollbarSize="thin" className="max-h-[50%] border-b border-border" contentClassName="pb-1.5">{header}{rows}</ScrollArea>;
 }
