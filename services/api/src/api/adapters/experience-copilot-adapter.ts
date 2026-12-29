@@ -1,6 +1,6 @@
 import type { ExperienceCopilotRuntimeApi, ExperienceCopilotContextState, ExperienceCopilotCompactResult, ExperienceCopilotTurnDeleteRequest, ExperienceCopilotTurnDeleteResult } from "../contract/experience-copilot-contracts.js";
 import type { StoreContainer, ExperienceCopilotThread, ExperienceCopilotMessage } from "@vibe-tavern/db";
-import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary } from "@vibe-tavern/api-contracts";
+import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary, AgentChatSessionDeleteResult } from "@vibe-tavern/api-contracts";
 import {
   toThreadWire,
   toMetricsWire,
@@ -186,12 +186,6 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     // The resolver is constructed FIRST — the chat-settings pair below
     // receives the same instance the stream wiring uses.
     this.profileResolver = new CopilotProfileResolver(stores);
-    this.chatOwnerLifecycle = createChatOwnerLifecycle({
-      experienceCopilot: stores.experienceCopilot,
-      chatAgentSettings: stores.chatAgentSettings,
-      chats: stores.chats,
-      kindAutoCompactDefault: (kindId) => this.kindAutoCompactDefault(kindId),
-    });
     this.chatSettingsPair = createChatSettingsPair({
       chats: stores.chats,
       chatAgentSettings: stores.chatAgentSettings,
@@ -236,6 +230,11 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
       //  table).
       ...(this.sidechatCompaction !== null ? [["sidechat-ooc", this.sidechatCompaction] as const] : []),
     ]);
+    this.chatOwnerLifecycle = createChatOwnerLifecycle({
+      db: stores.db, experienceCopilot: stores.experienceCopilot, chatAgentSettings: stores.chatAgentSettings,
+      chats: stores.chats, kindAutoCompactDefault: (kindId) => this.kindAutoCompactDefault(kindId),
+      agentRuns: this.agentRuns, compactionKinds: this.compactionKinds, cleanupAttachmentAssets: attachmentAssetCleanup,
+    });
   }
 
   /** The ONE thread → agent-kind resolution (used by the assert step, the
@@ -601,14 +600,14 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     return this.chatOwnerLifecycle.listSessions(chatId, branchId, kind);
   };
 
-  agentChatStartNewSession = async (
-    chatId: string,
-    branchId: string,
-    kind: string,
-    title?: string,
-  ): Promise<ExperienceCopilotThreadWire> => {
-    return this.chatOwnerLifecycle.startNewSession(chatId, branchId, kind, title);
-  };
+  agentChatStartNewSession = async (chatId: string, branchId: string, kind: string, title?: string): Promise<ExperienceCopilotThreadWire> =>
+    this.chatOwnerLifecycle.startNewSession(chatId, branchId, kind, title);
+
+  experienceCopilotDeleteSession = async (scriptId: string, threadId: string): Promise<AgentChatSessionDeleteResult> =>
+    this.chatOwnerLifecycle.deleteScriptSession(scriptId, threadId);
+
+  agentChatDeleteSession = async (chatId: string, branchId: string, kind: string, threadId: string): Promise<AgentChatSessionDeleteResult> =>
+    this.chatOwnerLifecycle.deleteSession(chatId, branchId, kind, threadId);
 
   // ─── Per-kind model settings (SIDECHAT_PLAN SC-0d) ──────────────────────
 

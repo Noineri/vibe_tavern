@@ -25,6 +25,7 @@ import type {
   ExperienceCopilotMessageWire,
   ExperienceCopilotContextMetrics,
   ExperienceCopilotContextLink,
+  AgentChatSessionDeleteResult,
   AgentReviewEnvelope,
 } from "@vibe-tavern/api-contracts";
 
@@ -179,6 +180,18 @@ export async function renameExperienceCopilotSession(
   const response = await client.api["experience-copilot"][":threadId"].title.$patch({
     param: { threadId },
     json: { title },
+  });
+  return unwrapRpc(response);
+}
+
+/** Delete one script-owned session within the exact `(scriptId, threadId)`
+ *  scope and return the authoritative surviving list and active thread. */
+export async function deleteExperienceCopilotSession(
+  scriptId: string,
+  threadId: string,
+): Promise<AgentChatSessionDeleteResult> {
+  const response = await client.api["experience-copilot"].script[":scriptId"].sessions[":threadId"].$delete({
+    param: { scriptId, threadId },
   });
   return unwrapRpc(response);
 }

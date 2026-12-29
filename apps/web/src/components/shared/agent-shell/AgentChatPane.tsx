@@ -32,6 +32,7 @@ import { AgentMessageList } from "./AgentMessageList.js";
 import { AgentFeedUiStateProvider } from "./agent-feed-ui-state.js";
 import type { AgentFeedWindow } from "./agent-feed-reconcile.js";
 import { DestructiveConfirmModal } from "../destructive-confirm-modal.js";
+import type { AgentSessionDeleteController } from "./use-agent-session-delete.js";
 import type { AgentTurnRowCallbacks } from "./use-agent-turn-actions.js";
 import { AgentComposerAttachedRow, AgentInputArea } from "./AgentInputArea.js";
 import { AgentMobileInputArea } from "./AgentMobileInputArea.js";
@@ -102,6 +103,8 @@ export interface AgentChatPaneProps {
   handleActivate: (targetThreadId: string) => Promise<void>;
   handleNewSession: () => Promise<void>;
   handleRenameSession: (targetThreadId: string, title: string) => Promise<void>;
+  /** Optional session deletion controller (wired by all built-in hosts). */
+  sessionDelete?: AgentSessionDeleteController;
   setSettingsModalOpen: Dispatch<SetStateAction<boolean>>;
   /** DR-6: the header's profile chip (the label + quick-switch menu). The
    *  SHELL builds this element (profile data + assignment writes live
@@ -176,6 +179,7 @@ export function AgentChatPane({
   handleActivate,
   handleNewSession,
   handleRenameSession,
+  sessionDelete,
   setSettingsModalOpen,
   profileChip,
   copilotContext,
@@ -388,6 +392,7 @@ export function AgentChatPane({
             onActivate={handleActivate}
             onNew={handleNewSession}
             onRename={handleRenameSession}
+            onDelete={sessionDelete?.requestDelete}
             onOpenSettings={() => setSettingsModalOpen(true)}
           />
           {host.transport.search !== undefined && search.isOpen && <SidechatSearch search={search} onClose={closeSearch} />}
@@ -542,6 +547,32 @@ export function AgentChatPane({
             <AgentComposerAttachedRow bounded>{composerTopSlot}</AgentComposerAttachedRow>
           </div>}
         </>
+      )}
+      {sessionDelete?.pendingDelete && (
+        <DestructiveConfirmModal
+          title={t("agent_delete_session_title")}
+          body={
+            <>
+              <span>
+                {t(
+                  sessionDelete.pendingDelete.isLast
+                    ? "agent_delete_session_last_body"
+                    : sessionDelete.pendingDelete.isActive
+                      ? "agent_delete_session_active_body"
+                      : "agent_delete_session_body",
+                  { title: sessionDelete.pendingDelete.label },
+                )}
+              </span>
+              {sessionDelete.pendingDelete.error !== null && (
+                <span className="mt-2 block text-danger-text">{sessionDelete.pendingDelete.error}</span>
+              )}
+            </>
+          }
+          confirmLabel={t("delete")}
+          confirmDisabled={sessionDelete.isDeleting}
+          onConfirm={() => void sessionDelete.confirmDelete()}
+          onCancel={sessionDelete.cancelDelete}
+        />
       )}
     </div>
     </AgentAttachmentActionsContext.Provider>

@@ -49,6 +49,7 @@ import {
   streamExperienceCopilot,
 } from "../../../api/experience-copilot-api.js";
 import {
+  deleteAgentChatSession,
   getAgentChatActive,
   listAgentChatSessions,
   listAgentThreadEvents,
@@ -367,6 +368,10 @@ registerAgentHost({
     },
     activateSession: activateExperienceCopilotSession,
     renameSession: renameExperienceCopilotSession,
+    deleteSession: (owner, threadId) => {
+      const triple = chatOwnerTriple(owner);
+      return deleteAgentChatSession(triple.chatId, triple.branchId, triple.agentKind, threadId);
+    },
     setContextLinks: setExperienceCopilotContextLinks,
   },
   // SC-18: the pending variant chips ride the next turn as `attachedVariants`

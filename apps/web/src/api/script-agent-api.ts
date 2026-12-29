@@ -30,6 +30,7 @@ import type {
   ExperienceCopilotThreadWire,
   ExperienceCopilotMessageWire,
   ExperienceCopilotContextLink,
+  AgentChatSessionDeleteResult,
 } from "@vibe-tavern/api-contracts";
 
 /** Stream opts for the agent stream endpoint — `StreamOpts` without the
@@ -122,6 +123,18 @@ export async function renameScriptAgentSession(
   const response = await client.api["experience-copilot"][":threadId"].title.$patch({
     param: { threadId },
     json: { title },
+  });
+  return unwrapRpc(response);
+}
+
+/** Delete one script-owned session within the exact `(scriptId, threadId)`
+ *  scope and return the authoritative surviving list and active thread. */
+export async function deleteScriptAgentSession(
+  scriptId: string,
+  threadId: string,
+): Promise<AgentChatSessionDeleteResult> {
+  const response = await client.api["experience-copilot"].script[":scriptId"].sessions[":threadId"].$delete({
+    param: { scriptId, threadId },
   });
   return unwrapRpc(response);
 }

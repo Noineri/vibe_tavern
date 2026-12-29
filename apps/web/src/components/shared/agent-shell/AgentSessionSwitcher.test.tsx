@@ -250,4 +250,57 @@ describe("ExperienceSessionSwitcher", () => {
     await waitFor(() => expect(area.querySelector("[data-scroll-thumb]")).not.toBeNull());
     expect(area.querySelector("[data-scroll-track]")?.getAttribute("data-orientation")).toBe("vertical");
   });
+
+  // ── Session deletion (SIDECHAT_SESSION_REMOVAL_REPORT, all AgentShell hosts) ──
+
+  it("omits delete buttons when onDelete is absent (minimal embedded/test caller)", () => {
+    const { getByTestId, queryByTestId } = renderSwitcher();
+    expect(queryByTestId("copilot-session-delete-t1")).toBeNull();
+    expect(queryByTestId("copilot-session-delete-t2")).toBeNull();
+    expect(getByTestId("copilot-session-t1").className).toContain("pr-9");
+  });
+
+  it("renders visible delete buttons on active and archived rows, passes display label, and keeps rename/select distinct", () => {
+    const onActivate = mock();
+    const onDelete = mock();
+    const sessions = [
+      session("t1", { title: "Session one", createdAt: "2026-08-02T00:00:00Z" }),
+      session("t2", { title: "", createdAt: "2026-08-01T00:00:00Z", archivedAt: "2026-08-03T00:00:00Z" }),
+    ];
+    const { getByTestId, queryByTestId } = renderSwitcher({ sessions, onActivate, onDelete });
+
+    expect(getByTestId("copilot-session-t1").className).toContain("pr-[60px]");
+    const delActive = getByTestId("copilot-session-delete-t1");
+    const delArchived = getByTestId("copilot-session-delete-t2");
+    expect(delActive.getAttribute("aria-label")).toBe("agent_delete_session");
+    expect(delArchived.getAttribute("aria-label")).toBe("agent_delete_session");
+
+    fireEvent.click(delActive);
+    expect(onDelete).toHaveBeenCalledWith("t1", "Session one");
+    expect(onActivate).not.toHaveBeenCalled();
+
+    fireEvent.click(delArchived);
+    expect(onDelete).toHaveBeenCalledWith("t2", "agent_session 1");
+    expect(onActivate).not.toHaveBeenCalled();
+
+    // Hidden while inline rename is active.
+    fireEvent.click(getByTestId("copilot-session-rename-t2"));
+    expect(queryByTestId("copilot-session-delete-t2")).toBeNull();
+  });
+
+  it("disables only the active row delete while streaming; archived sibling delete stays enabled", () => {
+    const onDelete = mock();
+    const { getByTestId } = renderSwitcher({ disabled: true, onDelete });
+
+    const delActive = getByTestId("copilot-session-delete-t1") as HTMLButtonElement;
+    const delArchived = getByTestId("copilot-session-delete-t2") as HTMLButtonElement;
+    expect(delActive.disabled).toBe(true);
+    expect(delArchived.disabled).toBe(false);
+
+    fireEvent.click(delActive);
+    expect(onDelete).not.toHaveBeenCalled();
+
+    fireEvent.click(delArchived);
+    expect(onDelete).toHaveBeenCalledWith("t2", "agent_session 2");
+  });
 });

@@ -40,6 +40,7 @@ export function AgentChatHeader({
   onActivate,
   onNew,
   onRename,
+  onDelete,
   onOpenSettings,
 }: {
   leading?: ReactNode;
@@ -52,6 +53,7 @@ export function AgentChatHeader({
   onActivate: (threadId: string) => void;
   onNew: () => void;
   onRename: (threadId: string, title: string) => void;
+  onDelete?: (threadId: string, label: string) => void;
   onOpenSettings: () => void;
 }) {
   const { t } = useT();
@@ -65,6 +67,7 @@ export function AgentChatHeader({
         onActivate={onActivate}
         onNew={onNew}
         onRename={onRename}
+        onDelete={onDelete}
       />
       {profileChip}
       {contextRing}

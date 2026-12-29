@@ -185,6 +185,11 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
   /** Shared per-thread lane: manual and auto compaction dedupe to one run. */
   private readonly locks = new BackgroundTaskLocks();
 
+  /** True iff a manual or auto compaction currently holds this thread's lock. */
+  isRunning(threadId: string): boolean {
+    return this.locks.has(threadId);
+  }
+
   constructor(
     private readonly store: AgentCompactionStore<M>,
     private readonly providerProfiles: ProviderProfileService,

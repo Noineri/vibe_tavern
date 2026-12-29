@@ -10,7 +10,7 @@ import { ExperiencePlayground } from "../ExperiencePlayground.js";
 import { ExperienceFrame } from "../../../experience/ExperienceFrame.js";
 import { useT } from "../../../../i18n/context.js";
 import type { ScriptRecord } from "../../../../api/types.js";
-import { streamPersistedExperienceCopilot, answerPersistedCopilotAsk, experienceCopilotRuns } from "../../../../lib/experience-copilot-draft.js";
+import { clearDraft, streamPersistedExperienceCopilot, answerPersistedCopilotAsk, experienceCopilotRuns } from "../../../../lib/experience-copilot-draft.js";
 import { ToolbarButton } from "./experience-copilot-buttons.js";
 import { registerAgentHost, scriptOwnerId, type AgentHostBridge, type AgentKind } from "../../../../lib/agent-host-registry.js";
 import { openBuildAgent } from "../../../../lib/agent-host-navigation.js";
@@ -19,6 +19,7 @@ import type { AgentToolActivity } from "../../../../stores/agent-turn-store.js";
 import {
   activateExperienceCopilotSession,
   deleteCopilotTurn,
+  deleteExperienceCopilotSession,
   editCopilotMessage,
   getExperienceCopilotActive,
   listExperienceCopilotMessages,
@@ -505,6 +506,11 @@ registerAgentHost({
     listSessions: (owner) => listExperienceCopilotSessions(scriptOwnerId(owner)),
     activateSession: activateExperienceCopilotSession,
     renameSession: renameExperienceCopilotSession,
+    deleteSession: async (owner, threadId) => {
+      const result = await deleteExperienceCopilotSession(scriptOwnerId(owner), threadId);
+      clearDraft(result.deletedThreadId);
+      return result;
+    },
     setContextLinks: setExperienceCopilotContextLinks,
   },
   renderEditorPane: (ctx) => (

@@ -15,6 +15,7 @@ import { useAgentController, type AgentSendOptions } from "./use-agent-controlle
 import { useAgentThreadRefresh } from "./use-agent-thread-refresh.js";
 import { useAgentShellFeed } from "./use-agent-shell-feed.js";
 import { useAgentSessionAuthority } from "./use-agent-session-authority.js";
+import { useAgentSessionDelete } from "./use-agent-session-delete.js";
 import { AgentEventDetailProvider } from "./agent-event-detail.js";
 import { AgentFeedFeedbackProvider } from "./agent-feed-scroller.js";
 import { useVisibleAgentThread } from "../../../lib/agent-run-visibility.js";
@@ -134,6 +135,7 @@ function AgentShellSession({
   // feed renders exactly as today.
   const [events, setEvents] = useState<AgentThreadEventWire[]>([]);
   const [sessions, setSessions] = useState<ExperienceCopilotThreadWire[]>([]);
+  const deletedIdsRef = useRef<Set<string>>(new Set());
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [mentionCatalog, setMentionCatalog] = useState<MentionAutocompleteItem[]>([]);
@@ -381,7 +383,7 @@ function AgentShellSession({
   const fetchSessions = useCallback(async () => {
     try {
       const list = await transport.listSessions(ownerRef.current);
-      setSessions(list);
+      setSessions(list.filter((session) => !deletedIdsRef.current.has(session.id)));
     } catch {
       // Best-effort session-list fetch — a transient list failure leaves the
       // switcher with its last-known sessions rather than surfacing an error.
@@ -559,6 +561,11 @@ function AgentShellSession({
     },
     [fetchSessions, transport, t],
   );
+  const sessionDelete = useAgentSessionDelete({
+    kind, ownerRef, transport, sessions, threadId, isPagedFeed, isSending: ctrl.isSending,
+    deletedIdsRef, beginSessionOperation, setThreadId, setContextLinks, setThreadTodo,
+    setMessages, setEvents, setSessions, fetchEvents, fetchSessions, loadSession, t,
+  });
 
   // ── Mobile Chat/Edit tab: proposal auto-switch + E6 dirty pulse ─────────
   const { activeTab, setActiveTab, editTabPulse } = useAgentShellMobileTab(kind, threadId, isMobile, editTabDirty);
@@ -589,6 +596,7 @@ function AgentShellSession({
       handleActivate={handleActivate}
       handleNewSession={handleNewSession}
       handleRenameSession={handleRenameSession}
+      sessionDelete={transport.deleteSession !== undefined ? sessionDelete : undefined}
       setSettingsModalOpen={setSettingsModalOpen}
       profileChip={
         <AgentProfileChip

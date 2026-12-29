@@ -18,6 +18,7 @@
  */
 import type { ComponentType, ReactNode } from "react";
 import type {
+  AgentChatSessionDeleteResult,
   AgentReviewSnapshot,
   AgentThreadEventWire,
   ExperienceCopilotLaunchContext,
@@ -365,6 +366,11 @@ export interface AgentHostTransport {
   /** Rename a session (empty title clears to the auto-numbered fallback).
    *  Null when the thread does not exist. */
   renameSession: typeof renameExperienceCopilotSession;
+  /** Delete one session within this owner and return the authoritative
+   *  surviving list and active thread. All built-in hosts wire this
+   *  (`sidechat-ooc`, `experience`, `script`); optional only for embedded or
+   *  test transports that omit session deletion. */
+  deleteSession?: (owner: AgentThreadOwner, threadId: string) => Promise<AgentChatSessionDeleteResult>;
   /** Full-replace a thread's pinned-context links (max 64, schema-enforced). */
   setContextLinks: typeof setExperienceCopilotContextLinks;
 }

@@ -224,6 +224,11 @@ export type {
   ForkThreadCopyDeps,
   ForkThreadRemap,
 } from './experience-copilot-fork-copy.js';
+export { deleteChatSession, deleteScriptSession } from './experience-copilot-chat-delete.js';
+export type {
+  ChatSessionDeleteDeps,
+  ChatSessionDeleteResult,
+} from './experience-copilot-chat-delete.js';
 export { deleteCopilotTurn } from './experience-copilot-turn-delete.js';
 export type {
   CopilotTurnDeleteResult,

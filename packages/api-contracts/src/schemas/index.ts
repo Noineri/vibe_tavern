@@ -40,8 +40,8 @@ export type {
   AgentToolActivity, AgentReviewBufferSnapshot, AgentDanglingCapture,
   AgentReviewRound, AgentReviewEnvelope,
 } from "./agent-review-round-schema.js";
-export { agentChatSessionCreateSchema } from "./agent-chat-session-schema.js";
-export type { AgentChatSessionCreateRequest } from "./agent-chat-session-schema.js";
+export { agentChatSessionCreateSchema, agentChatSessionDeleteResultSchema } from "./agent-chat-session-schema.js";
+export type { AgentChatSessionCreateRequest, AgentChatSessionDeleteResult } from "./agent-chat-session-schema.js";
 export {
   agentBranchForkSidechatRequestSchema,
   agentBranchForkSidechatResultSchema,

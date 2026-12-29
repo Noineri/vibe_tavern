@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { createDb, ExperienceCopilotStore, type StoreClock, type StoreIdGenerator, type StoreContainer, type CopilotContextMetrics, type AppDb, type ChatAgentSettingsStore, type ChatStore, type UiSettingsStore } from "@vibe-tavern/db";
+import { Hono } from "hono";
+import { createDb, ExperienceCopilotStore, characters, chats, chatBranches, experienceCopilotThreads, type StoreClock, type StoreIdGenerator, type StoreContainer, type CopilotContextMetrics, type AppDb, type ChatAgentSettingsStore, type ChatStore, type UiSettingsStore } from "@vibe-tavern/db";
 import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot-adapter.js";
+import { createChatOwnerLifecycle } from "../src/api/adapters/experience-copilot-adapter-chat-owner.js";
+import { createExperienceCopilotRoutes } from "../src/api/routes/experience-copilot.js";
 import { PRESET_LINK_NOT_CHAT_OWNED_CODE } from "../src/domain/sidechat/preset-link-guard.js";
-import { isDomainError, type DomainError } from "../src/shared/errors.js";
+import { isDomainError, httpStatusForDomainError, domainErrorToJson, type DomainError } from "../src/shared/errors.js";
 import { strictTestDouble } from "./strict-test-double.js";
 
 // ─── Real store + adapter wiring ─────────────────────────────────────────────
@@ -25,12 +28,12 @@ function makeClock(): StoreClock {
 let idCounter = 0;
 const idGen: StoreIdGenerator = { next: (prefix) => `${prefix}_test_${++idCounter}` };
 
-async function setup() {
+async function setup(cleanupAttachmentAssets?: (assetId: string) => Promise<void>) {
   clockStep = 0;
   const db = await createDb(":memory:");
   const store = new ExperienceCopilotStore(db, { clock: makeClock(), idGenerator: idGen });
-  // The strict double carries the real store; an unprovided member throws a
-  // labeled miss. `chatAgentSettings`/`chats` are the ctor's eager
+  // The strict double carries the real store and db; unprovided members throw
+  // labeled misses. `chatAgentSettings`/`chats` are the ctor's eager
   // construction-reference reads (6a makeCopilotStores precedent) — inert
   // doubles; the exercised paths never call them.
   const adapter = new ExperienceCopilotAdapter(strictTestDouble<StoreContainer>(
@@ -41,12 +44,24 @@ async function setup() {
       // describe's image-description operation — same construction-ref
       // class as the two above; the exercised paths never call it.
       uiSettings: strictTestDouble<UiSettingsStore>({}, "uiSettings (construction ref)"),
-      db: strictTestDouble<AppDb>({}, "db (construction ref)"),
+      db,
       chats: strictTestDouble<ChatStore>({}, "chats (construction ref)"),
     },
     "ExperienceCopilotAdapter stores (session lifecycle)",
-  ));
-  return { store, adapter };
+  ), undefined, undefined, undefined, undefined, undefined, cleanupAttachmentAssets);
+  return { db, store, adapter };
+}
+
+function mountRoutes(adapter: ExperienceCopilotAdapter) {
+  const app = new Hono();
+  app.onError((err, c) => {
+    if (isDomainError(err)) {
+      return c.json(domainErrorToJson(err), httpStatusForDomainError(err) as 400 | 404 | 409 | 500);
+    }
+    throw err;
+  });
+  app.route("/", createExperienceCopilotRoutes(adapter));
+  return app;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -302,5 +317,155 @@ describe("ExperienceCopilotAdapter context-links (CX-4)", () => {
     expect(error.details?.threadId).toBe(thread.id);
     // All-or-nothing: the replace wrote NOTHING, valid character link included.
     expect(await adapter.experienceCopilotGetContextLinks(thread.id)).toEqual([]);
+  });
+});
+
+// ─── Script-owner session deletion (all AgentShell hosts) ────────────────────
+
+describe("ExperienceCopilotAdapter script session deletion", () => {
+  it("deletes archived, active (promoting sibling), and last script sessions, and 404s on stale target", async () => {
+    const { store, adapter } = await setup();
+    const app = mountRoutes(adapter);
+    const first = await store.startNewSession("script_a", "One");
+    const second = await store.startNewSession("script_a", "Two");
+    const third = await store.startNewSession("script_a", "Three");
+
+    const delArchived = await app.request(`/api/experience-copilot/script/script_a/sessions/${first.id}`, { method: "DELETE" });
+    expect(delArchived.status).toBe(200);
+    const archivedBody = (await delArchived.json()) as { deletedThreadId: string; wasActive: boolean; activeThread: { id: string } | null; sessions: { id: string }[] };
+    expect(archivedBody.deletedThreadId).toBe(first.id);
+    expect(archivedBody.wasActive).toBe(false);
+    expect(archivedBody.activeThread?.id).toBe(third.id);
+    expect(archivedBody.sessions.map((s) => s.id)).toEqual([third.id, second.id]);
+
+    const delActive = await app.request(`/api/experience-copilot/script/script_a/sessions/${third.id}`, { method: "DELETE" });
+    expect(delActive.status).toBe(200);
+    const activeBody = (await delActive.json()) as { wasActive: boolean; activeThread: { id: string } | null; sessions: { id: string }[] };
+    expect(activeBody.wasActive).toBe(true);
+    expect(activeBody.activeThread?.id).toBe(second.id);
+    expect(activeBody.sessions.map((s) => s.id)).toEqual([second.id]);
+
+    const delLast = await app.request(`/api/experience-copilot/script/script_a/sessions/${second.id}`, { method: "DELETE" });
+    expect(delLast.status).toBe(200);
+    const lastBody = (await delLast.json()) as { wasActive: boolean; activeThread: { id: string } | null; sessions: { id: string }[] };
+    expect(lastBody.wasActive).toBe(true);
+    expect(lastBody.activeThread).toBeNull();
+    expect(lastBody.sessions).toEqual([]);
+
+    const delStale = await app.request(`/api/experience-copilot/script/script_a/sessions/${second.id}`, { method: "DELETE" });
+    expect(delStale.status).toBe(404);
+  });
+
+  it("404s on wrong scriptId, chat-owned thread, and draft thread without touching rows", async () => {
+    const { db, store, adapter } = await setup();
+    const app = mountRoutes(adapter);
+    const now = "2026-12-29T00:00:00.000Z";
+    db.insert(characters).values({
+      id: "char_sd", name: "Char", description: "",
+      alternateGreetingsJson: "[]", extensionsJson: "{}", tagsJson: "[]",
+      status: "active", createdAt: now, updatedAt: now,
+    }).run();
+    db.insert(chats).values({
+      id: "chat_sd", characterId: "char_sd", personaId: null,
+      activeBranchId: "br_sd", promptPresetId: null,
+      title: "Chat", summary: "", messageHistoryLimit: 0,
+      status: "active", createdAt: now, updatedAt: now,
+    }).run();
+    db.insert(chatBranches).values({
+      id: "br_sd", chatId: "chat_sd", parentBranchId: null, forkedFromMessageId: null, label: "main", createdAt: now,
+    }).run();
+    const target = await store.startNewSession("script_a", "Target");
+    const chatThread = await store.startNewChatSession("chat_sd", "br_sd", "sidechat-ooc", "Chat");
+    db.insert(experienceCopilotThreads).values({
+      id: "draft_sd", scriptId: null, draftSessionId: "d1",
+      title: "Draft", archivedAt: null, createdAt: now, updatedAt: now,
+    }).run();
+
+    expect((await app.request(`/api/experience-copilot/script/script_b/sessions/${target.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await app.request(`/api/experience-copilot/script/script_a/sessions/${chatThread.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await app.request(`/api/experience-copilot/script/script_a/sessions/draft_sd`, { method: "DELETE" })).status).toBe(404);
+
+    expect(await store.getById(target.id)).not.toBeNull();
+    expect(await store.getById(chatThread.id)).not.toBeNull();
+    expect(await store.getById("draft_sd")).not.toBeNull();
+  });
+
+  it("409s when an agent run or compaction is active for the target script session", async () => {
+    const { db, store, adapter } = await setup();
+    const app = mountRoutes(adapter);
+    const thread = await store.startNewSession("script_a", "Busy");
+
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => { releaseRun = resolve; });
+    const handle = adapter.agentRuns.start(
+      thread.id,
+      { kind: "script", scriptId: "script_a" },
+      async function* () {
+        await runGate;
+      },
+    );
+    try {
+      const res = await app.request(`/api/experience-copilot/script/script_a/sessions/${thread.id}`, { method: "DELETE" });
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { error: { details?: { reason?: string } } };
+      expect(body.error.details?.reason).toBe("agent_run_active");
+      expect(await store.getById(thread.id)).not.toBeNull();
+    } finally {
+      releaseRun();
+      await handle.done;
+    }
+
+    const compactionLifecycle = createChatOwnerLifecycle({
+      db,
+      experienceCopilot: store,
+      chatAgentSettings: strictTestDouble<ChatAgentSettingsStore>({}, "chatAgentSettings"),
+      chats: strictTestDouble<ChatStore>({}, "chats"),
+      kindAutoCompactDefault: async () => true,
+      compactionKinds: new Map([["experience", { isRunning: (id) => id === thread.id }]]),
+    });
+    let compactionErr: unknown;
+    try {
+      await compactionLifecycle.deleteScriptSession("script_a", thread.id);
+    } catch (err) {
+      compactionErr = err;
+    }
+    expect(isDomainError(compactionErr)).toBe(true);
+    if (isDomainError(compactionErr)) {
+      expect(httpStatusForDomainError(compactionErr)).toBe(409);
+      expect(compactionErr.details?.reason).toBe("compaction_in_progress");
+    }
+    expect(await store.getById(thread.id)).not.toBeNull();
+  });
+
+  it("cleans up only unreferenced attachment assets and keeps HTTP 200 if disk cleanup throws", async () => {
+    const cleaned: string[] = [];
+    const { store, adapter } = await setup(async (assetId) => {
+      cleaned.push(assetId);
+      if (assetId === "s_solo_api") throw new Error("simulated unlink failure");
+    });
+    const app = mountRoutes(adapter);
+    const t1 = await store.startNewSession("script_a", "T1");
+    const t2 = await store.startNewSession("script_a", "T2");
+    await store.appendMessage(t1.id, {
+      role: "user",
+      content: "files",
+      attachments: [
+        { id: "a1", type: "image", name: "shared.png", mimeType: "image/png", sizeBytes: 10, assetId: "s_shared_api", includeInPrompt: true },
+        { id: "a2", type: "image", name: "solo.png", mimeType: "image/png", sizeBytes: 10, assetId: "s_solo_api", includeInPrompt: true },
+      ],
+    });
+    await store.appendMessage(t2.id, {
+      role: "user",
+      content: "shared ref",
+      attachments: [
+        { id: "a3", type: "image", name: "shared.png", mimeType: "image/png", sizeBytes: 10, assetId: "s_shared_api", includeInPrompt: true },
+      ],
+    });
+
+    const res = await app.request(`/api/experience-copilot/script/script_a/sessions/${t1.id}`, { method: "DELETE" });
+    expect(res.status).toBe(200);
+    expect(cleaned).toEqual(["s_solo_api"]);
+    expect(await store.getById(t1.id)).toBeNull();
+    expect(await store.getById(t2.id)).not.toBeNull();
   });
 });

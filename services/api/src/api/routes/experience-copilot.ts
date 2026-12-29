@@ -107,6 +107,10 @@ export function createExperienceCopilotRoutes(runtime: ExperienceCopilotRuntimeA
       const scriptId = c.req.param("scriptId");
       return c.json(await runtime.experienceCopilotListSessions(scriptId));
     })
+    .delete("/api/experience-copilot/script/:scriptId/sessions/:threadId", async (c) => {
+      const { scriptId, threadId } = c.req.param();
+      return c.json(await runtime.experienceCopilotDeleteSession(scriptId, threadId));
+    })
     .post("/api/experience-copilot/:threadId/activate", async (c) => {
       const threadId = c.req.param("threadId");
       return c.json(await runtime.experienceCopilotActivate(threadId));

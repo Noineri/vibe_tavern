@@ -18,15 +18,20 @@ const { useDomEnv } = await import("../../test/dom-env.js");
 useDomEnv();
 
 let chatApi: typeof import("./agent-chat-api.js");
+let experienceApi: typeof import("./experience-copilot-api.js");
+let scriptApi: typeof import("./script-agent-api.js");
 let getAgentHost: typeof import("../lib/agent-host-registry.js").getAgentHost;
 type AgentHostTransport = import("../lib/agent-host-registry.js").AgentHostTransport;
 
 beforeAll(async () => {
 	chatApi = await import("./agent-chat-api.js");
+	experienceApi = await import("./experience-copilot-api.js");
+	scriptApi = await import("./script-agent-api.js");
 	({ getAgentHost } = await import("../lib/agent-host-registry.js"));
-	// Self-registers the `experience` host (module init side effect — the same
-	// import the production wrapper performs exactly once per process).
+	// Self-registers all three built-in hosts (module init side effect).
 	await import("../components/build/editors/copilot/experience-agent-host.js");
+	await import("../components/build/editors/script-agent-host.js");
+	await import("../components/chat/sidechat/sidechat-host.js");
 });
 
 const originalFetch = globalThis.fetch;
@@ -133,6 +138,73 @@ describe("agent-chat-api — a chat owner calls the chat routes", () => {
 		expect(capturedInit?.method).toBe("POST");
 		expect(JSON.parse(String(capturedInit?.body))).toEqual({ title: "Side thread" });
 		expect((thread as { id: string }).id).toBe("thread-chat-3");
+	});
+
+	it("deleteAgentChatSession DELETEs the exact scoped session route and returns the authoritative result", async () => {
+		if (chatOwner.kind !== "chat") throw new Error("fixture must be a chat owner");
+		respondWith(200, {
+			deletedThreadId: "thread-chat-1",
+			wasActive: true,
+			sessions: [threadWire("thread-chat-2")],
+			activeThread: threadWire("thread-chat-2"),
+		});
+		const result = await chatApi.deleteAgentChatSession(
+			chatOwner.chatId, chatOwner.branchId, chatOwner.agentKind, "thread-chat-1",
+		);
+		expect(capturedUrl).toContain(`${chatBase()}/sessions/thread-chat-1`);
+		expect(capturedInit?.method).toBe("DELETE");
+		expect(result.deletedThreadId).toBe("thread-chat-1");
+		expect(result.activeThread?.id).toBe("thread-chat-2");
+	});
+
+	it("deleteSession capability is wired on all built-in AgentShell hosts", () => {
+		expect(getAgentHost("sidechat-ooc").transport.deleteSession).toBeDefined();
+		expect(getAgentHost("experience").transport.deleteSession).toBeDefined();
+		expect(getAgentHost("script").transport.deleteSession).toBeDefined();
+	});
+
+	it("experience and script deleteSession routes target the script-owner DELETE endpoint and clear legacy experience drafts", async () => {
+		const owner: AgentThreadOwner = { kind: "script", scriptId: "script-del-1" };
+		const draftKey = "vt:experience-copilot-draft:thread-exp-1";
+		const previousDraft = localStorage.getItem(draftKey);
+		localStorage.setItem(draftKey, JSON.stringify({ _v: 2, activities: [], round: null }));
+		try {
+			respondWith(200, {
+				deletedThreadId: "thread-exp-1",
+				wasActive: false,
+				sessions: [threadWire("thread-exp-2")],
+				activeThread: threadWire("thread-exp-2"),
+			});
+			const expResult = await getAgentHost("experience").transport.deleteSession!(owner, "thread-exp-1");
+			expect(capturedUrl).toContain("/api/experience-copilot/script/script-del-1/sessions/thread-exp-1");
+			expect(capturedInit?.method).toBe("DELETE");
+			expect(expResult.deletedThreadId).toBe("thread-exp-1");
+			expect(localStorage.getItem(draftKey)).toBeNull();
+
+			respondWith(200, {
+				deletedThreadId: "thread-scr-1",
+				wasActive: true,
+				sessions: [],
+				activeThread: null,
+			});
+			const scrResult = await getAgentHost("script").transport.deleteSession!(owner, "thread-scr-1");
+			expect(capturedUrl).toContain("/api/experience-copilot/script/script-del-1/sessions/thread-scr-1");
+			expect(capturedInit?.method).toBe("DELETE");
+			expect(scrResult.activeThread).toBeNull();
+
+			respondWith(200, { deletedThreadId: "t-a", wasActive: false, sessions: [], activeThread: null });
+			await experienceApi.deleteExperienceCopilotSession("script-del-1", "t-a");
+			expect(capturedUrl).toContain("/api/experience-copilot/script/script-del-1/sessions/t-a");
+			expect(capturedInit?.method).toBe("DELETE");
+
+			respondWith(200, { deletedThreadId: "t-b", wasActive: false, sessions: [], activeThread: null });
+			await scriptApi.deleteScriptAgentSession("script-del-1", "t-b");
+			expect(capturedUrl).toContain("/api/experience-copilot/script/script-del-1/sessions/t-b");
+			expect(capturedInit?.method).toBe("DELETE");
+		} finally {
+			if (previousDraft === null) localStorage.removeItem(draftKey);
+			else localStorage.setItem(draftKey, previousDraft);
+		}
 	});
 });
 
