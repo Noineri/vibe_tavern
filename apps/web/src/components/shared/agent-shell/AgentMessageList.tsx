@@ -37,6 +37,7 @@ import { useOptionalAgentFeedUiStateStore, useAgentFeedDisclosure } from "./agen
 const EMPTY: AgentToolActivity[] = [];
 const EMPTY_FEED: AgentFeedEntry[] = [];
 const EMPTY_ATTACHMENTS: readonly Attachment[] = [];
+const EMPTY_PENDING_PROMPT_PRESETS: readonly { presetId: string; displayName: string }[] = [];
 const EMPTY_MESSAGES: ExperienceCopilotMessageWire[] = [];
 const EMPTY_HIDDEN_IDS: ReadonlySet<string> = new Set();
 // Virtuoso requires a positive inverse index. This is coordinate headroom,
@@ -71,6 +72,7 @@ export interface AgentMessageListProps {
   renderEventSummary?: (event: AgentFeedEventSummary) => ReactNode;
   pendingUserContent: string;
   pendingUserAttachments?: readonly Attachment[];
+  pendingUserPromptPresets?: readonly { presetId: string; displayName: string }[];
   isSending?: boolean;
   isRegenerating?: boolean;
   hiddenRegeneratedIds?: readonly string[] | null;
@@ -94,6 +96,7 @@ export interface AgentMessageListProps {
 export function AgentMessageList({
   kind, threadId, messages: legacyMessages = EMPTY_MESSAGES, pageWindows, renderEventSummary, searchNavigation,
   pendingUserContent, pendingUserAttachments = EMPTY_ATTACHMENTS,
+  pendingUserPromptPresets = EMPTY_PENDING_PROMPT_PRESETS,
   isSending = false, isRegenerating = false, hiddenRegeneratedIds = null,
   onAnswer, pendingAskAnswer = null, pendingPermissionAnswer = null,
   turnRow, onEditLast, onEditAssistant, turnFailure = null, onRetryTurn,
@@ -164,7 +167,10 @@ export function AgentMessageList({
   }, [visibleMessages, activeHiddenIds, isRegenerating, lastUserVisibleIndex]);
   const hideActive = isRegenerating || activeHiddenIds.size > 0;
   const hasPendingText = liveText.trim().length > 0;
-  const hasPendingUserContent = pendingUserContent.trim().length > 0 || pendingUserAttachments.length > 0;
+  const hasPendingUserContent =
+    pendingUserContent.trim().length > 0
+    || pendingUserAttachments.length > 0
+    || pendingUserPromptPresets.length > 0;
   const hasLiveReasoning = liveReasoning.trim().length > 0;
   const liveTurnHasVisibleText = useMemo(() => {
     if (hasPendingUserContent) return false;
@@ -183,7 +189,13 @@ export function AgentMessageList({
   // the old flex-column caption/message pair would acquire a new 12px gap.
   const historyUnits = useMemo(() => agentFeedRenderUnits({ model, hiddenMessageIds: hiddenIds, hideTrailingAnchors: hideActive }).filter((unit) => {
     if (unit.kind === "caption") return hostTitle !== null && (unit.slotId === "trailing" || model.anchoredIds.has(unit.slotId));
-    if (unit.kind === "message") return unit.message.content.trim().length > 0 || (unit.message.attachments?.length ?? 0) > 0;
+    if (unit.kind === "message") {
+      return (
+        unit.message.content.trim().length > 0
+        || (unit.message.attachments?.length ?? 0) > 0
+        || (unit.message.role === "user" && (unit.message.promptAttachments?.length ?? 0) > 0)
+      );
+    }
     return true;
   }), [model, hiddenIds, hideActive, hostTitle !== null]);
   // DMT-32: every permission request this thread currently renders anywhere —
@@ -330,10 +342,12 @@ export function AgentMessageList({
     if (historical !== undefined) return historical;
     const unit = unitById.get(id)!;
     let node: ReactNode;
-    if (unit.kind === "pending-user") node = <AgentMessageBlock messageMarkup={messageMarkup} message={syntheticAgentMessage({
-      id: PENDING_USER_MESSAGE_ID, threadId, role: "user", content: pendingUserContent,
-      ...(pendingUserAttachments.length ? { attachments: pendingUserAttachments } : {}),
-    })} />;
+    if (unit.kind === "pending-user") node = <AgentMessageBlock messageMarkup={messageMarkup}
+      pendingPromptPresets={pendingUserPromptPresets}
+      message={syntheticAgentMessage({
+        id: PENDING_USER_MESSAGE_ID, threadId, role: "user", content: pendingUserContent,
+        ...(pendingUserAttachments.length ? { attachments: pendingUserAttachments } : {}),
+      })} />;
     else if (unit.kind === "live-caption") node = <AgentHostCaption title={hostTitle!} reasoning={hasLiveReasoning ? liveReasoning : null} stateKey={unit.unitId} />;
     else if (unit.kind === "live-reasoning") node = <div className="flex flex-wrap items-center gap-2.5" data-role="assistant" data-testid="copilot-pending-reasoning-row">
       <MessageReasoning reasoning={liveReasoning} reasoningDurationMs={null} variant="inline" open={fallbackReasoning.open} onOpenChange={fallbackReasoning.toggle} />
@@ -355,7 +369,7 @@ export function AgentMessageList({
       }
     } else return null;
     return <div className="px-4 pt-3">{node}</div>;
-  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, hostTitle,
+  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, pendingUserPromptPresets, hostTitle,
     hasLiveReasoning, liveReasoning, fallbackReasoning.open, fallbackReasoning.toggle, liveText, turnFailure,
     visibleMessages, isSending, onRetryTurn, activityById, liveToolActivities, kind, anchorCtx, feedById]);
 

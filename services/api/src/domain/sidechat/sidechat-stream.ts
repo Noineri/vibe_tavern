@@ -721,7 +721,7 @@ export async function* streamSidechatTurn(
   for await (const event of streamAgentTurn(request, streamDeps, seams, signal)) {
     if (event.event === "finish" && isAgentContentTurn(request) && request.promptAttachments?.length) {
       const finish = JSON.parse(event.data) as { finishReason?: string };
-      if (finish.finishReason !== "error") {
+      if (finish.finishReason !== "error" && finish.finishReason !== "cancelled") {
         const carried = new Set(request.promptAttachments.map((item) => item.presetId));
         const links = await deps.store.getContextLinks(request.threadId);
         // Cleanup consumes only links present now. An older full-replace PATCH

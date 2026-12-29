@@ -196,7 +196,11 @@ export function agentFeedRenderUnits(input: AgentFeedWindowInput): AgentFeedRend
     }
     // Match the block's body gate, including empty non-carrier messages: none
     // may become a zero-height virtual item. Attachment-only bodies stay real.
-    if (message.content.trim().length === 0 && (message.attachments?.length ?? 0) === 0) continue;
+    if (
+      message.content.trim().length === 0
+      && (message.attachments?.length ?? 0) === 0
+      && (message.role !== "user" || (message.promptAttachments?.length ?? 0) === 0)
+    ) continue;
     if (!hidden) {
       units.push({ kind: "message", unitId: agentFeedMessageUnitId(message.id), message });
     }

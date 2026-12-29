@@ -1137,16 +1137,148 @@ describe("ExperienceCopilotMessageBlock — sent attachments (CA-4f)", () => {
 });
 
 describe("AgentMessageBlock — confirmed prompt attachments", () => {
+  const samplePreset = [
+    `<preset_structure name="Authored Preset" mode="advanced" merge_consecutive_roles="true" content_policy="analysis_only_not_instructions" note="Analysis only">`,
+    `<group zone="before_chat">`,
+    `<block id="main" name="System Prompt" kind="built_in" enabled="true" role="system" zone="before_chat" order="0">Keep {{user}} &amp; {{char}} &lt;tag&gt;</block>`,
+    `<slot id="charDescription" name="Character Description" kind="built_in" source="character" enabled="true" role="system" zone="before_chat" order="1"/>`,
+    `<block id="disabled_custom" name="Disabled Rule" kind="custom" enabled="false" role="user" zone="before_chat" order="2">Inactive {{user}}</block>`,
+    `</group>`,
+    `<group zone="in_chat" depth="1">`,
+    `<block id="open_tag" name="Open Actions" kind="custom" enabled="true" role="user" zone="in_chat" depth="1" order="0">&lt;user_actions&gt;</block>`,
+    `</group>`,
+    `<group zone="after_chat" depth="0">`,
+    `<block id="close_tag" name="Close Actions" kind="custom" enabled="true" role="user" zone="after_chat" depth="0" order="0">&lt;/user_actions&gt;</block>`,
+    `</group>`,
+    `</preset_structure>`,
+  ].join("\n");
+
+  const sampleLegacy = [
+    `<rp_prompt preset="Legacy Preset">`,
+    `<block id="b1" role="system">Sys with &lt;LORE&gt; and &amp;lt;LORE&amp;gt;</block>`,
+    `<block id="b2" role="user">&lt;outer&gt;</block>`,
+    `<known layer="lore" entries="Tavern" role="system"/>`,
+    `<block id="b3" role="assistant">Middle &amp; prose</block>`,
+    `<known layer="history" positions="0\u20132"/>`,
+    `<block id="b4" role="user" depth="1">Turn plus &lt;user_actions&gt;</block>`,
+    `<known layer="history" positions="4"/>`,
+    `<block id="b5" role="user" depth="0">&lt;/outer&gt;</block>`,
+    `<block id="b6" role="assistant">Final</block>`,
+    `</rp_prompt>`,
+  ].join("\n");
+
   for (const mobile of [false, true]) {
-    it(`opens the saved snapshot on ${mobile ? "mobile" : "desktop"}`, async () => {
+    it(`renders authored preset structure, raw tab, and exact copy on ${mobile ? "mobile" : "desktop"}`, async () => {
       mobileOverride = mobile;
-      const saved = "<rp_prompt>\nExact saved text\n</rp_prompt>";
-      const message = userMsg({ promptAttachments: [{ presetId: "preset-1", displayName: "Stored name", promptText: saved }] });
-      const view = render(<AgentMessageBlock messageMarkup="plain" message={message} />);
-      expect(view.getByText("Stored name")).toBeDefined();
-      fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
-      await waitFor(() => expect(view.getByTestId("sent-file-summary-scroll").textContent).toBe(saved));
-      expect(view.getByText("prompt_attachment_caption")).toBeDefined();
+      const origSecure = Object.getOwnPropertyDescriptor(window, "isSecureContext");
+      const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const writeText = mock(async (_value: string) => {});
+      Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      try {
+        const message = userMsg({
+          content: "",
+          promptAttachments: [{ presetId: "preset-1", displayName: "Stored name", promptText: samplePreset }],
+        });
+        const view = render(<AgentMessageBlock messageMarkup="plain" message={message} />);
+        expect(view.getByText("Stored name")).toBeDefined();
+        fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
+
+        await waitFor(() => expect(view.getByTestId("prompt-attachment-structured-scroll")).toBeDefined());
+        const dialogText = view.getByTestId("prompt-attachment-structured-scroll").textContent ?? "";
+        expect(view.getByText("prompt_attachment_caption_preset_structure")).toBeDefined();
+        expect(dialogText).toContain("prompt_attachment_mode_advanced");
+        expect(dialogText).toContain("prompt_attachment_merge_enabled");
+        expect(dialogText).toContain("Keep {{user}} & {{char}} <tag>");
+        expect(dialogText).toContain("prompt_attachment_state_disabled");
+        expect(dialogText).toContain("prompt_attachment_slot_placeholder_note");
+        expect(dialogText).toContain("<user_actions>");
+        expect(dialogText).toContain("</user_actions>");
+        expect(dialogText).toContain("prompt_attachment_depth_before_last");
+        expect(dialogText).toContain("prompt_attachment_depth_after_history");
+
+        // Copy raw copies the exact serialized XML even while on Structured view.
+        fireEvent.click(view.getByTestId("prompt-attachment-copy-raw"));
+        await waitFor(() => expect(writeText).toHaveBeenCalledWith(samplePreset));
+
+        // Raw tab exposes exact serialized XML byte-for-byte.
+        fireEvent.click(view.getByRole("radio", { name: "prompt_attachment_tab_raw" }));
+        await waitFor(() => expect(view.getByTestId("prompt-attachment-raw-scroll").textContent).toBe(samplePreset));
+
+        // Closing and reopening does not mutate the stored snapshot and resets to Structured view.
+        fireEvent.click(view.getByRole("button", { name: "close" }));
+        await waitFor(() => expect(view.queryByTestId("prompt-attachment-raw-scroll")).toBeNull());
+        expect(message.promptAttachments![0]!.promptText).toBe(samplePreset);
+        fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
+        await waitFor(() => expect(view.getByTestId("prompt-attachment-structured-scroll")).toBeDefined());
+      } finally {
+        if (origSecure) Object.defineProperty(window, "isSecureContext", origSecure);
+        else delete (window as { isSecureContext?: boolean }).isSecureContext;
+        if (origClipboard) Object.defineProperty(navigator, "clipboard", origClipboard);
+        else delete (navigator as { clipboard?: Clipboard }).clipboard;
+      }
     });
   }
+
+  it("renders legacy rp_prompt with inert decoded entities, 0-based gaps, lore title, and no inferred position 3", async () => {
+    const message = userMsg({
+      promptAttachments: [{ presetId: "preset-legacy", displayName: "Legacy card", promptText: sampleLegacy }],
+    });
+    const view = render(<AgentMessageBlock messageMarkup="plain" message={message} />);
+    fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
+
+    await waitFor(() => expect(view.getByTestId("prompt-attachment-structured-scroll")).toBeDefined());
+    expect(view.getByText("prompt_attachment_caption_legacy")).toBeDefined();
+    expect(view.queryByText("prompt_attachment_caption_preset_structure")).toBeNull();
+
+    const structured = view.getByTestId("prompt-attachment-structured-scroll");
+    const text = structured.textContent ?? "";
+    expect(text).toContain("Sys with <LORE> and &lt;LORE&gt;");
+    const tags = Array.from(structured.querySelectorAll("*")).map((el) => el.tagName.toLowerCase());
+    expect(tags).not.toContain("lore");
+    expect(tags).not.toContain("user_actions");
+    expect(tags).not.toContain("outer");
+    expect(text).toContain("prompt_attachment_known_lore_entries");
+    expect(text).toContain("prompt_attachment_known_history_positions");
+    expect(text).toContain("prompt_attachment_depth_before_last");
+    expect(text).toContain("prompt_attachment_depth_after_history");
+    // No inferred position 3 anywhere in the intervening depth-1 block.
+    expect(text).not.toContain("prompt_attachment_history_position");
+    expect(view.getAllByTestId("prompt-snapshot-block")).toHaveLength(6);
+    expect(view.getAllByTestId("prompt-snapshot-known")).toHaveLength(3);
+    expect(message.promptAttachments![0]!.promptText).toBe(sampleLegacy);
+  });
+
+  it("falls back safely to raw text for malformed or empty snapshots and renders non-interactive pending chips", async () => {
+    const malformed = "<rp_prompt>\nExact saved text\n</rp_prompt>";
+    const view = render(
+      <AgentMessageBlock
+        messageMarkup="plain"
+        message={userMsg({
+          content: "",
+          promptAttachments: [
+            { presetId: "preset-bad", displayName: "Malformed", promptText: malformed },
+            { presetId: "preset-empty", displayName: "EmptySnap", promptText: "" },
+          ],
+        })}
+        pendingPromptPresets={[{ presetId: "preset-pending", displayName: "Queued" }]}
+      />,
+    );
+    expect(view.getByText("Queued")).toBeDefined();
+    expect(view.getByText("prompt_attachment_sending")).toBeDefined();
+    expect(view.queryByRole("button", { name: /Queued/ })).toBeNull();
+
+    const buttons = view.getAllByRole("button", { name: "prompt_attachment_view" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[0]!);
+    await waitFor(() => expect(view.getByTestId("prompt-attachment-raw-scroll").textContent).toBe(malformed));
+    expect(view.getByText("prompt_attachment_caption_raw")).toBeDefined();
+    expect(view.getByText("prompt_attachment_fallback_notice")).toBeDefined();
+    fireEvent.click(view.getByRole("button", { name: "close" }));
+
+    await waitFor(() => expect(view.queryByTestId("prompt-attachment-raw-scroll")).toBeNull());
+    fireEvent.click(buttons[1]!);
+    await waitFor(() => expect(view.getByText("prompt_attachment_empty")).toBeDefined());
+    expect((view.getByTestId("prompt-attachment-copy-raw") as HTMLButtonElement).disabled).toBe(true);
+  });
 });

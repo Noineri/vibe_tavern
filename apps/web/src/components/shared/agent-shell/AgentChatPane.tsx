@@ -319,6 +319,22 @@ export function AgentChatPane({
   const attachmentActions = threadId !== null
     ? { threadId, providerProfileId, ...(model !== undefined ? { model } : {}), refreshMessages }
     : null;
+  const pendingUserPromptPresets = useMemo(
+    () =>
+      ctrl.pendingUserPromptPresetIds.map((presetId) => ({
+        presetId,
+        displayName: catalog.find((item) => item.targetType === "prompt_preset" && item.id === presetId)?.label ?? presetId,
+      })),
+    [ctrl.pendingUserPromptPresetIds, catalog],
+  );
+  // Move in-flight submitted presets onto the pending user row instead of
+  // showing the same chip in both the composer and the pending row; the link
+  // itself stays intact until the turn succeeds (cancel/failure restores it).
+  const composerPinnedContext = useMemo(() => {
+    if (!ctrl.isSending || ctrl.pendingUserPromptPresetIds.length === 0) return pinnedContext;
+    const inFlight = new Set(ctrl.pendingUserPromptPresetIds);
+    return pinnedContext.filter((item) => item.targetType !== "prompt_preset" || !inFlight.has(item.targetId));
+  }, [pinnedContext, ctrl.isSending, ctrl.pendingUserPromptPresetIds]);
   const contentAdapter = useMemo(() => host.composerContent?.(hostCtx), [host.composerContent, hostCtx]);
   const composerTopSlot = composerTopSlotOverride === undefined
     ? host.composerTopSlot?.({ ...hostCtx, answeringAsk }) : composerTopSlotOverride;
@@ -432,6 +448,7 @@ export function AgentChatPane({
               searchNavigation={host.transport.search !== undefined ? { sessionKey: agentFeedSessionKey(kind, ownerKey, threadId), search } : undefined}
               pendingUserContent={ctrl.pendingUserContent}
               pendingUserAttachments={ctrl.pendingUserAttachments}
+              pendingUserPromptPresets={pendingUserPromptPresets}
               isSending={ctrl.isSending}
               // AP-29 follow-up 2: a regenerate in flight hides the replaced
               // turn (the server already deleted it) and streams the new turn
@@ -489,7 +506,7 @@ export function AgentChatPane({
               onProviderChange={handleProviderChange}
               modelCaption={modelCaption}
               mentionCatalog={catalog}
-              pinnedContext={pinnedContext}
+              pinnedContext={composerPinnedContext}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}
@@ -509,7 +526,7 @@ export function AgentChatPane({
               onProviderChange={handleProviderChange}
               modelCaption={modelCaption}
               mentionCatalog={catalog}
-              pinnedContext={pinnedContext}
+              pinnedContext={composerPinnedContext}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}

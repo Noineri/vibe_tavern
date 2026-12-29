@@ -9,6 +9,7 @@
  * fetch/SSE router, so the stream lifecycle is observed at the HTTP boundary.
  */
 import { afterAll, beforeEach, describe, test, expect, mock, spyOn } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 
 import type { CopilotStreamOpts } from "../../../api/experience-copilot-api.js";
 import type { RevealScheduler } from "../../../lib/streaming-reveal.js";
@@ -550,6 +551,79 @@ describe("useExperienceCopilotController — attachments (CA-4e3)", () => {
       await pending;
     });
     expect(result.current.pendingUserAttachments).toEqual([]);
+  });
+
+  test("pendingUserPromptPresetIds tracks in-flight presets and reconciles only on finished non-cancelled turns", async () => {
+    const onPromptAttachmentsSent = mock(() => {});
+    const savedFetch = globalThis.fetch;
+    const queue: Array<() => Promise<Response>> = [];
+    globalThis.fetch = testFetch(async () => {
+      const next = queue.shift();
+      if (!next) throw new Error("Unexpected fetch");
+      return next();
+    });
+
+    try {
+      // 1. Cancelled finish keeps preset link unconsumed and clears pending IDs.
+      let emitCancelled!: () => void;
+      queue.push(() => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          const enc = new TextEncoder();
+          emitCancelled = () => {
+            ctrl.enqueue(enc.encode('event: finish\ndata: {"finishReason":"cancelled"}\n\n'));
+            ctrl.close();
+          };
+        },
+      }), { status: 200, headers: { "Content-Type": "text/event-stream" } })));
+      queue.push(() => Promise.resolve(sseResponse(['event: finish\ndata: {"finishReason":"error"}\n\n'])));
+      queue.push(() => Promise.resolve(sseResponse(['event: finish\ndata: {"finishReason":"stop"}\n\n'])));
+      queue.push(() => Promise.resolve(sseResponse([])));
+
+      const { result } = renderHook(() =>
+        useAgentController({
+          transport: testTransport,
+          kind: "experience",
+          threadId: THREAD,
+          providerProfileId: PROVIDER,
+          onPromptAttachmentsSent,
+        }),
+      );
+
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = result.current.handleSend("hello", { promptAttachments: [{ presetId: "preset_1" }] });
+        await Promise.resolve();
+      });
+      expect(result.current.pendingUserPromptPresetIds).toEqual(["preset_1"]);
+      await act(async () => {
+        emitCancelled();
+        await pending;
+      });
+      expect(result.current.pendingUserPromptPresetIds).toEqual([]);
+      expect(onPromptAttachmentsSent).not.toHaveBeenCalled();
+
+      // 2. Error finish keeps preset link unconsumed.
+      await act(async () => {
+        await result.current.handleSend("retry", { promptAttachments: [{ presetId: "preset_1" }] });
+      });
+      expect(onPromptAttachmentsSent).not.toHaveBeenCalled();
+
+      // 3. Successful finish reconciles submitted preset IDs once.
+      await act(async () => {
+        await result.current.handleSend("complete", { promptAttachments: [{ presetId: "preset_1" }] });
+      });
+      expect(result.current.pendingUserPromptPresetIds).toEqual([]);
+      expect(onPromptAttachmentsSent).toHaveBeenCalledTimes(1);
+      expect(onPromptAttachmentsSent).toHaveBeenCalledWith(["preset_1"]);
+
+      // 4. EOF without an explicit finish event never consumes preset IDs.
+      await act(async () => {
+        await result.current.handleSend("eof", { promptAttachments: [{ presetId: "preset_2" }] });
+      });
+      expect(onPromptAttachmentsSent).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
   });
 
   test("an answer never carries attachments even when the options hold them", async () => {

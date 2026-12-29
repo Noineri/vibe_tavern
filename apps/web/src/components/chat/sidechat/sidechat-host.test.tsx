@@ -892,7 +892,7 @@ describe("sidechat-host — prompt preset pins (SC-23d)", () => {
     await waitFor(() => expect(confirmed.getByText("Stored RP")).toBeTruthy());
     expect(confirmed.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull();
     fireEvent.click(confirmed.getByRole("button", { name: /prompt_attachment_view/ }));
-    await waitFor(() => expect(confirmed.getByTestId("sent-file-summary-scroll").textContent).toBe("<rp_prompt>saved</rp_prompt>"));
+    await waitFor(() => expect(confirmed.getByTestId("prompt-attachment-raw-scroll").textContent).toBe("<rp_prompt>saved</rp_prompt>"));
   });
 
   it("unpinning a preset PATCHes the filtered set and removes its chip", async () => {

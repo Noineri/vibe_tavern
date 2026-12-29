@@ -152,6 +152,9 @@ export interface AgentController extends AgentTurnActions {
    *  with) `pendingUserContent`, so the optimistic bubble shows the chips and
    *  the settle refetch swaps in the persisted row's identical attachments. */
   pendingUserAttachments: readonly Attachment[];
+  /** Pending preset IDs submitted with the current optimistic send so the
+   *  chip moves cleanly to the pending user row until the turn settles. */
+  pendingUserPromptPresetIds: readonly string[];
   /** TAG-9: the optimistic resolution of the just-answered `ask_user` card
    *  (status flipped immediately on submit so the card does not wait for the
    *  settle+refetch round-trip). Cleared at the next turn start or thread
@@ -199,6 +202,7 @@ export function useAgentController(
   const [pendingUserContent, setPendingUserContent] = useState("");
   // CA-4e3: the optimistic bubble's attachments (see the interface doc).
   const [pendingUserAttachments, setPendingUserAttachments] = useState<readonly Attachment[]>([]);
+  const [pendingUserPromptPresetIds, setPendingUserPromptPresetIds] = useState<readonly string[]>([]);
   // TAG-9: the optimistic resolution of the just-answered ask card (see the
   // interface doc for the rollback/convergence contract).
   const [pendingAskAnswer, setPendingAskAnswer] = useState<AgentPendingAskAnswer | null>(null);
@@ -323,6 +327,7 @@ export function useAgentController(
     clearOptimistic: () => {
       setPendingUserContent("");
       setPendingUserAttachments([]);
+      setPendingUserPromptPresetIds([]);
       setPendingAskAnswer(null);
       setPendingPermissionAnswer(null);
     },
@@ -334,6 +339,7 @@ export function useAgentController(
       setIsSending(false);
       setPendingUserContent("");
       setPendingUserAttachments([]);
+      setPendingUserPromptPresetIds([]);
     },
     settled: (result, error) => {
       if (threadId === null) return;
@@ -358,6 +364,7 @@ export function useAgentController(
       // then omitted from the body below).
       const attachments = opts?.attachments ?? [];
       const hasAttachments = attachments.length > 0;
+      const promptPresetIds = opts?.promptAttachments?.map((item) => item.presetId) ?? [];
 
       // Silent guards (no toast): no text AND no attachments, missing thread,
       // already sending.
@@ -374,6 +381,7 @@ export function useAgentController(
       isSendingRef.current = true;
       const failureKey = agentThreadKey(kind, threadId);
       let requestStarted = false;
+      let sawFinishEvent = false;
       let planTarget: ProviderPlanRecoveryTarget | undefined;
       const ownSaved: CopilotStreamOpts["onUserMessageSaved"] = dispatch
         ? ({ messageId }) => dispatch.saved(messageId)
@@ -396,6 +404,7 @@ export function useAgentController(
         useAgentLiveStreamStore.getState().clearLiveStreamText(kind, threadId);
         setPendingUserContent(sendContent);
         setPendingUserAttachments(attachments);
+        setPendingUserPromptPresetIds(promptPresetIds);
 
         const request: Parameters<AgentHostTransport["sendStream"]>[1] = {
           // CA-4e3: an attachment-only send omits `content` (the schema
@@ -430,12 +439,9 @@ export function useAgentController(
           // are rebuilt without it; Stop cannot revoke an actual saved row.
           ...(ownSaved ? { onUserMessageSaved: ownSaved } : {}),
           onFinish: () => {
-            // Owner contract: success clears; failure keeps for retry. An SSE error's
-            // phase is indistinguishable, so pending honestly means it will attach
-            // to the next message. Regenerations and compactions never submit chips.
-            if (attachment.isCurrent(controller, threadId) && opts?.promptAttachments?.length) {
-              onPromptAttachmentsSent?.(opts.promptAttachments.map((item) => item.presetId));
-            }
+            // Defer clearing until streamResult settles so cancelled/error finish
+            // reasons keep pending preset chips for retry.
+            sawFinishEvent = true;
           },
         };
         requestStarted = true;
@@ -469,7 +475,14 @@ export function useAgentController(
         writeTurnFailure(failureKey, null);
         // reader.cancel() can resolve as EOF before its abort rejection wins;
         // that default "stop" must not turn explicit Stop into success.
-        onTurnSettled?.(streamResult.finishReason !== "cancelled" && !controller.signal.aborted);
+        const settledOk =
+          streamResult.finishReason !== "cancelled"
+          && streamResult.finishReason !== "error"
+          && !controller.signal.aborted;
+        if (sawFinishEvent && settledOk && promptPresetIds.length > 0) {
+          onPromptAttachmentsSent?.(promptPresetIds);
+        }
+        onTurnSettled?.(settledOk);
       } catch (error) {
         if (!attachment.isCurrent(controller, threadId)) return;
         if (controller.signal.aborted) {
@@ -495,6 +508,7 @@ export function useAgentController(
           abortRef.current = null;
           setPendingUserContent("");
           setPendingUserAttachments([]);
+          setPendingUserPromptPresetIds([]);
         }
       }
     },
@@ -728,5 +742,5 @@ export function useAgentController(
 
   const handleCancel = attachment.cancel;
 
-  return { isSending, pendingUserContent, pendingUserAttachments, pendingAskAnswer, pendingPermissionAnswer, turnFailure, handleSend, handleAnswer, handleRegenerate: turnActions.handleRegenerate, handleDeleteTurn: turnActions.handleDeleteTurn, handleEditAssistant: turnActions.handleEditAssistant, handleEditLast: turnActions.handleEditLast, pendingDelete: turnActions.pendingDelete, requestDeleteTurn: turnActions.requestDeleteTurn, confirmDeleteTurn: turnActions.confirmDeleteTurn, cancelDeleteTurn: turnActions.cancelDeleteTurn, isRegenerating: turnActions.isRegenerating, hiddenRegeneratedIds: turnActions.hiddenRegeneratedIds, handleCancel };
+  return { isSending, pendingUserContent, pendingUserAttachments, pendingUserPromptPresetIds, pendingAskAnswer, pendingPermissionAnswer, turnFailure, handleSend, handleAnswer, handleRegenerate: turnActions.handleRegenerate, handleDeleteTurn: turnActions.handleDeleteTurn, handleEditAssistant: turnActions.handleEditAssistant, handleEditLast: turnActions.handleEditLast, pendingDelete: turnActions.pendingDelete, requestDeleteTurn: turnActions.requestDeleteTurn, confirmDeleteTurn: turnActions.confirmDeleteTurn, cancelDeleteTurn: turnActions.cancelDeleteTurn, isRegenerating: turnActions.isRegenerating, hiddenRegeneratedIds: turnActions.hiddenRegeneratedIds, handleCancel };
 }

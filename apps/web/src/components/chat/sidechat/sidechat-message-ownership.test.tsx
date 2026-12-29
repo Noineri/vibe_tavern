@@ -450,16 +450,20 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		expect((body.attachments as Attachment[]).map((a) => a.name)).toEqual(["notes.md"]);
 
 		// BEFORE user-message-saved: plain sidechat send (no quote drafts) clears
-		// the draft file chip immediately on Send, while preset & character pills remain.
-		expect(view.getByTestId("copilot-context-pill-prompt_preset-pp1")).toBeTruthy();
+		// the draft file chip immediately on Send, moves the submitted preset chip
+		// onto the pending user row (not duplicated in the composer), and keeps the
+		// character pin above the composer.
+		expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull();
 		expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy();
 		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("notes.md");
 
-		// Baseline pending row shows text + file chip, NO preset chip.
+		// Pending row shows text + file chip + non-interactive pending preset chip.
 		const pendingList = view.getByTestId("copilot-message-list");
 		expect(pendingList.textContent).toContain("Inspect all three.");
 		expect(pendingList.textContent).toContain("notes.md");
-		expect(pendingList.textContent).not.toContain("Deep RP");
+		expect(pendingList.textContent).toContain("Deep RP");
+		expect(pendingList.textContent).toContain("prompt_attachment_sending");
+		expect(view.queryByRole("button", { name: /prompt_attachment_view/ })).toBeNull();
 
 		// Emit user-message-saved (server saved row; preset link still unconsumed until finish).
 		router.messagesByThread["thread-a"] = [
@@ -481,9 +485,10 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 			sse.handle.enqueue('event: user-message-saved\ndata: {"messageId":"u1"}\n\n');
 		});
 
-		// AFTER user-message-saved (before finish): draft file stays cleared, BOTH preset & character pills remain.
+		// AFTER user-message-saved (before finish): draft file stays cleared, preset
+		// stays on the pending row (no duplicate composer pill), character pill remains.
 		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("notes.md");
-		expect(view.getByTestId("copilot-context-pill-prompt_preset-pp1")).toBeTruthy();
+		expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull();
 		expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy();
 
 		// Finish turn: server consumes preset link, keeps character pin.
@@ -499,9 +504,10 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		const confirmedList = view.getByTestId("copilot-message-list");
 		expect(confirmedList.textContent).toContain("notes.md");
 
-		// Prompt viewer shows serialized snapshot verbatim; unsummarized file renders chip (no summary viewer).
+		// Prompt viewer shows raw fallback for malformed snapshot; unsummarized file renders chip.
 		fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
-		await waitFor(() => expect(view.getByTestId("sent-file-summary-scroll").textContent).toBe("<rp_prompt>RAW-SNAPSHOT</rp_prompt>"));
+		await waitFor(() => expect(view.getByTestId("prompt-attachment-raw-scroll").textContent).toBe("<rp_prompt>RAW-SNAPSHOT</rp_prompt>"));
+		expect(view.getByText("prompt_attachment_fallback_notice")).toBeTruthy();
 	});
 
 	it("pins missing targets, duplicate names, session switch, paged history, and reload", async () => {
@@ -565,9 +571,9 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		expect(first.getByTestId("copilot-message-list").textContent).toContain("archive.md");
 		expect(first.getByTestId("copilot-message-list").textContent).toContain("Old Preset");
 		fireEvent.click(first.getByRole("button", { name: /prompt_attachment_view/ }));
-		await waitFor(() => expect(first.getByTestId("sent-file-summary-scroll").textContent).toBe("<rp_prompt>OLDER-VIEW</rp_prompt>"));
+		await waitFor(() => expect(first.getByTestId("prompt-attachment-raw-scroll").textContent).toBe("<rp_prompt>OLDER-VIEW</rp_prompt>"));
 		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-		await waitFor(() => expect(first.queryByTestId("sent-file-summary-scroll")).toBeNull());
+		await waitFor(() => expect(first.queryByTestId("prompt-attachment-raw-scroll")).toBeNull());
 
 		// Duplicate names stay listed in @ picker even after the first ID is pinned.
 		const ta = openMention(first.getByTestId, "@Twin");
@@ -702,5 +708,59 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		expect(router.streamBodies[3]!.body.regenerate).toBe(true);
 		expect(router.messagesByThread["thread-a"]).toHaveLength(1);
 		expect(view.getByTestId("copilot-context-pill-prompt_preset-pp1")).toBeTruthy();
+	});
+
+	it("reconciles missing preset material cleanly once and keeps preset pill on cancelled finish", async () => {
+		let cancelledSse!: ReturnType<typeof createDeferredSse>;
+		router.streamResponder = async (_tid, _body, signal) => {
+			cancelledSse = createDeferredSse(signal);
+			return cancelledSse.response;
+		};
+		router.contextLinksByThread["thread-a"] = [{ targetType: "prompt_preset", targetId: "pp-missing" }];
+		router.activeThread = { ...chatThread({ id: "thread-a" }), contextLinks: router.contextLinksByThread["thread-a"] };
+
+		const view = render(withIsolatedI18n(<AgentShell kind={SIDECHAT_AGENT_KIND} owner={CHAT_OWNER} isMobile={false} />));
+		await flushSessionLoad();
+		await waitFor(() => expect(view.getByTestId("copilot-context-pill-prompt_preset-pp-missing")).toBeTruthy());
+
+		// Cancelled finish keeps the unconsumed preset pill for retry.
+		fireEvent.change(view.getByTestId("copilot-chat-input"), { target: { value: "Cancel finish" } });
+		fireEvent.click(view.getByTestId("copilot-send-btn"));
+		await waitFor(() => expect(cancelledSse).toBeDefined());
+		await cancelledSse.handle.started;
+		expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp-missing")).toBeNull();
+		expect(view.getByTestId("copilot-message-list").textContent).toContain("pp-missing");
+		await act(async () => {
+			cancelledSse.handle.enqueue('event: finish\ndata: {"finishReason":"cancelled"}\n\n');
+			cancelledSse.handle.close();
+		});
+		await waitFor(() => expect(view.getByTestId("copilot-context-pill-prompt_preset-pp-missing")).toBeTruthy());
+
+		// Successful send of a deleted preset clears the pending chip and leaves no broken viewer chip.
+		router.streamResponder = async () => {
+			router.contextLinksByThread["thread-a"] = [];
+			router.messagesByThread["thread-a"] = [
+				{
+					id: "u-missing",
+					threadId: "thread-a",
+					role: "user",
+					content: "Send missing preset",
+					toolCallsJson: null,
+					toolCallId: null,
+					reasoning: null,
+					reasoningDurationMs: null,
+					createdAt: "2026-01-01T00:00:00Z",
+				},
+			];
+			return new Response('event: finish\ndata: {"finishReason":"stop"}\n\n', {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		};
+		fireEvent.change(view.getByTestId("copilot-chat-input"), { target: { value: "Send missing preset" } });
+		fireEvent.click(view.getByTestId("copilot-send-btn"));
+		await waitFor(() => expect(view.getByTestId("copilot-message-list").textContent).toContain("Send missing preset"));
+		await waitFor(() => expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp-missing")).toBeNull());
+		expect(view.queryByRole("button", { name: /prompt_attachment_view/ })).toBeNull();
+		expect(view.getByTestId("copilot-message-list").textContent).not.toContain("pp-missing");
 	});
 });

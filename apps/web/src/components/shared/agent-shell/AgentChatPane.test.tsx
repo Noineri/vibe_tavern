@@ -186,6 +186,7 @@ function makeCtrl(over: Partial<AgentController> = {}): AgentController {
     // fields — the list reads them from the live-stream store.
     pendingUserContent: "",
     pendingUserAttachments: [],
+    pendingUserPromptPresetIds: [],
     pendingAskAnswer: null,
     pendingPermissionAnswer: null,
     handleSend: mock(),
