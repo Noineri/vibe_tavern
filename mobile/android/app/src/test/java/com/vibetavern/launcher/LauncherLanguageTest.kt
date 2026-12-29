@@ -99,6 +99,18 @@ class LauncherLanguageTest {
     }
 
     @Test
+    fun `a system message reads verbatim in every language and the fallback only when there is none`() {
+        // systemMessageOr's rule: the system's own message has no text of ours in it to
+        // translate, so its three values are the message itself — equal by the rule's own
+        // doing — and the translated fallback shows only when there is no message.
+        val offline = systemMessageOr(message = "offline", fallback = RELEASE_REASON_CHECK_FAILED)
+        assertEquals("offline", offline.get(LANGUAGE_EN))
+        assertEquals("offline", offline.get(LANGUAGE_RU))
+        assertEquals("offline", offline.get(LANGUAGE_ZH))
+        assertEquals(RELEASE_REASON_CHECK_FAILED, systemMessageOr(message = null, fallback = RELEASE_REASON_CHECK_FAILED))
+    }
+
+    @Test
     fun `the preferences file and the language key are the ones every installation already has`() {
         // The constants moved here from MainActivity: a changed value would orphan every
         // saved choice and every other saved preference of the launcher.

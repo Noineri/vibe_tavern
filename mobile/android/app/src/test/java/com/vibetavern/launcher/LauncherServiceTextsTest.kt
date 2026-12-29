@@ -13,9 +13,11 @@ import org.junit.Test
  * test, so a text added later cannot stay English alone.
  *
  * A plain-JVM test cannot reach an Android Service, so the fact is pinned on the source text,
- * as [MobilePackagingTest] pins its contracts. The sweep's call list is the plan's own; the
- * two description setters outside it (the channel's `description`, the download manager's
- * `setDescription`) carry the same rule by review — their texts are [LauncherText]s too.
+ * as [MobilePackagingTest] pins its contracts. The sweep's call list is the plan's own, and
+ * since ZH-26b it covers both description setters too: the download manager's `setDescription`
+ * is an entry of the list, and the channel's `description` needs none — it is already inside
+ * the `NotificationChannel(` argument span. What the sweep covers is no longer carried by
+ * review: a bare literal in either setter fails it, as in every swept call.
  */
 class LauncherServiceTextsTest {
     private val repoRoot = findRepoRoot(File(requireNotNull(System.getProperty("user.dir"))).canonicalFile)
@@ -47,7 +49,7 @@ class LauncherServiceTextsTest {
             File(repoRoot, "mobile/android/app/src/main/java/com/vibetavern/launcher/$name").readText()
         }
 
-    /** The calls whose argument a user-visible text travels in (the plan's list). */
+    /** The calls whose argument a user-visible text travels in (the plan's list, plus the download manager's `setDescription`). */
     private val textTakingCalls =
         listOf(
             "buildNotification",
@@ -56,6 +58,7 @@ class LauncherServiceTextsTest {
             "NotificationChannel",
             "addAction",
             "setContentText",
+            "setDescription",
             "failAndClear",
         )
 
