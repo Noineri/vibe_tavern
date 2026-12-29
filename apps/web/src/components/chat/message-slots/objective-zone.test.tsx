@@ -518,3 +518,66 @@ it("exposes clipped full text in the button through a measured themed hint", asy
     else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
   }
 });
+
+// ─── The inline edits vs an IME composition (ZH_CN_LOCALE_PLAN, ZH-24) ──────
+
+/** The zone's three inline-edit inputs are RAW `<input>` elements that handle
+ *  keys of their own — the shared primitives' guard never reaches them, so
+ *  each carries `isTextComposing` itself (swept mechanically in
+ *  lib/is-text-composing.test.ts). A composing Enter/Escape is the input
+ *  method's, not the edit's: no blur, no cancel, the draft stays put; the
+ *  same keys after the composition act exactly as before. */
+describe("ObjectiveZone inline edit — IME composition guard (ZH-24)", () => {
+  it("route task: a composing Enter commits nothing, a composing Escape cancels nothing; both act after the composition", () => {
+    seedState(ROUTE, true);
+    useHeaderZoneExpansionStore.setState({ open: { m1: { objectiveOpen: true } } });
+    const { getByText, getByDisplayValue, queryByDisplayValue } = render(<ObjectiveZone chatId="c1" messageId="m1" />);
+    fireEvent.click(getByText("Enter the forest"));
+    const input = getByDisplayValue("Enter the forest") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Enter the dark forest" } });
+    // Both composition signals: the isComposing flag and Safari's keyCode 229.
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    // Still editing, draft intact — nothing committed, nothing cancelled.
+    expect(getByDisplayValue("Enter the dark forest")).toBeTruthy();
+    expect(mocks.updateObjectiveTaskAction).not.toHaveBeenCalled();
+    // Escape after the composition cancels the edit (stored task back).
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(queryByDisplayValue("Enter the dark forest")).toBeNull();
+    expect(getByText("Enter the forest")).toBeTruthy();
+    expect(mocks.updateObjectiveTaskAction).not.toHaveBeenCalled();
+    // Enter after the composition blurs the field — the existing blur path
+    // commits the rename.
+    fireEvent.click(getByText("Enter the forest"));
+    const again = getByDisplayValue("Enter the forest") as HTMLInputElement;
+    fireEvent.change(again, { target: { value: "Enter the dark forest" } });
+    fireEvent.keyDown(again, { key: "Enter" });
+    expect(mocks.updateObjectiveTaskAction).toHaveBeenCalledWith("c1", "t2", { description: "Enter the dark forest" });
+  });
+
+  it("goals mode: the long-term and short-term inline edits ignore a composing Enter; both commit after the composition", () => {
+    seedState(GOALS, true);
+    useHeaderZoneExpansionStore.setState({ open: { m1: { objectiveOpen: true } } });
+    const view = render(<ObjectiveZone chatId="c1" messageId="m1" />);
+    // Long-term goal row.
+    fireEvent.click(view.getByText("Free the city"));
+    const longInput = view.getByDisplayValue("Free the city") as HTMLInputElement;
+    fireEvent.change(longInput, { target: { value: "Keep the city free" } });
+    fireEvent.keyDown(longInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(longInput, { key: "Enter", keyCode: 229 });
+    expect(view.getByDisplayValue("Keep the city free")).toBeTruthy();
+    expect(mocks.updateObjectiveLongTermGoalAction).not.toHaveBeenCalled();
+    fireEvent.keyDown(longInput, { key: "Enter" });
+    expect(mocks.updateObjectiveLongTermGoalAction).toHaveBeenCalledWith("c1", { description: "Keep the city free" });
+    // Short-term goal row.
+    fireEvent.click(view.getByText("Reach the gate"));
+    const shortInput = view.getByDisplayValue("Reach the gate") as HTMLInputElement;
+    fireEvent.change(shortInput, { target: { value: "Reach the eastern gate" } });
+    fireEvent.keyDown(shortInput, { key: "Enter", isComposing: true });
+    expect(view.getByDisplayValue("Reach the eastern gate")).toBeTruthy();
+    expect(mocks.updateObjectiveShortTermGoalAction).not.toHaveBeenCalled();
+    fireEvent.keyDown(shortInput, { key: "Enter" });
+    expect(mocks.updateObjectiveShortTermGoalAction).toHaveBeenCalledWith("c1", "s2", { description: "Reach the eastern gate" });
+  });
+});

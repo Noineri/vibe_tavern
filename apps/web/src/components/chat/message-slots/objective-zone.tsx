@@ -58,6 +58,7 @@ import {
 } from "../../../stores/api-actions/chat-actions.js";
 import { useT } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
+import { isTextComposing } from "../../../lib/is-text-composing.js";
 import { Ic } from "../../shared/icons.js";
 import { CustomTooltip } from "../../shared/Tooltip.js";
 import type { ObjectiveLongTermGoal, ObjectiveState, ObjectiveTask, ObjectiveTaskStatus } from "../../../api/types.js";
@@ -353,6 +354,11 @@ function RouteRow({ chatId, task }: { chatId: ChatId; task: ObjectiveTask }) {
           defaultValue={task.description}
           onBlur={(e) => void commitRename(e.target.value)}
           onKeyDown={(e) => {
+            // A composing key belongs to the input method, not the inline
+            // edit — leave the event to the IME (see the shared predicate;
+            // ZH_CN_LOCALE_PLAN, ZH-24). The same rule guards the two
+            // single-line clones below (LongTermZoneRow, ShortTermZoneRow).
+            if (isTextComposing(e)) return;
             if (e.key === "Enter") e.currentTarget.blur();
             if (e.key === "Escape") setEditing(false);
           }}
@@ -425,7 +431,8 @@ function LongTermZoneRow({ chatId, goal }: { chatId: ChatId; goal: ObjectiveLong
           autoFocus
           defaultValue={goal.description}
           onBlur={(e) => void commitRename(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setEditing(false); }}
+          // ZH-24: the same IME guard as RouteRow's — a composing key is the input method's, not the edit's.
+          onKeyDown={(e) => { if (isTextComposing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setEditing(false); }}
           className="min-w-0 flex-1 rounded border border-border2 bg-s2 px-1.5 py-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 outline-none focus:border-accent"
         />
       ) : (
@@ -484,7 +491,8 @@ function ShortTermZoneRow({ chatId, task }: { chatId: ChatId; task: ObjectiveTas
           autoFocus
           defaultValue={task.description}
           onBlur={(e) => void commitRename(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setEditing(false); }}
+          // ZH-24: the same IME guard as RouteRow's — a composing key is the input method's, not the edit's.
+          onKeyDown={(e) => { if (isTextComposing(e)) return; if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") setEditing(false); }}
           className="min-w-0 flex-1 rounded border border-border2 bg-s2 px-1.5 py-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 outline-none focus:border-accent"
         />
       ) : (

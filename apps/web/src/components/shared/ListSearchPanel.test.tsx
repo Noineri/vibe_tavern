@@ -124,3 +124,42 @@ describe("ListSearchPanel suggestions", () => {
     expect(popover.className).not.toContain("overflow-y-auto");
   });
 });
+
+/** ZH-24: the tag combobox's raw `<input>` is the one text element in the
+ *  panel that handles keys of its own — the shared SearchInput's guard never
+ *  reaches it, so the guard lives in `handleTagKeyDown` itself (swept
+ *  mechanically in lib/is-text-composing.test.ts). A composing Enter is the
+ *  input method's candidate confirmation, not the user's tag commit: it adds
+ *  no chip, clears no draft and is left to the IME (not even prevented),
+ *  while the same key after the composition commits the suggestion as
+ *  before. */
+describe("ListSearchPanel — IME composition guard (ZH-24)", () => {
+  it("a composing Enter adds no tag and is left unprevented; the same key after the composition adds it", async () => {
+    const selected: string[][] = [];
+    const view = render(
+      <ListSearchPanel
+        query=""
+        onQueryChange={() => {}}
+        selectedTags={[]}
+        onSelectedTagsChange={(tags) => selected.push(tags)}
+        availableTags={["alpha", "beta"]}
+      />,
+    );
+    const panel = within(view.baseElement);
+    const input = panel.getByPlaceholderText("search_tags_placeholder") as HTMLInputElement;
+    const user = userEvent.setup();
+    await user.click(input);
+    await user.type(input, "alp");
+    // Both composition signals: the isComposing flag and Safari's keyCode 229.
+    expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(true);
+    // No chip, draft intact — the IME kept the event.
+    expect(selected).toEqual([]);
+    expect(input.value).toBe("alp");
+    // The same Enter once the composition has ended commits the first
+    // suggestion, exactly as before the guard.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(selected).toEqual([["alpha"]]);
+    expect(input.value).toBe("");
+  });
+});
