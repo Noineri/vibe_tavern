@@ -34,6 +34,7 @@ import { mapFinalPayloadMessages } from "../../../sidechat/sidechat-context.js";
 import {
 	renderRpPromptView,
 	type RpPromptViewLayer,
+	type SidechatHeldContext,
 } from "../../../sidechat/rp-prompt-view.js";
 
 /** Same observability discipline as the other sidechat tools (CA-17/CANARY):
@@ -132,13 +133,12 @@ export interface SidechatPromptReadDeps {
 }
 
 /** The per-turn state the resolution runs against: the THREAD ROW's own chat
- *  + branch (never the request) and the sidechat's CURRENT held lore set
- *  (the context loader's one derivation — the same set its `active_lore`
- *  section rendered this turn). */
+ *  + branch (never the request) and the sidechat's CURRENT verified context
+ *  inventory (the context loader's one derivation for this turn). */
 export interface SidechatPromptReadTurnState {
 	readonly chatId: ChatId;
 	readonly branchId: ChatBranchId;
-	readonly heldLoreEntryIds: ReadonlySet<string>;
+	readonly heldContext: SidechatHeldContext;
 }
 
 // ─── The one resolution (the marker, the grant, and the unknown all read it) ─
@@ -198,7 +198,7 @@ async function resolveReplyPromptView(
 		presetName: trace.presetName,
 		messages: mapFinalPayloadMessages(trace.finalPayload, positionByMessageId, `trace ${trace.id}`),
 		layers: narrowTraceLayers(trace.assembledLayers),
-		heldLoreEntryIds: state.heldLoreEntryIds,
+		heldContext: state.heldContext,
 	});
 	if (view === null) {
 		// A trace whose frozen payload carries no messages: there is no exact
@@ -239,6 +239,7 @@ function narrowTraceLayers(layers: readonly unknown[]): RpPromptViewLayer[] {
 			sourceId: layer.sourceId,
 			sourceName: layer.sourceName,
 			...(typeof layer.injectionDepth === "number" ? { injectionDepth: layer.injectionDepth } : {}),
+			...(typeof layer.text === "string" ? { text: layer.text } : {}),
 		});
 	}
 	return narrowed;
@@ -297,7 +298,7 @@ export function buildSidechatPromptReadTools(input: {
 			description:
 				"Read the exact RP prompt that produced one reply — WITH THE USER'S PERMISSION. " +
 				"Input: the reply's `position` (the number in <rp_message position=…>), plus the `variant` number from <variant number=…> when the user means a specific swipe; omit `variant` for the currently selected swipe. " +
-				"The RP prompt is the user's material — this call never reads it silently: each call first asks the user, the turn pauses on the request, and only if the user allows do you receive the prompt (as <rp_prompt>: preset blocks and custom injects in full, the card/persona/lore/history you already hold as placeholders). " +
+				"The RP prompt is the user's material — this call never reads it silently: each call first asks the user, the turn pauses on the request, and only if the user allows do you receive the prompt (as <rp_prompt>: recorded order and role merges preserved, material verified identical to what you already hold replaced by <known …/> placeholders, changed or unique material shown in full, mixed merges wrapped in <merged role=\"…\">). " +
 				"Use it when the user asks how a reply was written (for example: by which prompt was this swipe made?). " +
 				"A reply whose exact prompt was not recorded answers unknown_prompt — say so honestly; never reconstruct a prompt by time or guessing. " +
 				"If the user denies, continue the turn without the prompt and do not ask again for the same reply.",

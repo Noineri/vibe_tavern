@@ -168,6 +168,7 @@ import { COPILOT_CONTEXT_BUDGET_TOKENS, COPILOT_RESPONSE_RESERVE_TOKENS, COPILOT
 import { RpSyncThreadNotChatOwnedError, syncBeforeUserMessage, type RpSyncDeps } from "./rp-sync.js";
 import { attachVariantsBeforeUserMessage, type VariantAttachDeps } from "./sidechat-variant-attach.js";
 import type { AttachedVariantPair, RpBranchView } from "./rp-branch-view.js";
+import { createEmptySidechatHeldContext, type SidechatHeldContext } from "./rp-prompt-view.js";
 import {
   loadSidechatContext,
   resolveSidechatPromptAttachments,
@@ -380,7 +381,7 @@ export async function* streamSidechatTurn(
   // reply-prompt read tool's state (the marker's and the granted re-run's
   // held set are the CURRENT turn's, so lore edits show on the next ask).
   let turnBranchView: RpBranchView | null = null;
-  let turnHeldLoreEntryIds: ReadonlySet<string> = new Set();
+  let turnHeldContext: SidechatHeldContext = createEmptySidechatHeldContext();
   // DMT-24b: the granted swipe run's ABSORBED outcome — written by the
   // runWaitTool seam (the executor reads the delegate result), read after the
   // loop completes to emit the answer stream's tail frame. Per-turn state of
@@ -414,7 +415,7 @@ export async function* streamSidechatTurn(
     loadContext: async (thread) => {
       const loaded = await loadSidechatTurnContext(deps, thread.id, request.attachedVariants);
       turnBranchView = loaded.branchView;
-      turnHeldLoreEntryIds = loaded.heldLoreEntryIds;
+      turnHeldContext = loaded.heldContext;
       const promptAttachments = isAgentContentTurn(request)
         ? await resolveSidechatPromptAttachments(deps.context, thread.id, request.promptAttachments ?? [])
         : [];
@@ -515,7 +516,7 @@ export async function* streamSidechatTurn(
       const promptReadState: SidechatPromptReadTurnState = {
         chatId: brandId<ChatId>(thread.chatId),
         branchId: brandId<ChatBranchId>(thread.branchId),
-        heldLoreEntryIds: kindContext.heldLoreEntryIds,
+        heldContext: kindContext.heldContext,
       };
       const search =
         deps.searchStoreReads !== undefined
@@ -708,7 +709,7 @@ export async function* streamSidechatTurn(
         {
           chatId: brandId<ChatId>(thread.chatId),
           branchId: brandId<ChatBranchId>(thread.branchId),
-          heldLoreEntryIds: turnHeldLoreEntryIds,
+          heldContext: turnHeldContext,
         },
         toolInput,
       );

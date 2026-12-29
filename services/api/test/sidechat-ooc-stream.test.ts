@@ -1905,6 +1905,221 @@ describe("streamSidechatTurn read_message_prompt permission split-turn (SC-23e)"
 			"permission request being answered was not found",
 		);
 	});
+
+	it("Step 3: inspects a non-selected swipe by number under a shared preset name with exact coverage, mixed merges, denial, missing trace, and unchanged RP payloads", async () => {
+		const char = await stores.characters.create({
+			name: "Alden",
+			description: "ALDEN-UNIQUE-CARD-BODY",
+			systemPrompt: "CHAR-SYS-OUTSIDE-PROFILE",
+		});
+		const persona = await stores.personas.create({
+			name: "Mira",
+			description: "MIRA-UNIQUE-PERSONA-BODY",
+			pronouns: "she/her",
+		});
+		const preset = await stores.presets.create({
+			name: "Shared Preset",
+			systemPrompt: "LIVE-EDITED-PRESET",
+		});
+		const chat = await stores.chats.createChat({
+			characterId: char.id,
+			personaId: persona.id,
+			promptPresetId: preset.id,
+			title: "Step 3 swipe trace",
+		});
+		const chatId = brandId<ChatId>(chat.id);
+		const branchId = brandId<ChatBranchId>(chat.activeBranchId);
+		const userMsg = await stores.messages.addMessage({
+			chatId,
+			branchId,
+			role: "user",
+			authorType: "user",
+			content: "PLAYER-TURN-ZERO-UNIQUE",
+		});
+		const reply = await stores.messages.addMessage({
+			chatId,
+			branchId,
+			role: "assistant",
+			authorType: "assistant",
+			content: "Swipe one reply.",
+		});
+		const swipeTwo = await stores.messages.addVariant(reply.id, "Swipe two reply.", "stop", undefined, undefined, "m-2", "Shared Preset");
+		const swipeThree = await stores.messages.addVariant(reply.id, "Swipe three without trace.", "stop", undefined, undefined, "m-3", "Shared Preset");
+		const allVariants = await stores.messages.getVariants(reply.id);
+		const swipeOne = allVariants.find((v) => v.variantIndex === 0)!;
+		// Keep swipe 2 selected while inspecting swipe 1 (and swipe 3 for missing trace).
+		await stores.messages.selectVariant(reply.id, swipeTwo.variantIndex);
+
+		const charLayerText = "Character: Alden\nALDEN-UNIQUE-CARD-BODY";
+		const personaLayerText = "User persona (Mira, she/her): MIRA-UNIQUE-PERSONA-BODY";
+		const sharedLoreText = "Lore: Shared Tavern\nSHARED-TAVERN-TEXT";
+		const swipeOneLoreBText = "Lore: Harbor\nOLD-LORE-B-TEXT";
+		const swipeTwoLoreBText = "Lore: Harbor\nNEW-LORE-B-TEXT";
+		const swipeOneUnknownLoreText = "Lore: Vault\nUNKNOWN-LORE-C-TEXT";
+
+		const swipeOnePayload = {
+			messages: [
+				{
+					role: "system",
+					content: `SWIPE-1-PRESET\n\n${charLayerText}`,
+					layerId: "prompt_preset_system",
+					mergedFrom: [{ layerId: "character_base" }],
+				},
+				{ role: "system", content: "CHAR-SYS-OUTSIDE-PROFILE", layerId: "character_system_prompt" },
+				{ role: "system", content: personaLayerText, layerId: "persona" },
+				{ role: "system", content: sharedLoreText, layerId: "lore_entry_shared" },
+				{ role: "system", content: swipeOneLoreBText, layerId: "lore_entry_changed" },
+				{ role: "system", content: swipeOneUnknownLoreText, layerId: "lore_entry_unknown" },
+				{
+					role: "user",
+					content: `<user_actions>\n\nPLAYER-TURN-ZERO-UNIQUE\n\n</user_actions>`,
+					layerId: "preset_open",
+					mergedFrom: [{ messageId: userMsg.id }, { layerId: "preset_close" }],
+				},
+			],
+		};
+		const swipeTwoPayload = {
+			messages: [
+				{ role: "system", content: "SWIPE-2-PRESET", layerId: "prompt_preset_system" },
+				{ role: "system", content: sharedLoreText, layerId: "lore_entry_shared" },
+				{ role: "system", content: swipeTwoLoreBText, layerId: "lore_entry_changed" },
+				{ role: "user", content: "PLAYER-TURN-ZERO-UNIQUE", messageId: userMsg.id },
+			],
+		};
+
+		await stores.traces.saveTrace({
+			chatId,
+			branchId,
+			model: "m-1",
+			presetName: "Shared Preset",
+			messageId: reply.id,
+			variantId: swipeOne.id,
+			assembledLayers: [
+				{ id: "prompt_preset_system", sourceType: "prompt_preset", sourceId: preset.id, sourceName: "Shared Preset", position: "before_prompt", priority: 1000, enabled: true, reason: "included", tokenCount: 4, text: "SWIPE-1-PRESET" },
+				{ id: "character_base", sourceType: "character", sourceId: char.id, sourceName: "Alden", position: "in_prompt", priority: 900, enabled: true, reason: "included", tokenCount: 8, text: charLayerText },
+				{ id: "character_system_prompt", sourceType: "character_system_prompt", sourceId: char.id, sourceName: "Alden (System Prompt)", position: "before_prompt", priority: 950, enabled: true, reason: "included", tokenCount: 6, text: "CHAR-SYS-OUTSIDE-PROFILE" },
+				{ id: "persona", sourceType: "persona", sourceId: persona.id, sourceName: "Mira", position: "in_prompt", priority: 850, enabled: true, reason: "included", tokenCount: 8, text: personaLayerText },
+				{ id: "lore_entry_shared", sourceType: "lore_entry", sourceId: "entry_shared", sourceName: "Shared Tavern", position: "in_prompt", priority: 100, enabled: true, reason: "activated lore entry", tokenCount: 6, text: sharedLoreText },
+				{ id: "lore_entry_changed", sourceType: "lore_entry", sourceId: "entry_changed", sourceName: "Harbor", position: "in_prompt", priority: 100, enabled: true, reason: "activated lore entry", tokenCount: 6, text: swipeOneLoreBText },
+				{ id: "lore_entry_unknown", sourceType: "lore_entry", sourceId: "entry_unknown", sourceName: "Vault", position: "in_prompt", priority: 100, enabled: true, reason: "activated lore entry", tokenCount: 6, text: swipeOneUnknownLoreText },
+				{ id: "preset_open", sourceType: "prompt_preset", sourceId: preset.id, sourceName: "Open", position: "in_chat", priority: 100, enabled: true, reason: "included", tokenCount: 3, text: "<user_actions>", injectionDepth: 1 },
+				{ id: "preset_close", sourceType: "prompt_preset", sourceId: preset.id, sourceName: "Close", position: "in_chat", priority: 100, enabled: true, reason: "included", tokenCount: 3, text: "</user_actions>", injectionDepth: 0 },
+			],
+			tokenAccounting: { total: 50 },
+			activatedLoreEntries: [brandId("entry_shared"), brandId("entry_changed"), brandId("entry_unknown")],
+			activatedLoreDetail: [],
+			scriptInjections: [],
+			retrievedMemories: [],
+			finalPayload: swipeOnePayload,
+			latencyMs: 1,
+		});
+		// Latest trace (swipe 2) drives Sidechat's current <active_lore>: shared + NEW lore B, no lore C.
+		await stores.traces.saveTrace({
+			chatId,
+			branchId,
+			model: "m-2",
+			presetName: "Shared Preset",
+			messageId: reply.id,
+			variantId: swipeTwo.id,
+			assembledLayers: [
+				{ id: "prompt_preset_system", sourceType: "prompt_preset", sourceId: preset.id, sourceName: "Shared Preset", position: "before_prompt", priority: 1000, enabled: true, reason: "included", tokenCount: 4, text: "SWIPE-2-PRESET" },
+				{ id: "lore_entry_shared", sourceType: "lore_entry", sourceId: "entry_shared", sourceName: "Shared Tavern", position: "in_prompt", priority: 100, enabled: true, reason: "activated lore entry", tokenCount: 6, text: sharedLoreText },
+				{ id: "lore_entry_changed", sourceType: "lore_entry", sourceId: "entry_changed", sourceName: "Harbor", position: "in_prompt", priority: 100, enabled: true, reason: "activated lore entry", tokenCount: 6, text: swipeTwoLoreBText },
+			],
+			tokenAccounting: { total: 16 },
+			activatedLoreEntries: [brandId("entry_shared"), brandId("entry_changed")],
+			activatedLoreDetail: [],
+			scriptInjections: [],
+			retrievedMemories: [],
+			finalPayload: swipeTwoPayload,
+			latencyMs: 1,
+		});
+
+		const thread = await stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId, "sidechat-ooc");
+		// Attach the live-edited preset under the exact same name as the traces.
+		await drainTurn(thread.id, "Compare preset structure and swipe 1.", undefined, undefined, [{ presetId: preset.id }]);
+		const firstTurnPrompt = promptText();
+		expect(firstTurnPrompt).toContain('<preset_structure name="Shared Preset"');
+		expect(firstTurnPrompt).toContain("LIVE-EDITED-PRESET");
+		expect(firstTurnPrompt).not.toContain("SWIPE-1-PRESET");
+
+		// Inspect non-selected swipe 1 by explicit number (variant: 1).
+		const marker = (await capturedTools.read_message_prompt!.execute(
+			{ position: 1, variant: 1 },
+			{ toolCallId: "tc_step3_allow" },
+		)) as Record<string, unknown>;
+		expect(marker.status).toBe("awaiting_permission");
+		expect(marker.variantNumber).toBe(1);
+		expect(marker.presetName).toBe("Shared Preset");
+		fakeParts = [
+			{ type: "tool-call", toolCallId: "tc_step3_allow", toolName: "read_message_prompt", input: { position: 1, variant: 1 } },
+			{ type: "tool-result", toolCallId: "tc_step3_allow", toolName: "read_message_prompt", input: { position: 1, variant: 1 }, output: marker },
+		];
+		await drainTurn(thread.id, "Read swipe 1.");
+		await drainAnswerTurn(thread.id, { toolCallId: "tc_step3_allow", decision: "allow" });
+
+		const wire = lastToolWireObject();
+		const rendered = String(wire.prompt);
+		expect(rendered).toBe(
+			[
+				'<rp_prompt preset="Shared Preset">',
+				'<merged role="system">',
+				'<block id="prompt_preset_system" role="system">SWIPE-1-PRESET</block>',
+				'<known layer="character" role="system"/>',
+				"</merged>",
+				'<block id="character_system_prompt" role="system">CHAR-SYS-OUTSIDE-PROFILE</block>',
+				'<known layer="persona" role="system"/>',
+				'<known layer="lore" entries="Shared Tavern" role="system"/>',
+				'<block id="lore_entry_changed" role="system">Lore: Harbor\nOLD-LORE-B-TEXT</block>',
+				'<block id="lore_entry_unknown" role="system">Lore: Vault\nUNKNOWN-LORE-C-TEXT</block>',
+				'<merged role="user">',
+				'<block id="preset_open" role="user" depth="1">&lt;user_actions&gt;</block>',
+				'<known layer="history" positions="0"/>',
+				'<block id="preset_close" role="user" depth="0">&lt;/user_actions&gt;</block>',
+				"</merged>",
+				"</rp_prompt>",
+			].join("\n"),
+		);
+		// Known repeated text is omitted inside <rp_prompt>, and neither swipe 2 nor live preset leaks in.
+		expect(rendered).not.toContain("ALDEN-UNIQUE-CARD-BODY");
+		expect(rendered).not.toContain("MIRA-UNIQUE-PERSONA-BODY");
+		expect(rendered).not.toContain("SHARED-TAVERN-TEXT");
+		expect(rendered).not.toContain("PLAYER-TURN-ZERO-UNIQUE");
+		expect(rendered).not.toContain("SWIPE-2-PRESET");
+		expect(rendered).not.toContain("LIVE-EDITED-PRESET");
+		expect(rendered).not.toContain("NEW-LORE-B-TEXT");
+
+		// Separate fresh thread: DENY discloses zero trace text at the provider boundary.
+		const denyThread = await stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId, "sidechat-ooc");
+		await drainTurn(denyThread.id, "Can you read swipe 1?");
+		const denyMarker = await capturedTools.read_message_prompt!.execute({ position: 1, variant: 1 }, { toolCallId: "tc_step3_deny" });
+		fakeParts = [
+			{ type: "tool-call", toolCallId: "tc_step3_deny", toolName: "read_message_prompt", input: { position: 1, variant: 1 } },
+			{ type: "tool-result", toolCallId: "tc_step3_deny", toolName: "read_message_prompt", input: { position: 1, variant: 1 }, output: denyMarker },
+		];
+		await drainTurn(denyThread.id, "Ask first.");
+		await drainAnswerTurn(denyThread.id, { toolCallId: "tc_step3_deny", decision: "deny" });
+		expect(lastToolWireObject()).toEqual({ denied: true });
+		expect(promptText()).not.toContain("SWIPE-1-PRESET");
+		expect(promptText()).not.toContain("UNKNOWN-LORE-C-TEXT");
+		expect(promptText()).not.toContain("OLD-LORE-B-TEXT");
+
+		// Missing trace (swipe 3) answers unknown_prompt without substituting swipe 1, swipe 2, or live preset.
+		expect(swipeThree.variantIndex).toBe(2);
+		const missing = (await capturedTools.read_message_prompt!.execute(
+			{ position: 1, variant: 3 },
+			{ toolCallId: "tc_step3_missing" },
+		)) as Record<string, unknown>;
+		expect(missing.status).toBe("unknown_prompt");
+		expect(missing.variantNumber).toBe(3);
+		expect(JSON.stringify(missing)).not.toContain("SWIPE-1-PRESET");
+		expect(JSON.stringify(missing)).not.toContain("SWIPE-2-PRESET");
+		expect(JSON.stringify(missing)).not.toContain("LIVE-EDITED-PRESET");
+
+		// RP traces stay byte-identical.
+		expect((await stores.traces.getTraceByVariant(chatId, branchId, swipeOne.id))?.finalPayload).toEqual(swipeOnePayload);
+		expect((await stores.traces.getTraceByVariant(chatId, branchId, swipeTwo.id))?.finalPayload).toEqual(swipeTwoPayload);
+	});
 });
 
 // ─── DMT-23: the request_message_swipe permission split-turn ────────────────
