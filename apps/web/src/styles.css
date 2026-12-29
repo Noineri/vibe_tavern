@@ -7,6 +7,7 @@
 @import "./themes/light-lava.css";
 @import "./themes/dark-lava.css";
 @import "./components/chat/chat-rail-layout.css";
+@import "./styles/zh-cn-fonts.css";
 
 /* ─── Font faces ─── */
 @font-face {
@@ -123,6 +124,15 @@
   --ui-fs: var(--ui-fs);   /* UI font size — set in theme files */
   --mw: var(--mw);         /* max message width — set in theme files */
 }
+
+/* Simplified Chinese font stacks (owner ruling 2026-12-25, plan repo
+   `ZH_CN_LOCALE_PLAN.md`): the bundled open faces — VT Sans SC (sliced Noto
+   Sans SC) for the interface, VT WenKai (sliced LXGW WenKai) for message
+   text — enter the stacks under html:lang(zh) alone, so English and Russian
+   render exactly as today and request nothing from /fonts/zh-cn/. The
+   system faces after them stay the last fallback for a character outside
+   the bundled coverage; --font-mono keeps its stack. */
+html:lang(zh) { --font-ui: 'Inter', 'VT Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif; --font-body: 'Alegreya', 'VT WenKai', 'Songti SC', 'SimSun', Georgia, serif; }
 
 @layer base {
   html, body { font-family: var(--font-ui); }
