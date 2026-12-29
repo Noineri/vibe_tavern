@@ -59,6 +59,7 @@
   "devDependencies": {
     "@types/bun": "catalog:",
     "bun-plugin-tailwind": "^0.1.2",
+    "subset-font": "2.10.0",
     "typescript": "7.1.0-beta"
   },
   "repository": {
