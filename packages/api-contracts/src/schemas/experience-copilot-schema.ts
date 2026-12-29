@@ -354,7 +354,7 @@ export type ExperienceCopilotContextMetrics = z.infer<typeof experienceCopilotCo
  *  CHAT-OWNED-thread-only link (the set-links path rejects it on a script or
  *  draft thread with the typed 400 `preset_link_not_chat_owned`) that never
  *  resolves through the generic pinned-context loader — the sidechat context
- *  loader renders it as the `<rp_prompt>` view (rp-prompt-view.ts) instead. */
+ *  loader renders it as the `<preset_structure>` snapshot (preset-structure-view.ts) instead. */
 export const experienceCopilotContextTargetTypeSchema = z.enum([
   "character",
   "persona",

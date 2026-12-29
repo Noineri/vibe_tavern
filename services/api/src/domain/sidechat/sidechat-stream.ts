@@ -416,7 +416,7 @@ export async function* streamSidechatTurn(
       turnBranchView = loaded.branchView;
       turnHeldLoreEntryIds = loaded.heldLoreEntryIds;
       const promptAttachments = isAgentContentTurn(request)
-        ? await resolveSidechatPromptAttachments(deps.context, thread.id, request.promptAttachments ?? [], loaded.heldLoreEntryIds)
+        ? await resolveSidechatPromptAttachments(deps.context, thread.id, request.promptAttachments ?? [])
         : [];
       return { ...loaded, promptAttachments };
     },

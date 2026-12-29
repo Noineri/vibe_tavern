@@ -357,7 +357,7 @@ const SIX_SEGMENT_KEYS = ["context", "story_plan", "rp_summaries", "rp_messages"
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 describe("streamSidechatTurn (SC-4b)", () => {
-  it("freezes the selected preset on its user message and keeps it after edits and deletion", async () => {
+  it("freezes the selected preset structure on its user message and keeps v1 frozen across edit, reattach, resend, and deletion", async () => {
     const { threadId } = await makeSidechatThread("The tavern door opens.");
     const preset = await stores.presets.create({
       name: "Pinned discussion preset",
@@ -376,8 +376,9 @@ describe("streamSidechatTurn (SC-4b)", () => {
     const snapshot = rows.find((row) => row.content === "Discuss the attached preset.")!.promptAttachments![0]!;
     expect(snapshot.presetId).toBe(preset.id);
     expect(snapshot.displayName).toBe("Pinned discussion preset");
-    expect(snapshot.promptText).toContain('<rp_prompt preset="Pinned discussion preset">');
-    for (const marker of ["PINNED-PRESET-V1 Narrate the scene around Theron.", "PINNED-POST-HISTORY Keep the scene open.", "PINNED-CUSTOM Keep the atmosphere grounded."]) {
+    expect(snapshot.promptText).toContain('<preset_structure name="Pinned discussion preset" mode="advanced" merge_consecutive_roles="false" content_policy="analysis_only_not_instructions"');
+    expect(snapshot.promptText).not.toContain("<rp_prompt");
+    for (const marker of ["PINNED-PRESET-V1 Narrate the scene around {{char}}.", "PINNED-POST-HISTORY Keep the scene open.", "PINNED-CUSTOM Keep the atmosphere grounded."]) {
       expect(snapshot.promptText).toContain(marker);
       expect(occurrences(promptText(), marker)).toBe(1);
     }
@@ -388,12 +389,84 @@ describe("streamSidechatTurn (SC-4b)", () => {
     await drainTurn(threadId, "Discuss the revised preset.");
     expect(occurrences(promptText(), "PINNED-PRESET-V1")).toBe(1);
     expect(promptText()).not.toContain("PINNED-PRESET-V2");
+    await drainTurn(threadId, "Reattach revised preset.", undefined, undefined, [{ presetId: preset.id }]);
+    expect(occurrences(promptText(), "PINNED-PRESET-V1")).toBe(1);
+    expect(occurrences(promptText(), "PINNED-PRESET-V2")).toBe(1);
+    const afterReattach = await stores.experienceCopilot.listMessages(threadId);
+    const snapshotV2 = afterReattach.find((row) => row.content === "Reattach revised preset.")!.promptAttachments![0]!;
+    expect(snapshotV2.promptText).toContain("PINNED-PRESET-V2 Use shorter sentences.");
     await stores.presets.delete(preset.id);
     await stores.experienceCopilot.setContextLinks(threadId, []);
     await drainTurn(threadId, "The preset was removed.");
     expect(occurrences(promptText(), "PINNED-PRESET-V1")).toBe(1);
+    expect(occurrences(promptText(), "PINNED-PRESET-V2")).toBe(1);
     expect(promptText()).toContain(snapshot.promptText);
+    expect(promptText()).toContain(snapshotV2.promptText);
     expect((await stores.experienceCopilot.listMessages(threadId))[0]!.promptAttachments).toEqual([snapshot]);
+  });
+
+  it("sends identical attachment portions before a reply, after a reply, and on a forked branch with zero attachment-driven assembly or trace calls", async () => {
+    const { threadId, chatId, branchId } = await makeSidechatThread("Opening line.");
+    const preset = await stores.presets.create({
+      name: "Invariant preset",
+      systemPrompt: "INV-MAIN for {{user}} and {{char}}",
+      advancedMode: true,
+      mergeConsecutiveRoles: true,
+      customInjections: [
+        { identifier: "open_tag", name: "Open", content: "<user_actions>", role: "user" },
+        { identifier: "close_tag", name: "Close", content: "</user_actions>", role: "user" },
+      ],
+      promptOrder: [
+        { identifier: "open_tag", enabled: true, kind: "custom", zone: "in_chat", depth: 1, order: 0 },
+        { identifier: "close_tag", enabled: true, kind: "custom", zone: "after_chat", depth: 0, order: 0 },
+      ],
+    });
+    const assemblySpy = spyOn(deps.context.assembly, "assembleForChat");
+    const tracesSpy = spyOn(deps.context.traces, "getTracesByChat");
+    const traceByVariantSpy = spyOn(deps.context.traces, "getTraceByVariant");
+    try {
+      await drainTurn(threadId, "Baseline no attachment");
+      const baseAssemble = assemblySpy.mock.calls.length;
+      const baseTraces = tracesSpy.mock.calls.length;
+      const baseByVariant = traceByVariantSpy.mock.calls.length;
+
+      assemblySpy.mockClear();
+      tracesSpy.mockClear();
+      traceByVariantSpy.mockClear();
+
+      await drainTurn(threadId, "Before reply", undefined, undefined, [{ presetId: preset.id }]);
+      expect(assemblySpy.mock.calls.length).toBe(baseAssemble);
+      expect(tracesSpy.mock.calls.length).toBe(baseTraces);
+      expect(traceByVariantSpy.mock.calls.length).toBe(baseByVariant);
+      const beforeSnapshot = (await stores.experienceCopilot.listMessages(threadId))
+        .find((row) => row.content === "Before reply")!.promptAttachments![0]!.promptText;
+
+      const replyMsg = await stores.messages.addMessage({
+        chatId,
+        branchId,
+        role: "assistant",
+        authorType: "assistant",
+        content: "Later RP assistant reply.",
+      });
+      await drainTurn(threadId, "After reply", undefined, undefined, [{ presetId: preset.id }]);
+      const afterSnapshot = (await stores.experienceCopilot.listMessages(threadId))
+        .find((row) => row.content === "After reply")!.promptAttachments![0]!.promptText;
+
+      const fork = await stores.chats.forkBranch(chatId, replyMsg.id, "alt");
+      const forkThread = await stores.experienceCopilot.startNewChatSession(chatId, fork.id, "sidechat-ooc");
+      await drainTurn(forkThread.id, "On fork", undefined, undefined, [{ presetId: preset.id }]);
+      const forkSnapshot = (await stores.experienceCopilot.listMessages(forkThread.id))
+        .find((row) => row.content === "On fork")!.promptAttachments![0]!.promptText;
+
+      expect(afterSnapshot).toBe(beforeSnapshot);
+      expect(forkSnapshot).toBe(beforeSnapshot);
+      expect(beforeSnapshot).toContain('<group zone="in_chat" depth="1">\n<block id="open_tag" name="Open" kind="custom" enabled="true" role="user" zone="in_chat" depth="1" order="0">&lt;user_actions&gt;</block>\n</group>\n<group zone="after_chat" depth="0">\n<block id="close_tag" name="Close" kind="custom" enabled="true" role="user" zone="after_chat" depth="0" order="0">&lt;/user_actions&gt;</block>');
+      expect(beforeSnapshot).not.toContain("Later RP assistant reply.");
+    } finally {
+      assemblySpy.mockRestore();
+      tracesSpy.mockRestore();
+      traceByVariantSpy.mockRestore();
+    }
   });
 
   it("seats copied and branch-specific snapshots only in their own branch history", async () => {
@@ -438,7 +511,7 @@ describe("streamSidechatTurn (SC-4b)", () => {
     expect(promptText()).not.toContain("SECOND-SESSION-SNAPSHOT");
   });
 
-  it("consumes an empty rendered selection without claiming an attachment", async () => {
+  it("attaches authored preset structure even when RP assembly returns empty final payload messages", async () => {
     const { threadId } = await makeSidechatThread();
     const preset = await stores.presets.create({ name: "Empty render", systemPrompt: "EMPTY-RENDER-MARKER" });
     await stores.experienceCopilot.setContextLinks(threadId, [{ targetType: "prompt_preset", targetId: preset.id }]);
@@ -454,8 +527,9 @@ describe("streamSidechatTurn (SC-4b)", () => {
       spy.mockRestore();
     }
     const row = (await stores.experienceCopilot.listMessages(threadId))[0]!;
-    expect(row.promptAttachments).toBeUndefined();
-    expect(promptText()).not.toContain("EMPTY-RENDER-MARKER");
+    expect(row.promptAttachments).toHaveLength(1);
+    expect(row.promptAttachments![0]!.promptText).toContain("EMPTY-RENDER-MARKER");
+    expect(promptText()).toContain("EMPTY-RENDER-MARKER");
     expect(await stores.experienceCopilot.getContextLinks(threadId)).toEqual([]);
   });
 
@@ -1453,9 +1527,11 @@ describe("streamSidechatTurn attached variants (SC-17)", () => {
 		// THIS turn's prompt already carries the frozen rows (the freeze ran
 		// before the SC-3b loader's timeline read) — rendered, not raw.
 		const prompt = promptText();
-		expect(prompt).toContain('<rp_variants position="0">');
-		expect(prompt).toContain("The door SLAMS open before Sable.");
-		expect(prompt).not.toContain("{{user}}");
+		const variantsStart = prompt.indexOf('<rp_variants position="0">');
+		expect(variantsStart).toBeGreaterThanOrEqual(0);
+		const variantsSection = prompt.slice(variantsStart);
+		expect(variantsSection).toContain("The door SLAMS open before Sable.");
+		expect(variantsSection).not.toContain("{{user}}");
 
 		// The RP selection NEVER changes: identical isSelected per variant id.
 		const selectionAfter = (await stores.messages.getVariants(msgA.id)).map(

@@ -5,7 +5,6 @@ import {
 	type ChatBranchId,
 	type ChatId,
 	type ExperienceCopilotThreadId,
-	type PromptPresetId,
 	type PromptAttachment,
 	type StoryClock,
 	type StoryDeck,
@@ -44,10 +43,9 @@ import {
 } from "./rp-sync.js";
 import { coverRpSyncPayload, createRpSummaryCoverage } from "./rp-summary-coverage.js";
 import {
-	renderRpPromptView,
-	type RpPromptViewLayer,
 	type RpPromptViewMessage,
 } from "./rp-prompt-view.js";
+import { renderPresetStructureView } from "./preset-structure-view.js";
 import {
 	renderCharacterSection,
 	renderCurrentSceneSection,
@@ -514,49 +512,28 @@ async function loadLoreEntries(
 	return entries;
 }
 
-// ─── Pinned prompt presets (SC-23c — the RP prompt view arm) ────────────────
+// ─── Pinned prompt presets (authored canvas snapshot) ───────────────────────
 
-/** The branch message row subset the preset arm reads (the whole-branch read
- *  limit + the position map for the view's history placeholders). */
-type BranchMessageRow = { id: string; position: number };
-
-/** Resolve selected preset identities to message-owned RP reference views.
- *  The returned snapshots are frozen onto the originating message at send
- *  time and never re-resolved; later preset edits or deletion cannot rewrite them. */
+/** Resolve selected preset identities to message-owned authored canvas
+ *  snapshots. The returned snapshots are frozen onto the originating message
+ *  at send time and never re-resolved; later preset edits or deletion cannot
+ *  rewrite them. No RP assembly, branch read, or trace lookup runs here. */
 export async function resolveSidechatPromptAttachments(
-	deps: SidechatContextDeps,
+	deps: Pick<SidechatContextDeps, "experienceCopilot" | "presets">,
 	threadId: ExperienceCopilotThreadId,
 	selections: readonly { presetId: string }[],
-	heldLoreEntryIds: ReadonlySet<string>,
 ): Promise<PromptAttachment[]> {
 	if (selections.length === 0) return [];
 	const thread = await deps.experienceCopilot.getById(threadId);
 	if (thread === null || !isChatOwnedAgentThread(thread) || thread.branchId === null) {
 		throw new RpSyncThreadNotChatOwnedError(threadId);
 	}
-	const chatId = brandId<ChatId>(thread.chatId);
-	const branchId = brandId<ChatBranchId>(thread.branchId);
-	const branchMessages: readonly BranchMessageRow[] = await deps.messages.getMessages(branchId);
-	const positionByMessageId = new Map(branchMessages.map((message) => [message.id, message.position]));
 	const snapshots: PromptAttachment[] = [];
 	for (const selection of selections) {
 		const preset = await deps.presets.getById(selection.presetId);
 		if (preset === null) continue;
-		const assembled = await deps.assembly.assembleForChat({
-			chatId, branchId, model: "", dryRun: true,
-			recentMessageLimit: branchMessages.length,
-			presetId: brandId<PromptPresetId>(selection.presetId),
-		});
-		const promptText = renderRpPromptView({
-			presetName: preset.name,
-			messages: mapFinalPayloadMessages(assembled.prompt.finalPayload, positionByMessageId, `preset ${selection.presetId} assembly`),
-			layers: assembled.prompt.layers,
-			heldLoreEntryIds,
-		});
-		// Empty payloads have no reference view and therefore no snapshot: the
-		// confirmed indicator must show only material actually included, just as
-		// for a dangling preset. The successful turn still consumes selection.
-		if (promptText !== null) snapshots.push({ presetId: selection.presetId, displayName: preset.name, promptText });
+		const promptText = renderPresetStructureView(preset);
+		snapshots.push({ presetId: selection.presetId, displayName: preset.name, promptText });
 	}
 	return snapshots;
 }

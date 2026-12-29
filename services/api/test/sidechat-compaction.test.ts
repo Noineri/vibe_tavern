@@ -337,6 +337,7 @@ describe("SidechatOocCompactionService - the transcript carries the span's RP ev
 		];
 		const rows = makeTurnSequence(20);
 		rows[0]!.promptAttachments = [{ presetId: "p", displayName: "Preset", promptText: "<rp_prompt>COMPACTED-SNAPSHOT</rp_prompt>" }];
+		rows[2]!.promptAttachments = [{ presetId: "p2", displayName: "Structure", promptText: '<preset_structure name="Structure">COMPACTED-STRUCTURE</preset_structure>' }];
 		const { store } = makeStore(makeThread(), rows, events);
 		const executor = makeExecutor();
 		const service = new SidechatOocCompactionService(store, makeProviderProfiles(), executor.execute);
@@ -349,6 +350,7 @@ describe("SidechatOocCompactionService - the transcript carries the span's RP ev
 		expect(transcript).toContain("[rp-reference] <rp_sync from=");
 		expect(transcript).toContain("RP-EVENT-A-MARKER");
 		expect(transcript).toContain("<rp_prompt>COMPACTED-SNAPSHOT</rp_prompt>");
+		expect(transcript).toContain('<preset_structure name="Structure">COMPACTED-STRUCTURE</preset_structure>');
 		expect(transcript).toContain("RP-EVENT-B-MARKER");
 		// Outside the span: the tail's event never reaches the summarizer.
 		expect(transcript).not.toContain("RP-EVENT-C-MARKER");

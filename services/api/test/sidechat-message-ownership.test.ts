@@ -264,8 +264,8 @@ describe("sidechat message ownership baseline (Step 1)", () => {
 		expect(presetEvents.some((e) => e.event === "finish")).toBe(true);
 		const presetRow = (await stores.experienceCopilot.listMessages(tPreset.threadId))[0]!;
 		expect(presetRow.promptAttachments).toHaveLength(1);
-		// Current baseline: macro is expanded via dry RP assembly.
-		expect(presetRow.promptAttachments![0]!.promptText).toContain("OWN-PRESET-V1 for Theron.");
+		// Step 2: preset structure preserves literal macros without RP assembly.
+		expect(presetRow.promptAttachments![0]!.promptText).toContain("OWN-PRESET-V1 for {{char}}.");
 		expect(presetRow.attachments).toBeUndefined();
 		expect(await stores.experienceCopilot.getContextLinks(tPreset.threadId)).toEqual([]);
 		expect(occurrences(flattenMessages(capturedMessages), "OWN-PRESET-V1")).toBe(1);
