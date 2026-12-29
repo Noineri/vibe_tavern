@@ -157,7 +157,7 @@ Vibe Tavern 可以导入 SillyTavern V2/V3 的 PNG 和 JSON 角色卡，也支�
 
 `{{user}}`、`{{char}}`、`{{if}}`、`{{setvar}}`、`{{roll}}` 等宏以及嵌套块由一个真正的解析器处理，而不是一堆正则表达式替换。
 
-“服务”标签页让全部 22 个内置 AI 提示词都可以编辑——总结、聊天 AI 帮答、世界书和图片助手、协作者、正则表达式助手及其余各项。服务配置可以一次切换整套提示词；总结、助手模式和协作模式都通过当前启用的配置来解析。
+“服务”标签页让全部 35 个内置 AI 提示词都可以编辑——总结、聊天 AI 帮答、世界书和图片助手、协作者、正则表达式助手及其余各项。服务配置可以一次切换整套提示词；总结、助手模式和协作模式都通过当前启用的配置来解析。
 
 生成控制就在旁边：按配置设置的文本补全模式、支持 SillyTavern 模板导入和实时预览的生成格式库、支持 TextGen 导入的采样器集库（包括 adaptive-p、黑名单字符串和 llama-server 采样器），以及输入框中直接可用的继续生成和逐次发送的预填充。
 
@@ -261,7 +261,7 @@ AI 助手是小应用的结对程序员：它以会话为单位工作，跟随�
 
 ## 主题、图片与移动访问
 
-界面内置五套主题：Milk Coffee、Coffee、Mystic Night、Light Lava 和 Dark Lava。这一组涵盖了浅色、深色、克制和更具装饰性的外观，都可以在界面设置中切换。完整的界面提供英文、俄文和简体中文。
+界面内置六套主题：Milk Coffee、Coffee、Mystic Dawn、Mystic Night、Light Lava 和 Dark Lava。这一组涵盖了浅色、深色、克制和更具装饰性的外观，都可以在界面设置中切换。完整的界面提供英文、俄文和简体中文。
 
 图片可以附加到聊天中。视觉模型会为主要模型描述图片，而灯箱让您查看原图、放大，并在需要时编辑描述。
 
@@ -269,7 +269,7 @@ AI 助手是小应用的结对程序员：它以会话为单位工作，跟随�
 
 移动版本并不是把桌面界面缩小到变成一种折磨。小屏幕有自己的底部弹层、面板、轮播和触摸手势。
 
-原生 Android 启动器在受支持的 ARM64 手机上本地运行 Vibe Tavern，并在系统浏览器中打开界面。请参阅 [Android 安装指南](docs/android-setup.md)。
+原生 Android 启动器在受支持的 ARM64 手机上本地运行 Vibe Tavern，并在系统浏览器中打开界面。请参阅 [Android 安装指南](docs/android-setup-zh-cn.md)（[英文版](docs/android-setup.md)、[俄文版](docs/android-setup-ru.md)）。
 
 ---
 
@@ -295,7 +295,7 @@ docker compose up -d
 
 ### Android
 
-从 [Releases](https://github.com/Noineri/vibe_tavern/releases) 下载原生 ARM64 启动器 APK。安装、使用、更新和旧版本迁移请参阅 [Android 安装指南](docs/android-setup.md)。
+从 [Releases](https://github.com/Noineri/vibe_tavern/releases) 下载原生 ARM64 启动器 APK。安装、使用、更新和旧版本迁移请参阅 [Android 安装指南](docs/android-setup-zh-cn.md)（[英文版](docs/android-setup.md)、[俄文版](docs/android-setup-ru.md)）。
 
 ### 从源码运行
 

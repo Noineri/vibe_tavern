@@ -6,6 +6,7 @@ The maintained Android distribution is one native ARM64 launcher APK for Android
 
 - [English setup guide](../docs/android-setup.md)
 - [Russian setup guide](../docs/android-setup-ru.md)
+- [Simplified Chinese setup guide](../docs/android-setup-zh-cn.md)
 - [Mobile launcher decision history](docs/mobile-orchestrator-decisions.md)
 - [Frozen Termux archive](legacy-termux/README.md)
 

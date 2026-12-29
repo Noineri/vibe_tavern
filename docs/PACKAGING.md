@@ -224,6 +224,14 @@ Missing or older siblings fall back to the original file without a restart, and 
 The embedded/Hono fallback compresses responses on demand through Hono's default middleware, which also compresses API JSON but excludes SSE and JSONL streams.
 `index.html` keeps its content-derived weak validator.
 
+### The Chinese fonts
+
+`apps/web/public/fonts/zh-cn/` is part of the web build's static tree: 121 woff2 slices of two open fonts — Noto Sans SC for the interface and LXGW WenKai for reading — with their two OFL texts and `VERSION`, which names the pinned sources.
+The folder is about 8.6 MB; no slice exceeds 120 KB, and a browser fetches a slice only when the page shows a character inside its `unicode-range`, under `html:lang(zh)` alone.
+The slices are already compressed, so the precompression step leaves them alone.
+Every packaging mode carries them with the rest of the frontend tree; `scripts/zh-cn-fonts.test.ts` fails on a slice outside the stylesheet or over either size limit.
+The guide is [The Simplified Chinese locale](guides/zh-cn-locale.md).
+
 ### Path resolution flow
 
 ```
