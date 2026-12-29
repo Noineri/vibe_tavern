@@ -316,6 +316,7 @@ export function ingestMessageCompanionAction(companion: SidechatProposalMessageC
       ? parseStoredAttachments(selected.attachmentsJson)
       : existing.messageLevelAttachments ?? existing.attachments,
   });
+  snapshot.invalidateChatPreview(companion.chatId);
   // A prompt-affecting mutation happened (message text or variant set) — the
   // same action-boundary duty every mutating action here carries.
   invalidateActiveContextPreview();
@@ -417,7 +418,9 @@ export async function selectVariantAction(chatId: ChatId, messageId: string, var
   const run = previous
     .catch(() => undefined)
     .then(() => selectMessageVariant(chatId, messageId, variantIndex))
-    .then(() => undefined)
+    .then(() => {
+      useSnapshotStore.getState().invalidateChatPreview(chatId);
+    })
     .catch((err: unknown) => {
       toast.error(err instanceof Error ? err.message : "Failed to save the selected variant");
     });

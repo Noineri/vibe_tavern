@@ -689,3 +689,12 @@ describe("ingestSnapshot — known token counts from server DTOs (TC-5)", () => 
     expect(encodedTexts).toEqual(["cleared chat text"]);
   });
 });
+
+test("committed message snapshots advance preview revision without optimistic updates", () => {
+  useSnapshotStore.getState().ingestSnapshot(fullSeed());
+  const initialRevision = useSnapshotStore.getState().previewRevisions["chat-1"];
+  useSnapshotStore.getState().updateMessage("m1", { content: "optimistic" });
+  expect(useSnapshotStore.getState().previewRevisions["chat-1"]).toBe(initialRevision);
+  useSnapshotStore.getState().ingestSnapshot({ activeChat: wireChat(), messages: [makeMessage("m1", "saved edit"), makeMessage("m2")] });
+  expect(useSnapshotStore.getState().previewRevisions["chat-1"]).toBeGreaterThan(initialRevision ?? 0);
+});
