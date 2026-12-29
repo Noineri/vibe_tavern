@@ -364,9 +364,14 @@ async function main(): Promise<void> {
 	const wenkaiBuf = Buffer.from(await Bun.file(join(CACHE_DIR, wenkaiSrc.font.cacheName)).arrayBuffer());
 	for (const plan of wenkaiPlans) await emitSlice(wenkaiBuf, plan, uiSet, landed);
 
+	// The landed license is the upstream text with each line's trailing
+	// whitespace stripped: `git diff --check` flags such lines on commit, and
+	// the upstream WenKai v1.530 OFL.txt carries one (its "embedded," line).
+	// The license's words stay verbatim; its line-end padding does not.
 	for (const src of FONT_SOURCES) {
 		if (!src.license.destName) continue;
-		await Bun.write(join(FONTS_DEST, src.license.destName), Bun.file(join(CACHE_DIR, src.license.cacheName)));
+		const text = await Bun.file(join(CACHE_DIR, src.license.cacheName)).text();
+		await Bun.write(join(FONTS_DEST, src.license.destName), text.replace(/[ \t]+(?=\r?\n)|[ \t]+$/g, ""));
 	}
 
 	await Bun.write(

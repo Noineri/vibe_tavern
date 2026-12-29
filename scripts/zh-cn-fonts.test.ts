@@ -8,6 +8,10 @@
  *     the CSS (the only other files are VERSION and the two OFL license texts);
  *   — each face's declared `unicode-range` union is EXACTLY the planned
  *     coverage and the rules of one family are disjoint;
+ *   — the landed license texts are sweep-clean: no line ends in a space or a
+ *     tab (the batch gate reds on one via `git diff --check`; upstream WenKai
+ *     v1.530's OFL.txt carried a trailing space, so the generator strips
+ *     line-end padding when it lands a license);
  *   — the two size limits hold: no slice file over 120 KB, and the
  *     interface-face files holding every character of the zh-cn.json values
  *     total at most 600 KB (the totals print every run);
@@ -115,6 +119,20 @@ describe("zh-cn fonts — the bundled slices match the plan", () => {
 
 		expect([...cssFiles].sort()).toEqual([...diskWoff2].sort());
 		for (const f of cssFiles) expect(await Bun.file(join(FONTS_DIR, f)).exists()).toBe(true);
+	});
+
+	it("the landed license texts carry no trailing whitespace", async () => {
+		// `git diff --check` flags added lines that end in a space or a tab, and the
+		// upstream WenKai v1.530 OFL.txt carried one; the generator strips line-end
+		// padding when it lands a license, and this pin holds that landed state.
+		for (const name of ["OFL-NotoSansSC.txt", "OFL-LXGWWenKai.txt"]) {
+			const text = await Bun.file(join(FONTS_DIR, name)).text();
+			const offenders = text
+				.split("\n")
+				.map((line, i) => [i + 1, line] as const)
+				.filter(([, line]) => /[ \t]+$/.test(line));
+			expect(offenders).toEqual([]);
+		}
 	});
 
 	it("each face declares exactly the planned coverage, disjoint per family", async () => {
