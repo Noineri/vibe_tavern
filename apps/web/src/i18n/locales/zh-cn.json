@@ -925,7 +925,7 @@
   "sidebar_chat_branches": "聊天分支",
   "sort_alphabetical": "按字母顺序",
   "sort_recent": "最近",
-  "sort_toggle": "排序——点击切换",
+  "sort_toggle_label": "排序——点击切换：{order}",
   "search_name_placeholder": "按名称搜索",
   "search_tags_placeholder": "按标签搜索",
   "search_no_results": "未找到任何内容",

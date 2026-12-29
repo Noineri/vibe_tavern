@@ -462,7 +462,7 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 
 	it("sort toggle switches the list to alphabetical", () => {
 		const view = openRailOnList();
-		fireEvent.click(view.getByLabelText("sort_toggle: sort_recent"));
+		fireEvent.click(view.getByLabelText("sort_toggle_label"));
 		expect(useNavigationStore.getState().characterSortMode).toBe("alphabetical");
 		expect(listedCharacters(view)).toEqual(["Aria", "Bram", "Cora"]);
 	});
@@ -651,7 +651,7 @@ describe("Rail drawer — drilling in and out", () => {
 
 	it("back returns to the list with the search query, tag filter and sort kept", () => {
 		const view = openRailOnList();
-		fireEvent.click(view.getByLabelText("sort_toggle: sort_recent"));
+		fireEvent.click(view.getByLabelText("sort_toggle_label"));
 		fireEvent.click(view.getByLabelText("filter_by_tags"));
 		fireEvent.click(view.getByText("fantasy"));
 		fireEvent.change(searchBox(view), { target: { value: "a" } });

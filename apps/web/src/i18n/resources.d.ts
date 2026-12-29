@@ -4309,7 +4309,7 @@ export default interface Resources {
     "skip": "Skip",
     "sort_alphabetical": "Alphabetical",
     "sort_recent": "Recent",
-    "sort_toggle": "Sort — click to switch",
+    "sort_toggle_label": "Sort — click to switch: {order}",
     "speak_as": "Speak as",
     "special_chars_hint": "To stop the response with a trigger on a new line, click the ⏎ NL button before the template word. The ␣ Space button allows you to add a space (e.g., for an exact word match without sticking to adjacent words). The ⇥ Tab button is used in rare cases to stop inside tabular formats or code.",
     "special_chars_label": "Special Characters",

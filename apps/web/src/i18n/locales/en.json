@@ -925,7 +925,7 @@
   "sidebar_chat_branches": "Chat branches",
   "sort_alphabetical": "Alphabetical",
   "sort_recent": "Recent",
-  "sort_toggle": "Sort — click to switch",
+  "sort_toggle_label": "Sort — click to switch: {order}",
   "search_name_placeholder": "Search by name",
   "search_tags_placeholder": "Search by tags",
   "search_no_results": "Nothing found",

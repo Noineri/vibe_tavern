@@ -967,7 +967,7 @@
   "sidebar_chat_branches": "Ветки чата",
   "sort_alphabetical": "По алфавиту",
   "sort_recent": "Недавние",
-  "sort_toggle": "Сортировка — нажмите для переключения",
+  "sort_toggle_label": "Сортировка — нажмите для переключения: {order}",
   "search_name_placeholder": "Поиск по имени",
   "search_tags_placeholder": "Поиск по тегам",
   "search_no_results": "Ничего не найдено",

@@ -29,8 +29,10 @@ export function ListSortToggle({ mode, onChange, className }: ListSortToggleProp
   const next = CYCLE[(CYCLE.indexOf(mode) + 1) % CYCLE.length];
   const label = mode === "alphabetical" ? t("sort_alphabetical") : t("sort_recent");
   // Tooltip names the active mode, since the icon alone distinguishes them but
-  // a first-time user benefits from the explicit label on hover.
-  const tooltip = `${t("sort_toggle")}: ${label}`;
+  // a first-time user benefits from the explicit label on hover. The order
+  // travels inside the translated sentence, so the punctuation between the two
+  // is the locale's — a full-width colon in Chinese — and never the code's.
+  const tooltip = t("sort_toggle_label", { order: label });
   return (
     <CustomTooltip content={tooltip}>
       <button
