@@ -1,4 +1,6 @@
 {
+  "sidebar_resize_label": "Resize sidebar",
+  "sidebar_expand_unavailable": "Expand the window to open the sidebar",
   "provider_helper_setup": "Connect a local helper",
   "provider_helper_hosted_title": "VT on another machine without a browser",
   "provider_helper_hosted_setup": "Connect a helper",
