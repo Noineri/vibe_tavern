@@ -175,6 +175,12 @@ class MainActivity : AppCompatActivity() {
     // not build — and LauncherText.get is the one place a language picks its text.
     private fun tr(en: String, ru: String, zh: String): String = LauncherText(en, ru, zh).get(currentLanguage())
 
+    // A migration's failure carries its reason in the three languages (MigrationReasons.kt),
+    // and the launcher's language is resolved here, where the line is built. Any other error
+    // shows its own message, as it always did.
+    private fun migrationFailureText(error: Exception): String? =
+        (error as? MigrationException)?.reason?.get(currentLanguage()) ?: error.message
+
     private fun showLaunchScreen() {
         setContentView(R.layout.screen_launch)
         applySystemInsets()
@@ -241,9 +247,9 @@ class MainActivity : AppCompatActivity() {
                     setServerState(ServerUiState.STOPPED)
                     setProgress(
                         tr(
-                            "Could not recover the previous migration: ${recoveryError.message}. Restart the launcher to retry.",
-                            "Не удалось восстановить предыдущую миграцию: ${recoveryError.message}. Перезапустите лаунчер для повторной попытки.",
-                            "无法恢复上一次迁移：${recoveryError.message}。请重启启动器以重试。",
+                            "Could not recover the previous migration: ${migrationFailureText(recoveryError)}. Restart the launcher to retry.",
+                            "Не удалось восстановить предыдущую миграцию: ${migrationFailureText(recoveryError)}. Перезапустите лаунчер для повторной попытки.",
+                            "无法恢复上一次迁移：${migrationFailureText(recoveryError)}。请重启启动器以重试。",
                         ),
                         visible = false,
                     )
@@ -329,21 +335,21 @@ class MainActivity : AppCompatActivity() {
             var cachedArchive: File? = null
             try {
                 if (ServerService.apiReady() && !ServerService.hasOwnedServerProcess()) {
-                    throw MigrationException("Port 8787 is in use by another server. Stop the old Termux server first.")
+                    throw MigrationException(MIGRATION_PORT_IN_USE)
                 }
                 val archive = File(cacheDir, "vt-migration-${UUID.randomUUID()}.tar.gz")
                 cachedArchive = archive
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(archive).use(input::copyTo)
-                } ?: throw MigrationException("Could not open the selected archive")
+                } ?: throw MigrationException(MIGRATION_COULD_NOT_OPEN_ARCHIVE)
                 prepared = migrationManager.prepare(archive)
                 if (ServerService.hasOwnedServerProcess()) {
                     ServerService.stop(this@MainActivity)
                     var remainingSeconds = SERVER_STOP_WAIT_SECONDS
                     while (ServerService.hasOwnedServerProcess() && remainingSeconds-- > 0) delay(1_000)
-                    if (ServerService.hasOwnedServerProcess()) throw MigrationException("Native server did not stop before migration")
+                    if (ServerService.hasOwnedServerProcess()) throw MigrationException(MIGRATION_SERVER_DID_NOT_STOP)
                 }
-                if (ServerService.apiReady()) throw MigrationException("Port 8787 is in use by another server. Stop the old Termux server first.")
+                if (ServerService.apiReady()) throw MigrationException(MIGRATION_PORT_IN_USE)
                 migrationManager.activate(
                     prepared = prepared,
                     startServer = { ServerService.start(this@MainActivity) },
@@ -378,7 +384,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("❌ Migration failed: ${error.message}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${error.message}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${error.message}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
+                    setProgress(tr("❌ Migration failed: ${migrationFailureText(error)}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${migrationFailureText(error)}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${migrationFailureText(error)}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } finally {
