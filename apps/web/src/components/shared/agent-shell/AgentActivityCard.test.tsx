@@ -15,16 +15,22 @@ useDomEnv();
 
 let render: typeof import("@testing-library/react").render;
 let AgentActivityCard: typeof import("./AgentActivityCard.js").AgentActivityCard;
+let AgentPermissionCard: typeof import("./AgentPermissionCard.js").AgentPermissionCard;
 let LocaleProvider: typeof import("../../../i18n/context.js").LocaleProvider;
+let createAgentStreamCallbacks: typeof import("./agent-stream-callbacks.js").createAgentStreamCallbacks;
+let useAgentTurnStore: typeof import("../../../stores/agent-turn-store.js").useAgentTurnStore;
+let extractPersistedAgentActivities: typeof import("../../../stores/agent-turn-store.js").extractPersistedAgentActivities;
+let resolveAgentProfileToolLabel: typeof import("./agent-tool-labels.js").resolveAgentProfileToolLabel;
 
 beforeAll(async () => {
   ({ render } = await import("@testing-library/react"));
   // The card resolves target labels through the registered host
-  // descriptors — importing the real host modules registers both kinds
+  // descriptors — importing the real host modules registers all kinds
   // (this file never unregisters them — the worker isolates the module
   // registry; same pattern as AgentProfileModal.test.tsx).
   await import("../../build/editors/copilot/experience-agent-host.js");
   await import("../../build/editors/script-agent-host.js");
+  await import("../../chat/sidechat/sidechat-host.js");
   // SC-13a: the caption-params fixture host — the only host that returns
   // `titleParams` (both built-ins return none, pinned by the suites below).
   const { getAgentHost, registerAgentHost } = await import("../../../lib/agent-host-registry.js");
@@ -58,7 +64,11 @@ beforeAll(async () => {
     recordProposalRenderers: {},
   });
   ({ AgentActivityCard } = await import("./AgentActivityCard.js"));
+  ({ AgentPermissionCard } = await import("./AgentPermissionCard.js"));
   ({ LocaleProvider } = await import("../../../i18n/context.js"));
+  ({ createAgentStreamCallbacks } = await import("./agent-stream-callbacks.js"));
+  ({ useAgentTurnStore, extractPersistedAgentActivities } = await import("../../../stores/agent-turn-store.js"));
+  ({ resolveAgentProfileToolLabel } = await import("./agent-tool-labels.js"));
   // The params test mounts the real LocaleProvider: its `t` reads the
   // process-global i18next singleton at render time, and the provider only
   // boots it in a post-mount effect (one render too late — the card would
@@ -178,7 +188,7 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
     expect(getByTestId("copilot-activity-card")).toBeDefined();
   });
 
-  it("PM-6: plan cards label by i18n (never the raw envelope/plan JSON); an errored plan keeps the raw summary", () => {
+  it("PM-6: plan cards label by i18n (never the raw envelope/plan JSON); an errored plan falls back to the plan tool label", () => {
     const { getAllByTestId } = render(
       <div>
         {/* A done plan rewrite — NO summary (the controller/extraction omit it
@@ -193,8 +203,8 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
           kind="experience"
           activity={activity({ toolCallId: "p2", toolName: "read_plan", status: "done", summary: '{"goal":"…","tasks":[…]}' })}
         />
-        {/* A failed plan save — the error card keeps the raw content (the
-            write_buffer failure shape), NOT the success label. */}
+        {/* A failed plan save — serialized JSON is filtered out, showing the
+            tool label (NOT the success label) plus the failure sub-row. */}
         <AgentActivityCard
           kind="experience"
           activity={activity({ toolCallId: "p3", toolName: "plan", status: "error", summary: '{"ok":false}' })}
@@ -205,10 +215,11 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
     // Identity i18n: the keys render verbatim without a LocaleProvider.
     expect(titles[0]).toBe("agent_plan_updated");
     expect(titles[1]).toBe("agent_plan_title");
-    expect(titles[2]).toBe('{"ok":false}');
+    expect(titles[2]).toBe("agent_tool_plan");
+    expect(getAllByTestId("copilot-activity-card")[2]!.parentElement!.textContent).toContain("agent_tool_failed");
   });
 
-  it("AS-8e5: a script run_script_test card shows a caption, not the raw JSON", () => {
+  it("AS-8e5: a script run_script_test card shows a caption, not raw JSON or truncated payload", () => {
     const { getAllByTestId } = render(
       <div>
         {/* A passed prompt-script test — the full result envelope, live shape. */}
@@ -226,7 +237,7 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
           kind="script"
           activity={activity({ toolCallId: "ref1", toolName: "run_script_test", status: "done", summary: JSON.stringify({ ok: false, errorCode: "script_not_trusted", errorMessage: "enable it first" }) })}
         />
-        {/* Unparseable — keeps today's raw-summary fallback. */}
+        {/* Unparseable payload — filtered out in favor of the localized tool label. */}
         <AgentActivityCard
           kind="script"
           activity={activity({ toolCallId: "raw1", toolName: "run_script_test", status: "done", summary: "{not json" })}
@@ -238,13 +249,13 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
     expect(titles[0]).toBe("agent_script_test_ok");
     expect(titles[1]).toBe("agent_script_test_failed");
     expect(titles[2]).toBe("agent_script_test_failed");
-    expect(titles[3]).toBe("{not json");
+    expect(titles[3]).toBe("agent_tool_run_script_test");
     // The failed + refusal details render in the existing sub-row style.
     const cards = getAllByTestId("copilot-activity-card");
     expect(cards[0]!.parentElement!.textContent).not.toContain("boom");
     expect(cards[1]!.parentElement!.textContent).toContain("boom");
     expect(cards[2]!.parentElement!.textContent).toContain("enable it first");
-    expect(cards[3]!.parentElement!.textContent).toContain("{not json");
+    expect(cards[3]!.parentElement!.textContent).not.toContain("{not json");
   });
 
   it("AS-8e6: a failed dice sample roll captions as failed with `<checkId>: <error>` detail", () => {
@@ -315,7 +326,7 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
           kind="experience"
           activity={activity({ toolCallId: "w1", toolName: "run_test", status: "done", summary: JSON.stringify({ toolName: "run_test", output: { ok: true, status: "active" } }) })}
         />
-        {/* Unparseable — keeps today's raw-summary fallback. */}
+        {/* Unparseable payload — filtered out in favor of the localized tool label. */}
         <AgentActivityCard
           kind="experience"
           activity={activity({ toolCallId: "r1", toolName: "run_test", status: "done", summary: "{not json" })}
@@ -331,14 +342,14 @@ describe("CopilotActivityCard — tool activity card (TF-5)", () => {
     expect(titles[4]).toBe("agent_simulate_ok");
     expect(titles[5]).toBe("agent_simulate_failed");
     expect(titles[6]).toBe("agent_rules_test_ok");
-    expect(titles[7]).toBe("{not json");
+    expect(titles[7]).toBe("agent_tool_run_test");
     const cards = getAllByTestId("copilot-activity-card");
     expect(cards[0]!.parentElement!.textContent).not.toContain("active");
     expect(cards[1]!.parentElement!.textContent).toContain("boom");
     expect(cards[2]!.parentElement!.textContent).toContain("enable it first");
     expect(cards[3]!.parentElement!.textContent).not.toContain("vm_error");
     expect(cards[5]!.parentElement!.textContent).toContain("stalled");
-    expect(cards[7]!.parentElement!.textContent).toContain("{not json");
+    expect(cards[7]!.parentElement!.textContent).not.toContain("{not json");
   });
 });
 
@@ -386,5 +397,196 @@ describe("AgentActivityCard — page translation (follow-up 2026-10-24)", () => 
     );
     expect(getByTestId("copilot-activity-title").getAttribute("translate")).toBe("yes");
     expect(getByTestId("copilot-activity-target").getAttribute("translate")).toBeNull();
+  });
+});
+
+// ─── Step 6: Localized tool labels, filtering, and states (EN / RU) ───────
+describe("AgentActivityCard — localized tool names and fallbacks (Step 6)", () => {
+  it("localizes sidechat, Director, read_skill_file, and unknown tools in English and Russian", async () => {
+    const { i18next } = await import("../../../i18n/i18n.js");
+    const cases: Array<{ locale: "en" | "ru"; expected: Record<string, string> }> = [
+      {
+        locale: "en",
+        expected: {
+          searchPending: "Searching: lore",
+          searchPendingNoArgs: "Search your library and the roleplay",
+          searchDone: "Search: lore — 2 found",
+          searchError: "Search your library and the roleplay",
+          readPending: "Read found items in full",
+          readDone: "Opened: Hero",
+          skillPending: "Read a skill file",
+          todoDone: "Keep a to-do list",
+          askError: "Ask you questions",
+          promptError: "Read a reply's prompt (asks first)",
+          planProposal: "Propose a story plan",
+          trackerError: "Propose a scene tracker",
+          editProposal: "Propose reply corrections",
+          variantProposal: "Propose an alternative reply",
+          swipeError: "Request a new variant (asks first)",
+          deckProposal: "Propose a twist deck",
+          objectiveProposal: "Propose tracker goals",
+          visualSuggestion: "Suggest visual bindings",
+          unknownTool: "Unknown tool",
+          unknownTarget: "Write a whole file",
+          failedRow: "Tool failed",
+          permRead: "The assistant wants to read a reply's prompt",
+          permSwipe: "The director wants to generate a new variant of this reply",
+        },
+      },
+      {
+        locale: "ru",
+        expected: {
+          searchPending: "Поиск: lore",
+          searchPendingNoArgs: "Искать по библиотеке и ролевой",
+          searchDone: "Поиск: lore — найдено 2",
+          searchError: "Искать по библиотеке и ролевой",
+          readPending: "Читать найденное целиком",
+          readDone: "Открыто: Hero",
+          skillPending: "Читать файл навыка",
+          todoDone: "Вести список задач",
+          askError: "Задавать вопросы",
+          promptError: "Читать промпт ответа (с разрешения)",
+          planProposal: "Предлагать план сюжета",
+          trackerError: "Предлагать трекер сцены",
+          editProposal: "Предлагать правки ответа",
+          variantProposal: "Предлагать свой ответ",
+          swipeError: "Запросить новый вариант (с разрешения)",
+          deckProposal: "Предлагать колоду поворотов",
+          objectiveProposal: "Предлагать цели для трекера",
+          visualSuggestion: "Предлагать привязки визуала",
+          unknownTool: "Неизвестный инструмент",
+          unknownTarget: "Писать файл целиком",
+          failedRow: "Ошибка инструмента",
+          permRead: "Помощник хочет прочитать промпт ответа",
+          permSwipe: "Режиссёр хочет сгенерировать новый вариант этого ответа",
+        },
+      },
+    ];
+
+    for (const { locale, expected } of cases) {
+      await i18next.changeLanguage(locale);
+      const view = render(
+        <LocaleProvider key={locale} initialLocale={locale}>
+          <div>
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sc-p1", toolName: "search_context", status: "streaming", args: { query: "lore" }, summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sc-p2", toolName: "search_context", status: "streaming", args: {}, summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sc-d1", toolName: "search_context", status: "done", args: { query: "lore" }, summary: JSON.stringify({ results: [{ id: "1" }, { id: "2" }] }) })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sc-e1", toolName: "search_context", status: "error", args: { query: "lore" }, summary: JSON.stringify({ error: "timeout" }) })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "rc-p1", toolName: "read_context_item", status: "streaming", args: { type: "character", id: "char_42" }, summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "rc-d1", toolName: "read_context_item", status: "done", summary: JSON.stringify({ title: "Hero", content: "bio" }) })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sk-p1", toolName: "read_skill_file", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "td-d1", toolName: "todo", status: "done", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "ak-e1", toolName: "ask_user", status: "error", summary: JSON.stringify({ status: "invalid" }) })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pr-e1", toolName: "read_message_prompt", status: "error", summary: "read_message_prompt: denied" })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pp-p1", toolName: "propose_plan", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pt-e1", toolName: "propose_tracker_template", status: "done", summary: "propose_tracker_template: tracker template generation failed: boom" })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pe-p1", toolName: "propose_message_edit", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pv-p1", toolName: "propose_message_variant", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "sw-e1", toolName: "request_message_swipe", status: "error", summary: "request_message_swipe" })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "pd-p1", toolName: "propose_deck", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "po-p1", toolName: "propose_objective", status: "streaming", summary: undefined })} />
+            <AgentActivityCard kind="experience" activity={activity({ toolCallId: "sv-d1", toolName: "suggest_visual_binding", status: "done", summary: JSON.stringify({ suggestedVisualId: "v1", reason: "fits" }) })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "un-1", toolName: "mcp__srv__future_tool", status: "done", summary: "call_999" })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "un-2", toolName: "toString", status: "done", summary: "550e8400-e29b-41d4-a716-446655440000" })} />
+            <AgentActivityCard kind="sidechat-ooc" activity={activity({ toolCallId: "un-3", toolName: "future_tool_v2", status: "done", summary: "rawCamelId" })} />
+            <AgentActivityCard kind="experience" activity={activity({ toolCallId: "ut-1", toolName: "write_buffer", status: "done", summary: undefined, target: "code", proposed: "x" })} />
+            <AgentPermissionCard permission={{ kind: "prompt_read", status: "awaiting_permission", position: 1, variantNumber: 1, replyFirstLine: "hi", promptTokens: 10 }} interactive={false} />
+            <AgentPermissionCard permission={{ kind: "swipe", status: "awaiting_permission", position: 1, variantNumber: 1, replyFirstLine: "hi", instruction: "rewrite" }} interactive={false} />
+          </div>
+        </LocaleProvider>,
+      );
+
+      const titles = view.getAllByTestId("copilot-activity-title").map((el) => el.textContent);
+      expect(titles).toEqual([
+        expected.searchPending,
+        expected.searchPendingNoArgs,
+        expected.searchDone,
+        expected.searchError,
+        expected.readPending,
+        expected.readDone,
+        expected.skillPending,
+        expected.todoDone,
+        expected.askError,
+        expected.promptError,
+        expected.planProposal,
+        expected.trackerError,
+        expected.editProposal,
+        expected.variantProposal,
+        expected.swipeError,
+        expected.deckProposal,
+        expected.objectiveProposal,
+        expected.visualSuggestion,
+        expected.unknownTool,
+        expected.unknownTool,
+        expected.unknownTool,
+        expected.unknownTarget,
+      ]);
+
+      const cards = view.getAllByTestId("copilot-activity-card");
+      // Machine IDs stay preserved on test selectors / diagnostics.
+      expect(cards[18]!.getAttribute("data-tool")).toBe("mcp__srv__future_tool");
+      expect(cards[21]!.getAttribute("data-target")).toBe("code");
+      expect(view.queryByTestId("copilot-activity-target")).toBeNull();
+      // Error rows render the localized failure line.
+      expect(cards[3]!.parentElement!.textContent).toContain(expected.failedRow);
+      // Permission cards stay localized in both languages.
+      expect(view.getAllByTestId("copilot-permission-title").map((el) => el.textContent)).toEqual([
+        expected.permRead,
+        expected.permSwipe,
+      ]);
+      // Profile-label resolver shares the same localized fallback.
+      expect(resolveAgentProfileToolLabel(i18next.t.bind(i18next), "sidechat-ooc", "future_tool_v2")).toBe(expected.unknownTool);
+      expect(resolveAgentProfileToolLabel(i18next.t.bind(i18next), "sidechat-ooc", "read_skill_file")).toBe(expected.skillPending);
+      view.unmount();
+    }
+  });
+
+  it("keeps live replay and persisted history cards localized on Director tool failures", async () => {
+    const { i18next } = await import("../../../i18n/i18n.js");
+    await i18next.changeLanguage("ru");
+    const threadId = "step6-replay-thread";
+    useAgentTurnStore.getState().clearThread("sidechat-ooc", threadId);
+
+    const callbacks = createAgentStreamCallbacks(
+      {
+        kind: "sidechat-ooc",
+        pushStreamDelta: () => {},
+        flushDeltaBuffer: () => {},
+        onObserving: () => {},
+      },
+      threadId,
+      { current: false },
+    );
+    callbacks.onToolCall?.({ toolCallId: "rep-1", toolName: "propose_plan", args: {} });
+    callbacks.onToolResult?.({ toolCallId: "rep-1", toolName: "propose_plan", output: { error: "bad plan" }, isError: true });
+    const [replayed] = useAgentTurnStore.getState().getActivities("sidechat-ooc", threadId);
+    expect(replayed?.status).toBe("error");
+
+    const [persisted] = extractPersistedAgentActivities([
+      { role: "assistant", content: "", toolCalls: [{ id: "rep-1", name: "propose_tracker_template", args: {} }] },
+      {
+        role: "tool",
+        toolCallId: "rep-1",
+        content: JSON.stringify({
+          toolName: "propose_tracker_template",
+          output: "propose_tracker_template: tracker template generation failed: timeout",
+        }),
+      },
+    ]);
+
+    const view = render(
+      <LocaleProvider initialLocale="ru">
+        <div>
+          <AgentActivityCard kind="sidechat-ooc" activity={replayed!} />
+          <AgentActivityCard kind="sidechat-ooc" activity={persisted!} />
+        </div>
+      </LocaleProvider>,
+    );
+    expect(view.getAllByTestId("copilot-activity-title").map((el) => el.textContent)).toEqual([
+      "Предлагать план сюжета",
+      "Предлагать трекер сцены",
+    ]);
+    expect(view.getAllByTestId("copilot-activity-card")[0]!.parentElement!.textContent).toContain("Ошибка инструмента");
+    useAgentTurnStore.getState().clearThread("sidechat-ooc", threadId);
   });
 });

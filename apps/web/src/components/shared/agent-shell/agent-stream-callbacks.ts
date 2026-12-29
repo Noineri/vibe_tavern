@@ -36,10 +36,11 @@ export interface AgentStreamCallbackDeps {
 }
 
 /**
- * Best-effort string summary of a tool-result `output`. The SSE parser hands
- * `output` already JSON-parsed (never circular), so `JSON.stringify` cannot
- * throw here and no try/catch is needed. Mirrors the persisted path's
- * `summary: message.content` (the raw tool-result string).
+ * Best-effort string summary of a tool-result `output`. Kept faithful to the
+ * persisted path's `summary: message.content` so `parseAgentToolOutput`,
+ * `recordProposalOf`, and host captions parse live/replayed outputs the same
+ * way as persisted rows. `AgentActivityCard` filters serialized payloads and
+ * raw identifiers out of visible titles.
  */
 function summarizeToolOutput(output: unknown): string {
   if (typeof output === "string") return output;
@@ -221,13 +222,13 @@ export function createAgentStreamCallbacks(
         });
         return;
       }
-      // run_test / run_simulate / suggest_visual_binding — non-proposal
-      // informational digests (never parsed as a proposal). Always a
-      // done card with a best-effort string summary.
+      // run_test / run_simulate / suggest_visual_binding / sidechat tools —
+      // preserve the raw output for caption/proposal parsers while honoring
+      // the live-only `isError` flag so failed calls render as error cards.
       useAgentTurnStore.getState().upsertActivity(kind, activeThreadId, {
         toolCallId: info.toolCallId,
         toolName: info.toolName,
-        status: "done",
+        status: info.isError ? "error" : "done",
         summary: summarizeToolOutput(info.output),
       });
     },

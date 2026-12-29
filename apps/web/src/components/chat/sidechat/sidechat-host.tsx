@@ -186,30 +186,33 @@ function sidechatComposerContent(ctx: AgentHostContext): AgentComposerContentAda
   });
 }
 
-/** Read one non-empty string field off an opaque tool-call args object. */
+/** Read one non-empty trimmed string field off an opaque tool-call args object. */
 function readArgsField(args: unknown, field: string): string | undefined {
   if (typeof args !== "object" || args === null) return undefined;
   const value = (args as Record<string, unknown>)[field];
-  return typeof value === "string" && value !== "" ? value : undefined;
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
 
 /**
  * The sidechat's `search_context` / `read_context_item` captions (owner 6) —
  * the machine-shaped result envelopes must never render as raw JSON titles
  * (live `summarizeToolOutput` or the persisted tool-result text on reload).
- * `search_context`: the query comes from `activity.args` (the search output
- * carries `{ results }` but no query), the count is the output's
- * `results.length`. `read_context_item`: the title comes from the output.
- * Anything unparseable → undefined (the shell's fallback). Any other tool →
- * undefined.
+ * `search_context`: while streaming with a query, shows the pending caption;
+ * once settled with `{ results }`, shows query + count. `read_context_item`:
+ * the title comes from the output. Errors and anything unparseable return
+ * undefined so the shell falls back to the localized tool label.
  */
 function sidechatToolCaption(activity: AgentToolActivity): {
-  titleKey: "sidechat_search_caption" | "sidechat_read_caption";
+  titleKey: "sidechat_search_caption" | "sidechat_search_pending_caption" | "sidechat_read_caption";
   titleParams: Record<string, string | number>;
 } | undefined {
+  if (activity.status === "error") return undefined;
   if (activity.toolName === "search_context") {
     const query = readArgsField(activity.args, "query");
     if (query === undefined) return undefined;
+    if (activity.status === "streaming") {
+      return { titleKey: "sidechat_search_pending_caption", titleParams: { query } };
+    }
     const record = parseAgentToolOutput(activity);
     const results = record !== undefined ? record.results : undefined;
     if (!Array.isArray(results)) return undefined;

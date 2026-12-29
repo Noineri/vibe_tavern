@@ -531,6 +531,24 @@ describe("sidechat-host — tool captions (SC-13b)", () => {
     expect(reloaded).toEqual({ titleKey: "sidechat_read_caption", titleParams: { title: "Hero" } });
   });
 
+  it("search_context captions while streaming with a query and suppresses errors or blank fields", () => {
+    const host = getAgentHost(SIDECHAT_AGENT_KIND);
+    expect(host.toolCaption?.(searchActivity({ status: "streaming", summary: undefined, args: { query: "  lore  " } }))).toEqual({
+      titleKey: "sidechat_search_pending_caption",
+      titleParams: { query: "lore" },
+    });
+    expect(host.toolCaption?.(searchActivity({ status: "streaming", summary: undefined, args: { query: "   " } }))).toBeUndefined();
+    expect(host.toolCaption?.(searchActivity({ status: "error" }))).toBeUndefined();
+    expect(
+      host.toolCaption?.({
+        toolCallId: "r2",
+        toolName: "read_context_item",
+        status: "done",
+        summary: JSON.stringify({ type: "character", id: "c1", title: "   " }),
+      }),
+    ).toBeUndefined();
+  });
+
   it("anything unparseable falls back (undefined)", () => {
     const host = getAgentHost(SIDECHAT_AGENT_KIND);
     expect(host.toolCaption?.(searchActivity({ summary: "not json" }))).toBeUndefined();

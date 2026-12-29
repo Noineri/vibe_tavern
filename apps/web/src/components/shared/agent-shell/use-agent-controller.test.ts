@@ -920,6 +920,36 @@ describe("useExperienceCopilotController — handleSend stream lifecycle", () =>
     const [activity] = useAgentTurnStore.getState().getActivities("experience", THREAD);
     expect(activity).toMatchObject({ toolCallId: "tc1", toolName: "write_buffer", status: "error" });
   });
+
+  test("default tool-result branch honors isError: true for Director tools", async () => {
+    const d = deferred<{ finishReason: string }>();
+    let captured!: CopilotStreamOpts;
+    streamExperienceCopilot.mockImplementation((_threadId, _body, opts) => {
+      captured = opts;
+      return d.promise;
+    });
+    const { result } = renderHook(() =>
+      useAgentController({ transport: testTransport, kind: "sidechat-ooc", threadId: THREAD, providerProfileId: PROVIDER }),
+    );
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = result.current.handleSend("hi");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      captured.onToolCall!({ toolCallId: "tc_plan_fail", toolName: "propose_plan", args: {} });
+      captured.onToolResult!({
+        toolCallId: "tc_plan_fail",
+        toolName: "propose_plan",
+        output: { error: "at most one task can be active" },
+        isError: true,
+      });
+      d.resolve({ finishReason: "stop" });
+      await pending;
+    });
+    const [activity] = useAgentTurnStore.getState().getActivities("sidechat-ooc", THREAD);
+    expect(activity).toMatchObject({ toolCallId: "tc_plan_fail", toolName: "propose_plan", status: "error" });
+  });
 });
 
 describe("useExperienceCopilotController — guards", () => {

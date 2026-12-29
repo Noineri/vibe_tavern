@@ -7,14 +7,14 @@ import type { TFunc } from "../../../i18n/context.js";
 import type { AgentI18nKey } from "../../../lib/agent-host-registry.js";
 
 /**
- * Human-readable labels for the agent profile modal's tool toggles (AP-24,
- * owner table 2026-10-22). One consumer: `AgentProfileModal.tsx` (editor
- * pills + read-only view chips). The pattern is `coauthor-tool-labels.ts`:
- * every map is EXHAUSTIVE over its kind's wire toggle keys (derived from the
- * `*ToolSetSchema` in `experience-copilot-schema.ts`), so adding a tool to a
- * schema fails typecheck here until a label is added. The value type
- * `AgentI18nKey` (`keyof Resources["en"]`) proves at compile time that every
- * label key exists.
+ * Human-readable labels for agent tools. Consumers: `AgentProfileModal.tsx`
+ * (editor pills + read-only view chips) and `AgentActivityCard.tsx` (localized
+ * fallback titles for streaming/settled/historical tool rows). The pattern is
+ * `coauthor-tool-labels.ts`: every map is EXHAUSTIVE over its kind's wire
+ * toggle keys (derived from the `*ToolSetSchema` in
+ * `experience-copilot-profile-schema.ts`), so adding a tool to a schema fails
+ * typecheck here until a label is added. The value type `AgentI18nKey`
+ * (`keyof Resources["en"]`) proves at compile time that every label key exists.
  *
  * Keys shared by several kinds carry the same label key in each map
  * (`plan`, `todo`, `ask_user`); `write_buffer`, `edit_buffer` and
@@ -72,9 +72,16 @@ export const SIDECHAT_PROFILE_TOOL_LABEL_KEYS: Record<SidechatProfileToolKey, Ag
 	propose_deck: "agent_tool_propose_deck",
 };
 
+/** Always-on agent tools absent from the per-kind toggle schemas. */
+export const ALWAYS_ON_AGENT_TOOL_LABEL_KEYS: Record<string, AgentI18nKey> = {
+	read_skill_file: "agent_tool_read_skill_file",
+};
+
 /**
- * Resolve a tool key to its rendered label for an agent kind. Unknown
- * (future) keys fall back to the raw key — never blank, never a crash.
+ * Resolve a tool key to its rendered label for an agent kind. Reuses the
+ * exhaustive per-kind toggle maps plus always-on tools (`read_skill_file`);
+ * unknown (future) keys fall back to the localized `agent_tool_unknown` label
+ * — never a raw machine key, never blank, never a crash.
  * The kind selects the map (`script` → script, `sidechat-ooc` → sidechat,
  * anything else → experience); shared keys resolve identically everywhere.
  */
@@ -85,6 +92,11 @@ export function resolveAgentProfileToolLabel(t: TFunc, agentKind: string, key: s
 			: agentKind === "sidechat-ooc"
 				? SIDECHAT_PROFILE_TOOL_LABEL_KEYS
 				: EXPERIENCE_PROFILE_TOOL_LABEL_KEYS;
-	const labelKey = map[key];
-	return labelKey ? t(labelKey) : key;
+	const labelKey =
+		(Object.hasOwn(map, key) ? map[key] : undefined) ??
+		(Object.hasOwn(ALWAYS_ON_AGENT_TOOL_LABEL_KEYS, key)
+			? ALWAYS_ON_AGENT_TOOL_LABEL_KEYS[key]
+			: undefined) ??
+		"agent_tool_unknown";
+	return t(labelKey);
 }
