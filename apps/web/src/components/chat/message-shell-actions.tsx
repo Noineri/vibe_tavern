@@ -72,7 +72,7 @@ export function DesktopMessageActions(props: {
   } = props;
 
   return (
-    <div className="relative flex items-center gap-px mt-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+    <div className="relative flex flex-wrap items-center gap-px mt-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
       <span
         className={cn(
           "flex cursor-pointer items-center gap-1 rounded px-[7px] py-[3px] font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-all duration-150 hover:bg-s2 hover:text-t2",
@@ -171,7 +171,7 @@ export function DesktopMessageActions(props: {
       {!isGreeting && (
         <span
           data-testid="message-delete"
-          className="absolute right-0 flex cursor-pointer items-center gap-1 rounded px-[7px] py-[3px] font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors duration-100 hover:bg-s2 hover:text-t2"
+          className="ml-auto flex cursor-pointer items-center gap-1 rounded px-[7px] py-[3px] font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors duration-100 hover:bg-s2 hover:text-t2"
           onClick={() => { if (!isBusy) onDelete(); }}
         ><Icons.Trash /></span>
       )}

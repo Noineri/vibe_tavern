@@ -134,7 +134,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
               collapse; ✕ closes without clearing (the armed dot stays). */}
           {data.perSendPrefillSupported && (
             <div
-              className="grid pl-3 pr-[135px] pt-2 transition-[grid-template-rows,opacity] duration-200 ease-out"
+              className="grid px-3 pt-2 transition-[grid-template-rows,opacity] duration-200 ease-out"
               style={{ gridTemplateRows: prefillOpen ? "1fr" : "0fr", opacity: prefillOpen ? 1 : 0 }}
               aria-hidden={!prefillOpen}
               data-testid="per-send-prefill-bubble"
@@ -166,7 +166,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
             </div>
           )}
 
-          <div className="relative flex items-center gap-[7px] pt-1.5 pb-[9px] pl-3 pr-[135px]">
+          <div className="relative flex flex-wrap items-center gap-[7px] px-3 pt-1.5 pb-[9px]">
             {/* LS-8: the per-send prefill chip (human icon + label) — replaces
                 the retired "Speak as" text label; the stale multi-persona
                 tooltip (a mode VT does not have) goes with it. The persona
@@ -240,7 +240,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
 
             <QuotaIndicator providerProfileId={usesPlan ? null : profile?.id ?? null} />
 
-            <div className="absolute right-3 bottom-[9px] flex items-center gap-[9px]">
+            <div className="ml-auto flex shrink-0 items-center gap-[9px]">
                 <ToolbarSelect
                   title={t("starred_models")}
                   triggerTooltip={t("starred_models")}

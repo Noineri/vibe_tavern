@@ -283,7 +283,7 @@ export function MessageShell(props: MessageShellProps) {
   return (
     <>
       {showSeparator && (
-        <div className={isMobile ? "mx-auto mb-1 mt-1 px-2" : "max-w-[min(calc(var(--mw)_+_160px),calc(100vw_-_var(--sw)_-_64px))] mx-auto px-7 my-[6px] mt-2"}>
+        <div className={isMobile ? "mx-auto mb-1 mt-1 px-2" : "max-w-[min(calc(var(--mw)_+_160px),calc(100%_-_64px))] mx-auto px-7 my-[6px] mt-2"}>
           <div className="h-px bg-border opacity-40" />
         </div>
       )}
@@ -302,7 +302,7 @@ export function MessageShell(props: MessageShellProps) {
         </div>,
         document.body,
       )}
-      <div data-message-id={messageId} className={isMobile ? "relative mx-auto w-full px-3" : "relative mx-auto max-w-[min(calc(var(--mw)+160px),calc(100vw-var(--sw)-64px))] px-7"}>
+      <div data-message-id={messageId} className={isMobile ? "relative mx-auto w-full px-3" : "relative mx-auto max-w-[min(calc(var(--mw)+160px),calc(100%-64px))] px-7"}>
         <div className={msgWrap}>
           {/* ── Author Header ── */}
           {/* Assistant messages use the adaptive context header (identity +
@@ -697,7 +697,7 @@ function DesktopSlotMessageActions(props: {
 }) {
   const { children, canSwitchVariant, isBusy, isGreeting, variantCount, variantControls, onDelete } = props;
   return (
-    <div className="relative flex items-center gap-px mt-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+    <div className="relative flex flex-wrap items-center gap-px mt-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
       {children}
 
       {/* Swipe carousel — the text row's variant-controls slot, unchanged. */}
@@ -708,7 +708,7 @@ function DesktopSlotMessageActions(props: {
       {!isGreeting && (
         <span
           data-testid="image-slot-delete"
-          className="absolute right-0 flex cursor-pointer items-center gap-1 rounded px-[7px] py-[3px] font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors duration-100 hover:bg-s2 hover:text-t2"
+          className="ml-auto flex cursor-pointer items-center gap-1 rounded px-[7px] py-[3px] font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors duration-100 hover:bg-s2 hover:text-t2"
           onClick={() => { if (!isBusy) onDelete(); }}
         ><Icons.Trash /></span>
       )}

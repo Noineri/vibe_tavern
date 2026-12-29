@@ -132,7 +132,7 @@ describe("ThemeTuner preview geometry", () => {
     ]);
     expect(coffeeCss).toContain(`--mw: ${defaultWidth};`);
     expect(tunerCss).toContain(`--tt-message-width:${defaultWidth}`);
-    expect(messageShellSource).toContain("max-w-[min(calc(var(--mw)+160px),calc(100vw-var(--sw)-64px))]");
+    expect(messageShellSource).toContain("max-w-[min(calc(var(--mw)+160px),calc(100%-64px))]");
     expect(tunerCss).toContain("max-width:min(calc(var(--tt-message-width) + 160px),calc(100% - 64px))");
 
     const { container } = renderWithTooltip(<ThemeTuner />);
