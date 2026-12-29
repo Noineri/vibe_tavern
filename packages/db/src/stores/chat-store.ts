@@ -8,7 +8,9 @@ import {
   getBranches,
   getBranchMessageCounts,
   getChatListSummaries,
+  getSidebarPreviewCandidates,
   type ChatListSummary,
+  type SidebarPreviewCandidate,
 } from './chat-list-queries.js';
 import { copyForkPromptTraces } from './chat-store-fork-trace-copy.js';
 import { replaceChatTrackerSetup, updateChatInsightsConfig, updateChatObjectiveState } from './chat-tracker-setup.js';
@@ -402,6 +404,13 @@ export class ChatStore {
    *  (chat-list-queries.ts; moved off this file for the size ratchet). */
   async getChatListSummaries(): Promise<Map<string, ChatListSummary>> {
     return getChatListSummaries(this.db);
+  }
+
+  async getSidebarPreviewCandidates(
+    chatIds: readonly string[],
+    characterId?: string,
+  ): Promise<SidebarPreviewCandidate[]> {
+    return getSidebarPreviewCandidates(this.db, chatIds, characterId);
   }
 
   async getActiveBranch(chatId: string): Promise<ChatBranch | null> {
