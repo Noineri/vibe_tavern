@@ -1006,7 +1006,11 @@ class MainActivity : AppCompatActivity() {
                     is ApkDownloadState.Failed -> {
                         launcherUpdateAction = LauncherUpdateAction.CHECK
                         updateLauncherActionUi()
-                        setLauncherUpdateStatus(tr("Download failed: ${state.reason}", "Ошибка загрузки: ${state.reason}", "下载失败：${state.reason}"))
+                        // The reason is a LauncherText (ApkUpdateManager.kt), resolved here
+                        // where the line that shows it is built — as the migration failure's
+                        // reason is.
+                        val reason = state.reason.get(currentLanguage())
+                        setLauncherUpdateStatus(tr("Download failed: $reason", "Ошибка загрузки: $reason", "下载失败：$reason"))
                         return@launch
                     }
                 }

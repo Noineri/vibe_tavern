@@ -16,7 +16,77 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import kotlin.concurrent.thread
+
+/**
+ * The service's user-visible texts (ZH-27 of the Simplified Chinese locale plan). Each is a
+ * [LauncherText], and the service resolves the launcher's language where a text is built —
+ * the service runs while the activity is closed, so it reads the saved choice itself
+ * ([ServerService.currentLanguage]), and a language chosen later reaches the next
+ * notification. The notification's title "Vibe Tavern", `BASE_URL`, `server.log` and every
+ * file name stay as they are; `LauncherServiceTextsTest` sweeps this file's source, so a
+ * text added later cannot be passed here as a bare literal.
+ */
+
+/** The foreground notification's text while the native server is starting. */
+internal val SERVICE_NOTIFICATION_STARTING = LauncherText(
+    en = "starting…",
+    ru = "запускается…",
+    zh = "启动中…",
+)
+
+/** The readiness wait's per-second text; [seconds] counts from the wait's start. */
+internal fun serviceNotificationWarmingUp(seconds: Int): LauncherText = LauncherText(
+    en = "warming up… ${seconds}s",
+    ru = "запуск… ${seconds}с",
+    zh = "正在预热… ${seconds} 秒",
+)
+
+/** The text once the mounted API has answered. */
+internal val SERVICE_NOTIFICATION_RUNNING = LauncherText(
+    en = "running at ${ServerService.BASE_URL}",
+    ru = "работает по адресу ${ServerService.BASE_URL}",
+    zh = "正在 ${ServerService.BASE_URL} 上运行",
+)
+
+/** The text when the readiness wait ran out without an answer. */
+internal val SERVICE_NOTIFICATION_NOT_READY = LauncherText(
+    en = "not ready — see server.log",
+    ru = "не готов — см. server.log",
+    zh = "未就绪——请查看 server.log",
+)
+
+/** The text after the server process has exited on its own. */
+internal fun serviceNotificationStopped(code: Int): LauncherText = LauncherText(
+    en = "server stopped (code $code)",
+    ru = "сервер остановлен (код $code)",
+    zh = "服务器已停止（代码 $code）",
+)
+
+/** The notification action that stops the server. */
+internal val SERVICE_NOTIFICATION_STOP_ACTION = LauncherText(
+    en = "Stop",
+    ru = "Остановить",
+    zh = "停止",
+)
+
+/**
+ * The notification channel's name and description. The channel is created again with its id
+ * at every start, which updates the existing channel's name and description in the launcher's
+ * language of that start.
+ */
+internal val SERVICE_CHANNEL_NAME = LauncherText(
+    en = "Vibe Tavern Server",
+    ru = "Сервер Vibe Tavern",
+    zh = "Vibe Tavern 服务器",
+)
+
+internal val SERVICE_CHANNEL_DESCRIPTION = LauncherText(
+    en = "Shown while your server is running",
+    ru = "Показывается, пока работает ваш сервер",
+    zh = "服务器运行期间显示",
+)
 
 internal fun clearInactiveServerLog(logFile: File) {
     FileOutputStream(logFile, false).use { }
@@ -158,7 +228,7 @@ class ServerService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("starting…"))
+        startForeground(NOTIFICATION_ID, buildNotification(SERVICE_NOTIFICATION_STARTING.get(currentLanguage())))
         // A reason notification from a past stop is news of that stop; next to the
         // fresh start it would contradict the screen (RS-2F).
         dismissStopReasonNotification()
@@ -210,7 +280,7 @@ class ServerService : Service() {
                     ready = true
                     break
                 }
-                updateNotification("warming up… ${elapsedSeconds}s")
+                updateNotification(serviceNotificationWarmingUp(elapsedSeconds).get(currentLanguage()))
                 try {
                     Thread.sleep(1_000)
                 } catch (e: InterruptedException) {
@@ -225,7 +295,9 @@ class ServerService : Service() {
                 automaticRestartWait.markReady()
             }
             if (!stopRequested) {
-                updateNotification(if (ready) "running at $BASE_URL" else "not ready — see server.log")
+                updateNotification(
+                    (if (ready) SERVICE_NOTIFICATION_RUNNING else SERVICE_NOTIFICATION_NOT_READY).get(currentLanguage()),
+                )
             }
 
             // This is deliberately the same thread that called ProcessBuilder.start(). Bun's
@@ -242,7 +314,7 @@ class ServerService : Service() {
                 }
                 launchedServer.logWriter.writeLine("server exited with code $exitCode")
                 if (!stopRequested) {
-                    updateNotification("server stopped (code $exitCode)")
+                    updateNotification(serviceNotificationStopped(exitCode).get(currentLanguage()))
                 }
                 when (val decision = decideServerRestart(exitCode, stopRequested, automaticRestartWait.waiting)) {
                     RestartDecision.Restart -> {
@@ -264,8 +336,10 @@ class ServerService : Service() {
                         // The reason is held, not posted: posted here it rides the
                         // foreground notification's id, and finishForegroundService()
                         // below removes it the moment it appears (RS-2F). It goes out
-                        // after the foreground state has ended, under its own id.
-                        stopReasonText = decision.notificationText
+                        // after the foreground state has ended, under its own id. The
+                        // decision stays pure and carries no text (RestartDecision.kt);
+                        // the text is built here, in the launcher's language.
+                        stopReasonText = restartTwiceNotificationText(currentLanguage())
                     }
                     RestartDecision.Nothing -> Unit
                 }
@@ -400,6 +474,13 @@ class ServerService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    // The launcher's language is resolved where a text is built: the service runs while the
+    // activity is closed, and a language chosen later reaches the next notification (ZH-27).
+    // The rule and the preference names live in LauncherLanguage.kt, as MainActivity's tr
+    // reads them too; the system tag arrives as Locale writes it ("zh-Hans-CN").
+    private fun currentLanguage(): String =
+        resolveLauncherLanguage(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_LANGUAGE, null), Locale.getDefault().toLanguageTag())
+
     private fun buildNotification(text: String): Notification {
         val openIntent = launcherOpenIntent()
         val stopIntent = PendingIntent.getService(
@@ -416,7 +497,7 @@ class ServerService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Stop", stopIntent)
+            .addAction(0, SERVICE_NOTIFICATION_STOP_ACTION.get(currentLanguage()), stopIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
@@ -459,12 +540,16 @@ class ServerService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // The channel is created again with its id at every start, which updates the
+            // existing channel's name and description in the launcher's language of that
+            // start; the id and the importance stay as they are.
+            val language = currentLanguage()
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Vibe Tavern Server",
+                SERVICE_CHANNEL_NAME.get(language),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Shown while your server is running"
+                description = SERVICE_CHANNEL_DESCRIPTION.get(language)
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
