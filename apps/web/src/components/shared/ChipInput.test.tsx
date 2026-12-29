@@ -189,3 +189,59 @@ describe("ChipInput words mode (FS-8c simple-words semantics)", () => {
     expect(onChange).toHaveBeenCalledWith(["a\n"]);
   });
 });
+
+/** ZH-23: a composing Enter or Tab belongs to the input method (the pinyin
+ *  candidate confirmation), not to the chip field — it inserts no chip, no
+ *  draft newline and no tab; the same keys after the composition has ended
+ *  behave exactly as before. The guard is the shared `isTextComposing`
+ *  predicate, one rule for the whole app. */
+describe("ChipInput — IME composition guard (ZH-23)", () => {
+  function renderWords(values: string[] = [], onChange = mock()) {
+    const { container } = render(
+      <ChipInput values={values} onChange={onChange} mode="words" placeholder="add key…" />,
+    );
+    const input = container.querySelector("input") as HTMLInputElement;
+    return { container, input, onChange };
+  }
+
+  it("a composing Enter commits no chip in words mode; the same Enter after the composition does", () => {
+    const onChange = mock();
+    const { input } = renderWords([], onChange);
+    fireEvent.change(input, { target: { value: "wenzi" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe("wenzi"); // draft kept for the IME to finish
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith(["wenzi"]);
+    expect(input.value).toBe("");
+  });
+
+  it("a composing Enter inserts no newline draft and a composing Tab no tab in tokens mode", () => {
+    const onChange = mock();
+    const { input } = renderChipInput([], onChange);
+    fireEvent.change(input, { target: { value: "a" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Tab", keyCode: 229 });
+    // Shift+Enter commits the draft WITH whatever the newline/tab machinery
+    // inserted — composing keys must have inserted none, so the chip is the
+    // bare draft, not the draft with hidden \n/\t.
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(["a"]);
+  });
+
+  it("the same Enter and Tab after the composition keep their literal insertions in tokens mode", () => {
+    const onChange = mock();
+    const { input } = renderChipInput([], onChange);
+    fireEvent.change(input, { target: { value: "a" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(onChange).toHaveBeenCalledWith(["a\n"]); // plain Enter inserted the draft newline
+    onChange.mockClear();
+    fireEvent.change(input, { target: { value: "b" } });
+    fireEvent.keyDown(input, { key: "Tab" });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(onChange).toHaveBeenCalledWith(["b\t"]); // Tab inserted the draft tab
+  });
+});

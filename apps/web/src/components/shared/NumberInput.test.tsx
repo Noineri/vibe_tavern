@@ -67,6 +67,28 @@ describe("NumberInput", () => {
 		expect(onBlur).toHaveBeenCalledTimes(1);
 	});
 
+	// ZH-23: a composing Enter is the input method's candidate confirmation,
+	// not the user's commit — it blurs (and so commits) nothing; the same key
+	// after the composition has ended commits by blurring as before. The guard
+	// is the shared `isTextComposing` predicate.
+	it("a composing Enter blurs nothing; the same Enter after the composition commits by blurring", () => {
+		const onChange = mock();
+		const onBlur = mock();
+		const { container } = render(<NumberInput value={3} min={0} max={10} onChange={onChange} onBlur={onBlur} />);
+		const field = textbox(container);
+		act(() => field.focus());
+		fireEvent.change(field, { target: { value: "7" } });
+		fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+		expect(onBlur).not.toHaveBeenCalled();
+		expect(onChange).not.toHaveBeenCalled();
+		expect(document.activeElement).toBe(field); // focus kept for the IME
+		fireEvent.keyDown(field, { key: "Enter" });
+		expect(onChange).toHaveBeenCalledTimes(1);
+		expect(onChange).toHaveBeenLastCalledWith(7);
+		expect(onBlur).toHaveBeenCalledTimes(1);
+	});
+
 	it("steps with the arrow keys within the bounds", () => {
 		const onChange = mock();
 		const { container } = render(<NumberInput value={9} min={0} max={10} step={2} onChange={onChange} />);
