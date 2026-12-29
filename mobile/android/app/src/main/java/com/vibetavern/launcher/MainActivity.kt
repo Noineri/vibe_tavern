@@ -13,6 +13,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -161,19 +162,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun payloadUpdateRequired(): Boolean = installedPayloadVersion() != BuildConfig.VERSION_NAME
 
-    private fun currentLanguage(): String {
-        val saved = preferences().getString(PREF_LANGUAGE, null)
-        if (saved == "ru" || saved == "en") return saved
-        return if (Locale.getDefault().language == "ru") "ru" else "en"
-    }
+    // The language rule and the preferences' names live in LauncherLanguage.kt; the system
+    // tag arrives as Locale writes it ("zh-Hans-CN"), and the rule lower-cases it.
+    private fun currentLanguage(): String =
+        resolveLauncherLanguage(preferences().getString(PREF_LANGUAGE, null), Locale.getDefault().toLanguageTag())
 
     private fun setLanguage(language: String) {
         preferences().edit().putString(PREF_LANGUAGE, language).apply()
     }
 
-    private fun isRu(): Boolean = currentLanguage() == "ru"
-
-    private fun tr(en: String, ru: String): String = if (isRu()) ru else en
+    // Three arguments, always: the compiler is the completeness check — a call with two does
+    // not build — and LauncherText.get is the one place a language picks its text.
+    private fun tr(en: String, ru: String, zh: String): String = LauncherText(en, ru, zh).get(currentLanguage())
 
     private fun showLaunchScreen() {
         setContentView(R.layout.screen_launch)
@@ -212,7 +212,7 @@ class MainActivity : AppCompatActivity() {
         apkUpdateManager.cleanupStaleDownload()
         applyLaunchTexts()
         configureMigrationUi()
-        setProgress(tr("Checking migration state…", "Проверяю состояние миграции…"), visible = true)
+        setProgress(tr("Checking migration state…", "Проверяю состояние миграции…", "正在检查迁移状态…"), visible = true)
         recoverMigrationState()
         observeLauncherDownload(installWhenReady = false)
         if (!automaticUpdateCheckStarted && !apkUpdateManager.hasTrackedDownload()) {
@@ -243,6 +243,7 @@ class MainActivity : AppCompatActivity() {
                         tr(
                             "Could not recover the previous migration: ${recoveryError.message}. Restart the launcher to retry.",
                             "Не удалось восстановить предыдущую миграцию: ${recoveryError.message}. Перезапустите лаунчер для повторной попытки.",
+                            "无法恢复上一次迁移：${recoveryError.message}。请重启启动器以重试。",
                         ),
                         visible = false,
                     )
@@ -305,7 +306,7 @@ class MainActivity : AppCompatActivity() {
     private fun copyMigrationCommand() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("vt-migration-command", MIGRATION_COMMAND))
-        setProgress(tr("Migration command copied. Run it in Termux, then choose the archive.", "Команда миграции скопирована. Выполните её в Termux, затем выберите архив."), visible = false)
+        setProgress(tr("Migration command copied. Run it in Termux, then choose the archive.", "Команда миграции скопирована. Выполните её в Termux, затем выберите архив.", "迁移命令已复制。请在 Termux 中运行它，然后选择归档。"), visible = false)
     }
 
     private fun chooseMigrationArchive() {
@@ -322,7 +323,7 @@ class MainActivity : AppCompatActivity() {
         migrationInProgress = true
         configureMigrationUi()
         setServerState(ServerUiState.STOPPED)
-        setProgress(tr("Validating and importing migration archive…", "Проверяю и импортирую архив миграции…"), visible = true)
+        setProgress(tr("Validating and importing migration archive…", "Проверяю и импортирую архив миграции…", "正在校验并导入迁移归档…"), visible = true)
         migrationJob = mainScope.launch(Dispatchers.IO) {
             var prepared: LegacyMigration.PreparedImport? = null
             var cachedArchive: File? = null
@@ -368,7 +369,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("✅ Migration complete. Your native server is ready; Termux data was not changed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись."), visible = false)
+                    setProgress(tr("✅ Migration complete. Your native server is ready; Termux data was not changed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись.", "✅ 迁移完成。您的原生服务器已就绪；Termux 数据未更改。"), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } catch (error: Exception) {
@@ -377,7 +378,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("❌ Migration failed: ${error.message}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${error.message}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}"), visible = false)
+                    setProgress(tr("❌ Migration failed: ${error.message}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${error.message}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${error.message}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } finally {
@@ -392,7 +393,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean(PREF_MIGRATION_DETAILS_SHOWN, false)
             .apply()
         configureMigrationUi()
-        setProgress(tr("Migration skipped. Termux data was not changed; you can start a fresh native server.", "Миграция пропущена. Данные Termux не изменялись; можно запустить новый нативный сервер."), visible = false)
+        setProgress(tr("Migration skipped. Termux data was not changed; you can start a fresh native server.", "Миграция пропущена. Данные Termux не изменялись; можно запустить новый нативный сервер.", "已跳过迁移。Termux 数据未更改；您可以启动全新的原生服务器。"), visible = false)
         refreshServerStatus(showChecking = false)
     }
 
@@ -407,38 +408,50 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyLaunchTexts() {
+        // The logo's description for a screen reader joins the language pass like the
+        // thirteen texts beside it: the layout keeps the English resource as what inflation
+        // shows first, and this pass replaces it.
+        findViewById<ImageView>(R.id.launch_logo).contentDescription =
+            tr("Vibe Tavern book and stars", "Книга и звёзды Vibe Tavern", "Vibe Tavern 的书与星星")
         findViewById<TextView>(R.id.launch_intro).text = tr(
             "The launcher manages the embedded local server; Vibe Tavern opens in your browser.",
             "Лаунчер управляет встроенным локальным сервером, а Vibe Tavern открывается в браузере.",
+            "启动器管理内置的本地服务器；Vibe Tavern 在您的浏览器中打开。",
         )
         // The explanation and both actions the user sees first — the report's texts,
         // verbatim; no sentence claims Termux files were found or promises a later import.
         findViewById<TextView>(R.id.migration_choice_explanation).text = tr(
             "Vibe Tavern can now run without Termux. Import your data from Termux or start fresh.",
             "Vibe Tavern теперь может работать без Termux. Импортируйте данные из Termux или начните заново.",
+            "Vibe Tavern 现在无需 Termux 即可运行。请导入您在 Termux 中的数据，或全新开始。",
         )
         migrationInstructions.text = tr(
             "Previously used the old Termux launcher? Stop its server first. In Termux run termux-setup-storage and grant storage access if Android asks. Then run the command below in the Ubuntu guest, select vt-migration.tar.gz, and import it. The Termux data is not modified.",
             "Пользовались старым лаунчером Termux? Сначала остановите его сервер. В Termux выполните termux-setup-storage и предоставьте доступ к хранилищу, если Android попросит. Затем выполните команду ниже в Ubuntu-госте, выберите vt-migration.tar.gz и импортируйте его. Данные Termux не изменяются.",
+            "以前用过旧的 Termux 启动器？请先停止其服务器。在 Termux 中运行 termux-setup-storage，如果 Android 请求存储权限，请授予。然后在 Ubuntu 客体系统中运行下面的命令，选择 vt-migration.tar.gz 并导入。Termux 数据不会被修改。",
         )
         migrationCommand.text = MIGRATION_COMMAND
-        copyMigrationCommandBtn.text = tr("Copy archive command", "Скопировать команду архива")
-        importFromTermuxBtn.text = tr("Import from Termux", "Импортировать из Termux")
-        importMigrationArchiveBtn.text = tr("Choose archive and import", "Выбрать архив и импортировать")
-        startFreshBtn.text = tr("Start fresh instead", "Начать заново")
+        copyMigrationCommandBtn.text = tr("Copy archive command", "Скопировать команду архива", "复制归档命令")
+        importFromTermuxBtn.text = tr("Import from Termux", "Импортировать из Termux", "从 Termux 导入")
+        importMigrationArchiveBtn.text = tr("Choose archive and import", "Выбрать архив и импортировать", "选择归档并导入")
+        startFreshBtn.text = tr("Start fresh instead", "Начать заново", "改为全新开始")
         findViewById<TextView>(R.id.management_label).text = tr(
             "Launcher and server management",
             "Управление лаунчером и сервером",
+            "启动器与服务器管理",
         )
-        openBtn.text = tr("🌐 Open in Browser", "🌐 Открыть в браузере")
-        findViewById<Button>(R.id.btn_copy_server_log).text = tr("📋 Copy server log", "📋 Скопировать журнал сервера")
-        findViewById<Button>(R.id.btn_clear_server_log).text = tr("🧹 Clear server log", "🧹 Очистить журнал сервера")
-        uninstallBtn.text = tr("🗑 Uninstall", "🗑 Удалить")
-        languageBtn.text = tr("🌐 Language: English", "🌐 Язык: Русский")
-        findViewById<Button>(R.id.btn_help).text = tr("❓ Help / Troubleshooting", "❓ Справка / проблемы")
+        openBtn.text = tr("🌐 Open in Browser", "🌐 Открыть в браузере", "🌐 在浏览器中打开")
+        findViewById<Button>(R.id.btn_copy_server_log).text = tr("📋 Copy server log", "📋 Скопировать журнал сервера", "📋 复制服务器日志")
+        findViewById<Button>(R.id.btn_clear_server_log).text = tr("🧹 Clear server log", "🧹 Очистить журнал сервера", "🧹 清空服务器日志")
+        uninstallBtn.text = tr("🗑 Uninstall", "🗑 Удалить", "🗑 卸载")
+        // The button names the chosen language in the interface's own language: the label is
+        // a text of the interface, the name is the language's own.
+        languageBtn.text = tr("🌐 Language: ", "🌐 Язык: ", "🌐 语言：") + launcherLanguageEntry(currentLanguage()).name
+        findViewById<Button>(R.id.btn_help).text = tr("❓ Help / Troubleshooting", "❓ Справка / проблемы", "❓ 帮助 / 故障排除")
         findViewById<TextView>(R.id.help_hint).text = tr(
             "Tip: if the web UI lags after switching apps, disable battery optimization for Vibe Tavern.",
             "Совет: если веб-интерфейс лагает после сворачивания, отключите оптимизацию батареи для Vibe Tavern.",
+            "提示：如果切换应用后网页界面卡顿，请为 Vibe Tavern 关闭电池优化。",
         )
         updateLauncherActionUi()
         updateVersionStatus()
@@ -447,10 +460,11 @@ class MainActivity : AppCompatActivity() {
     private fun updateVersionStatus() {
         if (!::launcherVersionText.isInitialized) return
         val serverVersion = installedPayloadVersion()?.let { "v$it" }
-            ?: tr("extracting on first launch", "извлекается при первом запуске")
+            ?: tr("extracting on first launch", "извлекается при первом запуске", "首次启动时解压")
         launcherVersionText.text = tr(
             "Launcher v${BuildConfig.VERSION_NAME} • Server payload $serverVersion",
             "Лаунчер v${BuildConfig.VERSION_NAME} • Серверная часть $serverVersion",
+            "启动器 v${BuildConfig.VERSION_NAME} • 服务器文件 ${serverVersion}",
         )
     }
 
@@ -479,6 +493,7 @@ class MainActivity : AppCompatActivity() {
                             progressText.text = tr(
                                 "Extracting bundled server files… $copied/$total",
                                 "Извлекаю встроенные файлы сервера… $copied/$total",
+                                "正在解压内置的服务器文件… ${copied}/${total}",
                             )
                         }
                     }
@@ -487,7 +502,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     extractingPayload = false
                     updateVersionStatus()
-                    setProgress(tr("✅ Server files are ready.", "✅ Файлы сервера готовы."), visible = false)
+                    setProgress(tr("✅ Server files are ready.", "✅ Файлы сервера готовы.", "✅ 服务器文件已就绪。"), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } catch (error: Exception) {
@@ -497,6 +512,7 @@ class MainActivity : AppCompatActivity() {
                         tr(
                             "❌ Could not extract server files: ${error.message}. Try Start again.",
                             "❌ Не удалось извлечь файлы сервера: ${error.message}. Повторите Start.",
+                            "❌ 无法解压服务器文件：${error.message}。请再次点击“启动服务器”。",
                         ),
                         visible = false,
                     )
@@ -545,7 +561,7 @@ class MainActivity : AppCompatActivity() {
     private fun setPayloadExtractionUi() {
         setServerState(ServerUiState.EXTRACTING)
         openBtn.isEnabled = false
-        setProgress(tr("Extracting bundled server files…", "Извлекаю встроенные файлы сервера…"), visible = true)
+        setProgress(tr("Extracting bundled server files…", "Извлекаю встроенные файлы сервера…", "正在解压内置的服务器文件…"), visible = true)
     }
 
     private fun handleServerAction() {
@@ -554,7 +570,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchServer() {
         if (migrationBlocksStart()) {
-            setProgress(tr("Import old Termux data or choose Start fresh before starting the native server.", "Импортируйте старые данные Termux или выберите «Начать заново» перед запуском нативного сервера."), visible = false)
+            setProgress(tr("Import old Termux data or choose Start fresh before starting the native server.", "Импортируйте старые данные Termux или выберите «Начать заново» перед запуском нативного сервера.", "请先导入旧的 Termux 数据或选择“改为全新开始”，再启动原生服务器。"), visible = false)
             return
         }
         if (extractingPayload) {
@@ -567,7 +583,7 @@ class MainActivity : AppCompatActivity() {
         }
         nativeStartRequested = true
         maybeOfferBatteryOptimizationExemption()
-        setProgress(tr("🚀 Starting native server…", "🚀 Запускаю нативный сервер…"), visible = true)
+        setProgress(tr("🚀 Starting native server…", "🚀 Запускаю нативный сервер…", "🚀 正在启动原生服务器…"), visible = true)
         setServerState(ServerUiState.WARMING)
         ServerService.start(this)
         startPolling()
@@ -576,11 +592,11 @@ class MainActivity : AppCompatActivity() {
     private fun stopServer() {
         pollingJob?.cancel()
         nativeStartRequested = false
-        setProgress(tr("⏹ Stopping native server…", "⏹ Останавливаю нативный сервер…"), visible = true)
+        setProgress(tr("⏹ Stopping native server…", "⏹ Останавливаю нативный сервер…", "⏹ 正在停止原生服务器…"), visible = true)
         ServerService.stop(this)
         mainScope.launch {
             delay(500)
-            setProgress(tr("🛑 Server stopped", "🛑 Сервер остановлен"), visible = false)
+            setProgress(tr("🛑 Server stopped", "🛑 Сервер остановлен", "🛑 服务器已停止"), visible = false)
             refreshServerStatus(showChecking = false)
         }
     }
@@ -604,18 +620,18 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     when (verdict) {
                         PollingVerdict.READY -> setProgress(
-                            tr("✅ Server is ready. Tap Open to use Vibe Tavern.", "✅ Сервер готов. Нажмите «Открыть», чтобы перейти в Vibe Tavern."),
+                            tr("✅ Server is ready. Tap Open to use Vibe Tavern.", "✅ Сервер готов. Нажмите «Открыть», чтобы перейти в Vibe Tavern.", "✅ 服务器已就绪。点击“在浏览器中打开”即可使用 Vibe Tavern。"),
                             visible = false,
                         )
                         PollingVerdict.FOREIGN -> setProgress(
-                            tr("⚠️ An old Termux server is using port 8787.", "⚠️ Старый сервер Termux использует порт 8787."),
+                            tr("⚠️ An old Termux server is using port 8787.", "⚠️ Старый сервер Termux использует порт 8787.", "⚠️ 旧的 Termux 服务器正在使用端口 8787。"),
                             visible = false,
                         )
                         PollingVerdict.PROCESS_EXITED -> setProgress(
-                            tr("❌ Native server exited. Copy the server log or open Help.", "❌ Нативный сервер завершился. Скопируйте журнал сервера или откройте справку."),
+                            tr("❌ Native server exited. Copy the server log or open Help.", "❌ Нативный сервер завершился. Скопируйте журнал сервера или откройте справку.", "❌ 原生服务器已退出。请复制服务器日志或打开帮助。"),
                             visible = false,
                         )
-                        PollingVerdict.WARMING -> progressText.text = tr("Warming up… ${seconds}s", "Запуск… ${seconds}с")
+                        PollingVerdict.WARMING -> progressText.text = tr("Warming up… ${seconds}s", "Запуск… ${seconds}с", "正在预热… ${seconds} 秒")
                         PollingVerdict.TIMED_OUT -> Unit
                     }
                     setServerState(
@@ -638,7 +654,7 @@ class MainActivity : AppCompatActivity() {
             }
             withContext(Dispatchers.Main) {
                 setProgress(
-                    tr("⚠️ Native server did not become ready. Copy the log or open Help.", "⚠️ Нативный сервер не стал готов. Скопируйте журнал или откройте справку."),
+                    tr("⚠️ Native server did not become ready. Copy the log or open Help.", "⚠️ Нативный сервер не стал готов. Скопируйте журнал или откройте справку.", "⚠️ 原生服务器未能就绪。请复制日志或打开帮助。"),
                     visible = false,
                 )
                 setServerState(ServerUiState.FAILED)
@@ -649,7 +665,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshServerStatus(showChecking: Boolean) {
         if (extractingPayload) return
         if (showChecking) {
-            statusText.text = tr("🔎 Checking local server…", "🔎 Проверяю локальный сервер…")
+            statusText.text = tr("🔎 Checking local server…", "🔎 Проверяю локальный сервер…", "🔎 正在检查本地服务器…")
         }
         mainScope.launch(Dispatchers.IO) {
             val owned = ServerService.hasOwnedServerProcess()
@@ -680,21 +696,22 @@ class MainActivity : AppCompatActivity() {
         serverActionStops = state == ServerUiState.WARMING || state == ServerUiState.READY
         openBtn.isEnabled = state == ServerUiState.READY || state == ServerUiState.FOREIGN
         launchBtn.text = when (state) {
-            ServerUiState.WARMING, ServerUiState.READY -> tr("⏹ Stop Server", "⏹ Остановить сервер")
-            ServerUiState.EXTRACTING -> tr("📦 Preparing server…", "📦 Подготавливаю сервер…")
-            ServerUiState.FOREIGN -> tr("⚠️ Port 8787 is in use", "⚠️ Порт 8787 занят")
-            ServerUiState.STOPPED, ServerUiState.FAILED -> tr("🚀 Start Server", "🚀 Запустить сервер")
+            ServerUiState.WARMING, ServerUiState.READY -> tr("⏹ Stop Server", "⏹ Остановить сервер", "⏹ 停止服务器")
+            ServerUiState.EXTRACTING -> tr("📦 Preparing server…", "📦 Подготавливаю сервер…", "📦 正在准备服务器…")
+            ServerUiState.FOREIGN -> tr("⚠️ Port 8787 is in use", "⚠️ Порт 8787 занят", "⚠️ 端口 8787 已被占用")
+            ServerUiState.STOPPED, ServerUiState.FAILED -> tr("🚀 Start Server", "🚀 Запустить сервер", "🚀 启动服务器")
         }
         launchBtn.isEnabled = !extractingPayload && !migrationBlocksStart() && state != ServerUiState.FOREIGN
         statusText.text = when (state) {
-            ServerUiState.EXTRACTING -> tr("📦 Extracting server payload", "📦 Извлекаю серверную часть")
-            ServerUiState.STOPPED -> tr("⏹ Server is stopped", "⏹ Сервер остановлен")
-            ServerUiState.WARMING -> tr("⏳ Native server is warming up", "⏳ Нативный сервер запускается")
-            ServerUiState.READY -> tr("✅ Native server is ready\n$serverUrl", "✅ Нативный сервер готов\n$serverUrl")
-            ServerUiState.FAILED -> tr("❌ Native server exited or failed. See server log.", "❌ Нативный сервер завершился с ошибкой. Смотрите журнал сервера.")
+            ServerUiState.EXTRACTING -> tr("📦 Extracting server payload", "📦 Извлекаю серверную часть", "📦 正在解压服务器文件")
+            ServerUiState.STOPPED -> tr("⏹ Server is stopped", "⏹ Сервер остановлен", "⏹ 服务器已停止")
+            ServerUiState.WARMING -> tr("⏳ Native server is warming up", "⏳ Нативный сервер запускается", "⏳ 原生服务器正在预热")
+            ServerUiState.READY -> tr("✅ Native server is ready\n$serverUrl", "✅ Нативный сервер готов\n$serverUrl", "✅ 原生服务器已就绪\n${serverUrl}")
+            ServerUiState.FAILED -> tr("❌ Native server exited or failed. See server log.", "❌ Нативный сервер завершился с ошибкой. Смотрите журнал сервера.", "❌ 原生服务器已退出或发生故障。请查看服务器日志。")
             ServerUiState.FOREIGN -> tr(
                 "⚠️ API is ready on port 8787, but it is not this app's server. Stop the old Termux server before starting Vibe Tavern here.",
                 "⚠️ API готов на порту 8787, но это не сервер этого приложения. Остановите старый сервер Termux перед запуском Vibe Tavern здесь.",
+                "⚠️ 端口 8787 上的 API 已就绪，但它不是本应用的服务器。请先停止旧的 Termux 服务器，再在这里启动 Vibe Tavern。",
             )
         }
     }
@@ -712,7 +729,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (!ready) {
                     setProgress(
-                        tr("⏳ Server is not API-ready yet. Wait for the ready status before opening the browser.", "⏳ Сервер ещё не готов для API. Дождитесь статуса готовности перед открытием браузера."),
+                        tr("⏳ Server is not API-ready yet. Wait for the ready status before opening the browser.", "⏳ Сервер ещё не готов для API. Дождитесь статуса готовности перед открытием браузера.", "⏳ 服务器的 API 尚未就绪。请等待就绪状态后再打开浏览器。"),
                         visible = false,
                     )
                     refreshServerStatus(showChecking = false)
@@ -730,7 +747,7 @@ class MainActivity : AppCompatActivity() {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("vt-server-log", log))
                 setProgress(
-                    tr("Server log copied to clipboard.", "Журнал сервера скопирован в буфер обмена."),
+                    tr("Server log copied to clipboard.", "Журнал сервера скопирован в буфер обмена.", "服务器日志已复制到剪贴板。"),
                     visible = false,
                 )
             }
@@ -739,7 +756,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun readLogTail(maxBytes: Long): String {
         val log = File(filesDir, "server.log")
-        if (!log.isFile) return tr("(No server log yet.)", "(Журнала сервера пока нет.)")
+        if (!log.isFile) return tr("(No server log yet.)", "(Журнала сервера пока нет.)", "（暂无服务器日志。）")
         return try {
             RandomAccessFile(log, "r").use { file ->
                 val length = file.length()
@@ -748,7 +765,7 @@ class MainActivity : AppCompatActivity() {
                 ByteArray(count).also(file::readFully).toString(StandardCharsets.UTF_8)
             }
         } catch (error: Exception) {
-            tr("(Could not read server log: ${error.message})", "(Не удалось прочитать журнал сервера: ${error.message})")
+            tr("(Could not read server log: ${error.message})", "(Не удалось прочитать журнал сервера: ${error.message})", "（无法读取服务器日志：${error.message}）")
         }
     }
 
@@ -756,9 +773,9 @@ class MainActivity : AppCompatActivity() {
         val cleared = ServerService.requestLogClear(this)
         setProgress(
             if (cleared) {
-                tr("Server log cleared.", "Журнал сервера очищен.")
+                tr("Server log cleared.", "Журнал сервера очищен.", "服务器日志已清空。")
             } else {
-                tr("Could not clear the server log.", "Не удалось очистить журнал сервера.")
+                tr("Could not clear the server log.", "Не удалось очистить журнал сервера.", "无法清空服务器日志。")
             },
             visible = false,
         )
@@ -778,13 +795,14 @@ class MainActivity : AppCompatActivity() {
         if (powerManager.isIgnoringBatteryOptimizations(packageName)) return
         preferences().edit().putBoolean(PREF_BATTERY_EXEMPTION_PROMPTED, true).apply()
         AlertDialog.Builder(this)
-            .setTitle(tr("Keep Vibe Tavern running", "Не закрывайте Vibe Tavern"))
+            .setTitle(tr("Keep Vibe Tavern running", "Не закрывайте Vibe Tavern", "让 Vibe Tavern 保持运行"))
             .setMessage(tr(
                 "Some phones pause local servers after you switch apps. Allow Vibe Tavern to ignore battery optimization to keep browser requests working. You can also keep Vibe Tavern in your recent-apps list and disable aggressive battery saver modes.",
                 "Некоторые телефоны приостанавливают локальные серверы после переключения приложений. Разрешите Vibe Tavern игнорировать оптимизацию батареи, чтобы запросы из браузера продолжали работать. Также оставьте Vibe Tavern в списке недавних приложений и отключите агрессивный режим энергосбережения.",
+                "某些手机会在您切换应用后暂停本地服务器。请允许 Vibe Tavern 忽略电池优化，以便浏览器请求继续正常工作。您也可以让 Vibe Tavern 保留在最近任务列表中，并关闭激进的省电模式。",
             ))
-            .setPositiveButton(tr("Allow", "Разрешить")) { _, _ -> requestBatteryOptimizationExemption() }
-            .setNegativeButton(tr("Not now", "Не сейчас"), null)
+            .setPositiveButton(tr("Allow", "Разрешить", "允许")) { _, _ -> requestBatteryOptimizationExemption() }
+            .setNegativeButton(tr("Not now", "Не сейчас", "暂不"), null)
             .show()
     }
 
@@ -795,13 +813,14 @@ class MainActivity : AppCompatActivity() {
             })
         } catch (error: Exception) {
             AlertDialog.Builder(this)
-                .setTitle(tr("Battery settings", "Настройки батареи"))
+                .setTitle(tr("Battery settings", "Настройки батареи", "电池设置"))
                 .setMessage(tr(
                     "Android could not open the battery-exemption request. Open Vibe Tavern's app settings and set its battery use to unrestricted if your phone provides that option.",
                     "Android не смог открыть запрос на исключение из оптимизации батареи. Откройте настройки Vibe Tavern и выберите неограниченное использование батареи, если телефон предоставляет эту возможность.",
+                    "Android 无法打开电池优化豁免请求。请打开 Vibe Tavern 的应用设置；如果您的手机提供该选项，请将其电池用量设为“不受限制”。",
                 ))
-                .setPositiveButton(tr("Open app settings", "Открыть настройки приложения")) { _, _ -> openAppSettings() }
-                .setNegativeButton(tr("Cancel", "Отмена"), null)
+                .setPositiveButton(tr("Open app settings", "Открыть настройки приложения", "打开应用设置")) { _, _ -> openAppSettings() }
+                .setNegativeButton(tr("Cancel", "Отмена", "取消"), null)
                 .show()
         }
     }
@@ -813,17 +832,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showLanguageDialog() {
-        val languages = arrayOf("Русский", "English")
-        val checked = if (isRu()) 0 else 1
+        // Russian and English keep the places they had and Chinese is the third entry (the
+        // plan's supervisor reading); a language is named in itself, whatever the interface
+        // language is. Every language the rule answers has its entry — LauncherLanguageTest.
+        val checked = LAUNCHER_LANGUAGE_ENTRIES.indexOfFirst { it.code == currentLanguage() }
         AlertDialog.Builder(this)
-            .setTitle(tr("Language", "Язык"))
-            .setSingleChoiceItems(languages, checked) { dialog, which ->
-                setLanguage(if (which == 0) "ru" else "en")
+            .setTitle(tr("Language", "Язык", "语言"))
+            .setSingleChoiceItems(
+                LAUNCHER_LANGUAGE_ENTRIES.map { it.name }.toTypedArray(),
+                checked,
+            ) { dialog, which ->
+                setLanguage(LAUNCHER_LANGUAGE_ENTRIES[which].code)
                 applyLaunchTexts()
                 refreshServerStatus(showChecking = false)
                 dialog.dismiss()
             }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .setNegativeButton(tr("Cancel", "Отмена", "取消"), null)
             .show()
     }
 
@@ -831,42 +855,44 @@ class MainActivity : AppCompatActivity() {
         val help = tr(
             "If Start does not make the server ready:\n• Copy the server log and check the last lines for the error.\n• Stop the old Termux server if it is still using port 8787.\n• Try Start again after the bundled files finish extracting.\n\nIf the web UI lags or freezes after switching apps:\n• Disable battery optimization for Vibe Tavern.\n• Keep Vibe Tavern in your recent-apps list while using it.\n• Disable aggressive vendor battery-saver modes.\n\nOpen in Browser works only after the local API is ready at $serverUrl.",
             "Если Start не делает сервер готовым:\n• Скопируйте журнал сервера и проверьте последние строки с ошибкой.\n• Остановите старый сервер Termux, если он всё ещё использует порт 8787.\n• Повторите Start после завершения извлечения встроенных файлов.\n\nЕсли веб-интерфейс лагает или зависает после переключения приложений:\n• Отключите оптимизацию батареи для Vibe Tavern.\n• Оставьте Vibe Tavern в списке недавних приложений во время работы.\n• Отключите агрессивные режимы энергосбережения производителя.\n\n«Открыть в браузере» работает только после готовности локального API по адресу $serverUrl.",
+            "如果点击“启动服务器”后服务器没有就绪：\n• 复制服务器日志，查看最后几行以找出错误。\n• 如果旧的 Termux 服务器仍在使用端口 8787，请将其停止。\n• 等内置文件解压完成后，再次点击“启动服务器”。\n\n如果切换应用后网页界面卡顿或冻结：\n• 为 Vibe Tavern 关闭电池优化。\n• 使用期间让 Vibe Tavern 保留在最近任务列表中。\n• 关闭厂商激进的省电模式。\n\n只有当本地 API 在 ${serverUrl} 上就绪后，“在浏览器中打开”才能使用。",
         )
         AlertDialog.Builder(this)
-            .setTitle(tr("Help / Troubleshooting", "Справка / проблемы"))
+            .setTitle(tr("Help / Troubleshooting", "Справка / проблемы", "帮助 / 故障排除"))
             .setMessage(help)
-            .setPositiveButton(tr("Open app settings", "Открыть настройки приложения")) { _, _ -> openAppSettings() }
-            .setNegativeButton(tr("Copy URL", "Скопировать URL")) { _, _ -> copyServerUrl() }
+            .setPositiveButton(tr("Open app settings", "Открыть настройки приложения", "打开应用设置")) { _, _ -> openAppSettings() }
+            .setNegativeButton(tr("Copy URL", "Скопировать URL", "复制 URL")) { _, _ -> copyServerUrl() }
             .show()
     }
 
     private fun copyServerUrl() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Vibe Tavern URL", serverUrl))
-        setProgress(tr("Copied: $serverUrl", "Скопировано: $serverUrl"), visible = false)
+        setProgress(tr("Copied: $serverUrl", "Скопировано: $serverUrl", "已复制：${serverUrl}"), visible = false)
     }
 
     private fun confirmUninstall() {
         AlertDialog.Builder(this)
-            .setTitle(tr("Uninstall Vibe Tavern", "Удалить Vibe Tavern"))
+            .setTitle(tr("Uninstall Vibe Tavern", "Удалить Vibe Tavern", "卸载 Vibe Tavern"))
             .setMessage(tr(
                 "Uninstalling Vibe Tavern removes this app and its native server files, chats, and settings from this device. It does not change any old Termux installation.",
                 "Удаление Vibe Tavern удалит это приложение, его нативные файлы сервера, чаты и настройки с устройства. Старая установка Termux не изменится.",
+                "卸载 Vibe Tavern 会从此设备中移除本应用及其原生服务器文件、聊天和设置。这不会更改任何旧的 Termux 安装。",
             ))
-            .setPositiveButton(tr("Uninstall Vibe Tavern", "Удалить Vibe Tavern")) { _, _ ->
+            .setPositiveButton(tr("Uninstall Vibe Tavern", "Удалить Vibe Tavern", "卸载 Vibe Tavern")) { _, _ ->
                 ServerService.stop(this)
                 startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")))
             }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .setNegativeButton(tr("Cancel", "Отмена", "取消"), null)
             .show()
     }
 
     private fun updateLauncherActionUi() {
         if (!::launcherUpdateBtn.isInitialized) return
         launcherUpdateBtn.text = when (launcherUpdateAction) {
-            LauncherUpdateAction.CHECK -> tr("Check for launcher update", "Проверить обновление лаунчера")
-            LauncherUpdateAction.DOWNLOADING -> tr("Downloading launcher update…", "Загрузка обновления лаунчера…")
-            LauncherUpdateAction.INSTALL -> tr("Install downloaded launcher update", "Установить загруженное обновление лаунчера")
+            LauncherUpdateAction.CHECK -> tr("Check for launcher update", "Проверить обновление лаунчера", "检查启动器更新")
+            LauncherUpdateAction.DOWNLOADING -> tr("Downloading launcher update…", "Загрузка обновления лаунчера…", "正在下载启动器更新…")
+            LauncherUpdateAction.INSTALL -> tr("Install downloaded launcher update", "Установить загруженное обновление лаунчера", "安装已下载的启动器更新")
         }
         launcherUpdateBtn.isEnabled = launcherUpdateAction != LauncherUpdateAction.DOWNLOADING
     }
@@ -889,7 +915,7 @@ class MainActivity : AppCompatActivity() {
         updateCheckJob?.cancel()
         if (manual) {
             launcherUpdateBtn.isEnabled = false
-            setLauncherUpdateStatus(tr("Checking GitHub Releases…", "Проверяю GitHub Releases…"))
+            setLauncherUpdateStatus(tr("Checking GitHub Releases…", "Проверяю GitHub Releases…", "正在检查 GitHub Releases…"))
         }
         updateCheckJob = mainScope.launch {
             when (val decision = releaseClient.checkForUpdate(BuildConfig.VERSION_NAME)) {
@@ -897,12 +923,13 @@ class MainActivity : AppCompatActivity() {
                     setLauncherUpdateStatus(tr(
                         "Launcher v${decision.release.version} is available.",
                         "Доступен лаунчер v${decision.release.version}.",
+                        "启动器 v${decision.release.version} 已可用。",
                     ))
                     if (activityStarted) showLauncherUpdateConsent(decision.release) else pendingUpdateRelease = decision.release
                 }
-                is ReleaseUpdateDecision.UpToDate -> if (manual) setLauncherUpdateStatus(tr("Launcher is up to date.", "Лаунчер уже обновлён."))
-                is ReleaseUpdateDecision.Unavailable -> if (manual) setLauncherUpdateStatus(tr("No compatible Android launcher release was found.", "Совместимый Android-релиз лаунчера не найден."))
-                is ReleaseUpdateDecision.Error -> if (manual) setLauncherUpdateStatus(tr("Update check failed: ${decision.message}", "Не удалось проверить обновление: ${decision.message}"))
+                is ReleaseUpdateDecision.UpToDate -> if (manual) setLauncherUpdateStatus(tr("Launcher is up to date.", "Лаунчер уже обновлён.", "启动器已是最新。"))
+                is ReleaseUpdateDecision.Unavailable -> if (manual) setLauncherUpdateStatus(tr("No compatible Android launcher release was found.", "Совместимый Android-релиз лаунчера не найден.", "未找到兼容的 Android 启动器版本。"))
+                is ReleaseUpdateDecision.Error -> if (manual) setLauncherUpdateStatus(tr("Update check failed: ${decision.message}", "Не удалось проверить обновление: ${decision.message}", "检查更新失败：${decision.message}"))
             }
             updateLauncherActionUi()
         }
@@ -915,15 +942,16 @@ class MainActivity : AppCompatActivity() {
             text = tr(
                 "Launcher v${release.version}\n\n${release.notes.ifBlank { "No release notes." }}\n\nThe APK will download only if you confirm. Android will then ask you to approve installation.",
                 "Лаунчер v${release.version}\n\n${release.notes.ifBlank { "Без примечаний к релизу." }}\n\nAPK загрузится только после подтверждения. Затем Android отдельно попросит разрешить установку.",
+                "启动器 v${release.version}\n\n${release.notes.ifBlank { "暂无版本说明。" }}\n\n只有在您确认后才会下载 APK。随后 Android 会请求您批准安装。",
             )
             setPadding(padding, padding / 2, padding, padding / 2)
             textSize = 15f
         }
         AlertDialog.Builder(this)
-            .setTitle(tr("Launcher update available", "Доступно обновление лаунчера"))
+            .setTitle(tr("Launcher update available", "Доступно обновление лаунчера", "启动器有可用更新"))
             .setView(ScrollView(this).apply { addView(notes) })
-            .setPositiveButton(tr("Download APK", "Скачать APK")) { _, _ -> startLauncherDownload(release) }
-            .setNegativeButton(tr("Later", "Позже"), null)
+            .setPositiveButton(tr("Download APK", "Скачать APK", "下载 APK")) { _, _ -> startLauncherDownload(release) }
+            .setNegativeButton(tr("Later", "Позже", "稍后"), null)
             .show()
     }
 
@@ -932,12 +960,12 @@ class MainActivity : AppCompatActivity() {
             apkUpdateManager.enqueue(release)
             launcherUpdateAction = LauncherUpdateAction.DOWNLOADING
             updateLauncherActionUi()
-            setLauncherUpdateStatus(tr("Downloading launcher v${release.version}…", "Загружаю лаунчер v${release.version}…"))
+            setLauncherUpdateStatus(tr("Downloading launcher v${release.version}…", "Загружаю лаунчер v${release.version}…", "正在下载启动器 v${release.version}…"))
             observeLauncherDownload(installWhenReady = true)
         } catch (error: Exception) {
             launcherUpdateAction = LauncherUpdateAction.CHECK
             updateLauncherActionUi()
-            setLauncherUpdateStatus(tr("Could not start download: ${error.message}", "Не удалось начать загрузку: ${error.message}"))
+            setLauncherUpdateStatus(tr("Could not start download: ${error.message}", "Не удалось начать загрузку: ${error.message}", "无法开始下载：${error.message}"))
         }
     }
 
@@ -954,8 +982,8 @@ class MainActivity : AppCompatActivity() {
                     is ApkDownloadState.Downloading -> {
                         launcherUpdateAction = LauncherUpdateAction.DOWNLOADING
                         updateLauncherActionUi()
-                        val progress = state.progressPercent?.let { "$it%" } ?: tr("in progress", "в процессе")
-                        setLauncherUpdateStatus(tr("Downloading launcher update: $progress", "Загрузка обновления лаунчера: $progress"))
+                        val progress = state.progressPercent?.let { "$it%" } ?: tr("in progress", "в процессе", "进行中")
+                        setLauncherUpdateStatus(tr("Downloading launcher update: $progress", "Загрузка обновления лаунчера: $progress", "正在下载启动器更新：${progress}"))
                         delay(750)
                     }
                     is ApkDownloadState.Ready -> {
@@ -964,6 +992,7 @@ class MainActivity : AppCompatActivity() {
                         setLauncherUpdateStatus(tr(
                             "Launcher v${state.expectedVersionName} downloaded; ready for Android's installer.",
                             "Лаунчер v${state.expectedVersionName} загружен; можно открыть установщик Android.",
+                            "启动器 v${state.expectedVersionName} 已下载，可以交给 Android 安装器。",
                         ))
                         if (installWhenReady) beginDownloadedApkInstall()
                         return@launch
@@ -971,7 +1000,7 @@ class MainActivity : AppCompatActivity() {
                     is ApkDownloadState.Failed -> {
                         launcherUpdateAction = LauncherUpdateAction.CHECK
                         updateLauncherActionUi()
-                        setLauncherUpdateStatus(tr("Download failed: ${state.reason}", "Ошибка загрузки: ${state.reason}"))
+                        setLauncherUpdateStatus(tr("Download failed: ${state.reason}", "Ошибка загрузки: ${state.reason}", "下载失败：${state.reason}"))
                         return@launch
                     }
                 }
@@ -985,25 +1014,25 @@ class MainActivity : AppCompatActivity() {
         mainScope.launch {
             when (val handoff = apkUpdateManager.prepareInstall()) {
                 is ApkInstallHandoff.LaunchInstaller -> {
-                    setLauncherUpdateStatus(tr("Confirm the launcher update in Android's installer.", "Подтвердите обновление лаунчера в установщике Android."))
+                    setLauncherUpdateStatus(tr("Confirm the launcher update in Android's installer.", "Подтвердите обновление лаунчера в установщике Android.", "请在 Android 安装器中确认启动器更新。"))
                     startActivity(handoff.intent)
                 }
                 is ApkInstallHandoff.PermissionRequired -> {
                     installerHandoffInProgress = false
-                    setLauncherUpdateStatus(tr("Allow installs from Vibe Tavern, then return here.", "Разрешите установку из Vibe Tavern, затем вернитесь сюда."))
+                    setLauncherUpdateStatus(tr("Allow installs from Vibe Tavern, then return here.", "Разрешите установку из Vibe Tavern, затем вернитесь сюда.", "请允许从 Vibe Tavern 安装应用，然后返回此处。"))
                     startActivity(handoff.settingsIntent)
                 }
                 is ApkInstallHandoff.Rejected -> {
                     installerHandoffInProgress = false
                     launcherUpdateAction = LauncherUpdateAction.CHECK
                     updateLauncherActionUi()
-                    setLauncherUpdateStatus(tr("Downloaded APK rejected: ${handoff.reason}", "Загруженный APK отклонён: ${handoff.reason}"))
+                    setLauncherUpdateStatus(tr("Downloaded APK rejected: ${handoff.reason}", "Загруженный APK отклонён: ${handoff.reason}", "已下载的 APK 被拒绝：${handoff.reason}"))
                 }
                 ApkInstallHandoff.MissingDownload -> {
                     installerHandoffInProgress = false
                     launcherUpdateAction = LauncherUpdateAction.CHECK
                     updateLauncherActionUi()
-                    setLauncherUpdateStatus(tr("Downloaded launcher APK is no longer available.", "Загруженный APK лаунчера больше недоступен."))
+                    setLauncherUpdateStatus(tr("Downloaded launcher APK is no longer available.", "Загруженный APK лаунчера больше недоступен.", "已下载的启动器 APK 已不可用。"))
                 }
             }
         }
@@ -1024,14 +1053,13 @@ class MainActivity : AppCompatActivity() {
         INSTALL,
     }
 
+    // PREFS and PREF_LANGUAGE live in LauncherLanguage.kt, where the service reads them too.
     private companion object {
-        const val PREFS = "vibe_tavern_launcher"
         const val PREF_PAYLOAD_VERSION = "installed_payload_version"
         const val PREF_LEGACY_INSTALLED_ONCE = "installed_once"
         const val PREF_MIGRATION_COMPLETED = "legacy_migration_completed"
         const val PREF_MIGRATION_DISMISSED = "legacy_migration_dismissed"
         const val PREF_MIGRATION_DETAILS_SHOWN = "legacy_migration_details_shown"
-        const val PREF_LANGUAGE = "language"
         const val PREF_BATTERY_EXEMPTION_PROMPTED = "battery_exemption_prompted"
         const val PAYLOAD_DIRECTORY = "payload"
         const val MAX_LOG_CLIPBOARD_BYTES = 400_000L
