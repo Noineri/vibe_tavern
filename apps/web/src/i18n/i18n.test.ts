@@ -15,13 +15,21 @@
  * The literal `{{user}}` / `{{char}}` macros (SillyTavern syntax hints) are intentionally kept
  * double-braced — they must stay literal, which is exactly what the single-brace config does.
  *
+ * The last describe pins RUNTIME language resolution against the REAL init options
+ * (`i18nInitOptions`): found in the running app during ZH-21's font self-check —
+ * a zh-cn document served English because i18next canonicalized the registry's
+ * lower-case id to `zh-CN` and rejected it against `supportedLngs`. Neither
+ * `i18n:check` nor the locale parity test could see it: they compare files, they
+ * never resolve a language.
+ *
  * Runner: bun:test.
  */
 import { describe, it, expect } from "bun:test";
 import i18next from "i18next";
 import en from "./locales/en.json";
 import ru from "./locales/ru.json";
-import { initI18n } from "./i18n.js";
+import zhCn from "./locales/zh-cn.json";
+import { i18nInitOptions, initI18n } from "./i18n.js";
 
 /** SillyTavern macro tokens that are meant to be shown as literal text, not interpolated. */
 const LITERAL_MACROS = new Set(["user", "char"]);
@@ -143,7 +151,7 @@ describe("i18n count pluralization", () => {
 		expect(String(ruInst.t("copilot_context_digest_caption", { n: 21, count: 21 }))).toBe("21 сообщение");
 	});
 
-	it("the learned cache-window tooltip declines (the acceptance round: every form carried one text, so 21 read plural)", async () => {
+		it("the learned cache-window tooltip declines (the acceptance round: every form carried one text, so 21 read plural)", async () => {
 		const enInst = await makeInstance("en");
 		expect(String(enInst.t("quota_chat_cache_hint_learned", { count: 1, percent: 90 }))).toBe(
 			"Learned from 1 earlier request on this route: 90% still hit within this time. An estimate, not a provider expiry.",
@@ -188,5 +196,29 @@ describe("i18n count pluralization", () => {
 		expect(String(enInst.t("quota_chat_cache_hint_learning", { count: 21 }))).toBe(
 			"Learning the cache lifetime on this route — 21 earlier requests so far.",
 		);
+	});
+});
+
+describe("i18n runtime language resolution", () => {
+	// Fresh instances of the REAL options object (`i18nInitOptions`) — no shared
+	// state, so nothing here needs the R13 restore. `sidebar_no_characters`
+	// carries a distinct value in every locale, so a fallback is unmistakable.
+	it("a zh-cn document resolves Chinese from boot", async () => {
+		const inst = i18next.createInstance();
+		await inst.init(i18nInitOptions("zh-cn"));
+		expect(String(inst.t("sidebar_no_characters"))).toBe(zhCn.sidebar_no_characters);
+	});
+
+	it("switching to zh-cn at runtime resolves Chinese", async () => {
+		const inst = i18next.createInstance();
+		await inst.init(i18nInitOptions("en"));
+		await inst.changeLanguage("zh-cn");
+		expect(String(inst.t("sidebar_no_characters"))).toBe(zhCn.sidebar_no_characters);
+	});
+
+	it("Russian still resolves (the fix must not disturb the existing locales)", async () => {
+		const inst = i18next.createInstance();
+		await inst.init(i18nInitOptions("ru"));
+		expect(String(inst.t("sidebar_no_characters"))).toBe(ru.sidebar_no_characters);
 	});
 });

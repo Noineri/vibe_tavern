@@ -33,7 +33,7 @@
  * 341 KB as committed and 93 KB gzipped (measured on the committed file).
  */
 
-import i18next from "i18next";
+import i18next, { type InitOptions } from "i18next";
 import { initReactI18next } from "react-i18next";
 import { LOCALES, DEFAULT_LOCALE, type Locale } from "./registry.js";
 import en from "./locales/en.json";
@@ -54,20 +54,26 @@ export const RESOURCES = {
 let initialized = false;
 
 /**
- * Initialize the shared i18next instance synchronously. Idempotent — safe to
- * call from both the module-level boot in `main.tsx` and the `LocaleProvider`
- * mount effect. `lng` seeds the initial language from the synchronously
- * hydrated interface-settings store (saved choice, then browser detection).
+ * The init options the application renders with, as one object — exported so
+ * the resolution tests pin the REAL options on a fresh i18next instance,
+ * never a replica (the interpolation test pins the same options end-to-end
+ * through the shared instance).
  */
-export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
-	if (initialized) return;
-	i18next.use(initReactI18next).init({
+export function i18nInitOptions(lng: Locale): InitOptions {
+	return {
 		lng,
 		fallbackLng: DEFAULT_LOCALE,
 		supportedLngs: LOCALES.map((l) => l.id),
 		resources: RESOURCES,
 		ns: ["translation"],
 		defaultNS: "translation",
+		// The registry's locale ids are lower case by the plan's decision
+		// (`zh-cn`, ZH_CN_LOCALE_PLAN.md). i18next canonicalizes such an id to
+		// `zh-CN`, then rejects it against `supportedLngs` and silently serves
+		// the English fallback for every key — found in the running app during
+		// ZH-21's font self-check; the lower-case comparison makes the id the
+		// registry stores resolve as themselves.
+		lowerCaseLng: true,
 		// FLAT keys — the `.` in e.g. "coauthor.review.hunk_n" is part of the
 		// key name, not a nesting separator.
 		keySeparator: false,
@@ -87,7 +93,18 @@ export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
 		// Do not log missing keys to stderr in production — the fallback chain
 		// (current → en → key-as-value) already mirrors the old `strings[key] ?? key`.
 		saveMissing: false,
-	});
+	};
+}
+
+/**
+ * Initialize the shared i18next instance synchronously. Idempotent — safe to
+ * call from both the module-level boot in `main.tsx` and the `LocaleProvider`
+ * mount effect. `lng` seeds the initial language from the synchronously
+ * hydrated interface-settings store (saved choice, then browser detection).
+ */
+export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
+	if (initialized) return;
+	i18next.use(initReactI18next).init(i18nInitOptions(lng));
 	initialized = true;
 }
 
