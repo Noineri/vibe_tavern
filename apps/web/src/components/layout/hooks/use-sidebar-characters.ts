@@ -31,6 +31,11 @@ import { filterAndSortList } from "../../../lib/list-filter.js";
 import { useNavigationStore } from "../../../stores/index.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import type { CharacterTab } from "../app-shell-types.js";
+import { summarizeChatsByCharacter, type CharacterChatsSummary } from "../sidebar-utils.js";
+
+export interface SidebarCharacter extends CharacterTab {
+	readonly chatSummary: CharacterChatsSummary;
+}
 
 export interface UseSidebarCharactersArgs {
 	/** Full character list (typically from bootstrap snapshot). Mode-filtered internally. */
@@ -58,7 +63,7 @@ export interface UseSidebarCharactersResult {
 	/** Every tag across all characters, sorted — for the filter combobox / bottom sheet. */
 	readonly charTagPool: readonly string[];
 	/** Character tabs enriched (recentKey + tags) + searched + tag-filtered + sorted. */
-	readonly visibleCharacterTabs: readonly CharacterTab[];
+	readonly visibleCharacterTabs: readonly SidebarCharacter[];
 }
 
 export function useSidebarCharacters({ allCharacters, allChats, query, selectedTags }: UseSidebarCharactersArgs): UseSidebarCharactersResult {
@@ -98,9 +103,11 @@ export function useSidebarCharacters({ allCharacters, allChats, query, selectedT
 			const prev = lastByChar.get(ch.characterId) ?? "";
 			if (ch.lastMessageAt > prev) lastByChar.set(ch.characterId, ch.lastMessageAt);
 		}
+		const summariesByCharacter = summarizeChatsByCharacter(modeChats);
 		const tagsById = new Map(allCharacters.map((c) => [c.id, c.tags ?? []] as const));
 		const enriched = characterTabs.map((tab) => ({
 			...tab,
+			chatSummary: summariesByCharacter.get(tab.id) ?? { count: 0, newestUpdatedAt: null },
 			recentKey: lastByChar.get(tab.id) ?? "",
 			tags: tagsById.get(tab.id) ?? [],
 		}));

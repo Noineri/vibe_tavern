@@ -13,12 +13,11 @@
  * identically. A future `useCharacterSectionState` hook could consolidate it;
  * for now the JSX extraction is the priority (it removes ~115 lines × 2).
  */
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { initials } from "../app-shell-helpers.js";
-import { tabAvatarSrc } from "../sidebar-utils.js";
-import { Icons } from "../../shared/icons.js";
+import { formatRelativeTime, tabAvatarSrc } from "../sidebar-utils.js";
+import type { SidebarCharacter } from "../hooks/use-sidebar-characters.js";
+import { SidebarCharacterActions } from "./sidebar-character-actions.js";
 import { cn } from "../../../lib/cn.js";
-import { CustomTooltip } from "../../shared/Tooltip.js";
 import { ListSectionHeader } from "./ListSectionHeader.js";
 import { useModalStore } from "../../../stores/index.js";
 import type { ListSortMode } from "../../../stores/navigation-store.js";
@@ -64,7 +63,7 @@ export function CharacterListSection({
   setCharSelectedTags: (v: string[]) => void;
   charTagPool: readonly string[];
   characterTabs: readonly CharacterTab[];
-  visibleCharacterTabs: readonly CharacterTab[];
+  visibleCharacterTabs: readonly SidebarCharacter[];
   isCharacterTabActive: (tab: { id: string; chatId?: string | null }) => boolean;
   onSelectCharacter: (tab: CharacterTab) => void;
   onImportCharacter: () => void;
@@ -125,64 +124,28 @@ export function CharacterListSection({
                 )}>{tabAvatarSrc(tab) ? <img src={tabAvatarSrc(tab)!} alt={tab.name} className="h-full w-full object-cover" /> : initials(tab.name)}</span>
                 <CharacterActivityBadge characterId={tab.id} />
               </span>
-              <span className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
-                {tab.name}
-              </span>
+              {framedWide ? (
+                <span className="min-w-0 flex-1">
+                  <span className="block overflow-hidden text-ellipsis whitespace-nowrap">{tab.name}</span>
+                  <span className="block text-[calc(var(--ui-fs)-3px)] text-t3">
+                    {tab.chatSummary.count === 0 ? t("rail_no_chats") : t("chat_count", { count: tab.chatSummary.count })}
+                    {formatRelativeTime(tab.chatSummary.newestUpdatedAt) && ` · ${formatRelativeTime(tab.chatSummary.newestUpdatedAt)}`}
+                  </span>
+                </span>
+              ) : (
+                <span className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap">{tab.name}</span>
+              )}
 
-              <DropdownMenu.Root
-                modal={false}
-                open={menuOpen}
-                onOpenChange={(open) => {
-                  if (open) { setCharMenuId(tab.id); onCloseOtherMenus?.(); }
-                  else setCharMenuId(null);
-                }}
-              >
-                <div className="absolute right-1 top-1/2 flex -translate-y-1/2 gap-0.5 rounded pl-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                  <CustomTooltip content={t("sidebar_character_actions")}>
-                    <DropdownMenu.Trigger asChild>
-                      <button type="button"
-                        className="flex h-[22px] w-[22px] scale-90 items-center justify-center rounded text-t3 transition-colors duration-100 hover:text-t1 data-[state=open]:text-t1"
-                        aria-label={t("sidebar_character_actions")}
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        <Icons.Ellipsis />
-                      </button>
-                    </DropdownMenu.Trigger>
-                  </CustomTooltip>
-                </div>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    side="bottom"
-                    align="end"
-                    sideOffset={4}
-                    className="glass-blur z-[200] w-[190px] rounded-md border border-border2 bg-glass-bg py-1 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
-                  >
-                    <DropdownMenu.Item
-                      className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
-                      onSelect={() => character.handleExportCharacter(tab.id)}
-                    >
-                      <Icons.Download /> {t("sidebar_export")}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
-                      onSelect={() => character.handleDuplicateCharacter(tab.id)}
-                    >
-                      <Icons.Copy /> {t("duplicate")}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-danger-text outline-none transition-colors duration-100 hover:bg-danger-dim hover:text-danger-text data-[highlighted]:bg-danger-dim data-[highlighted]:text-danger-text [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
-                      onSelect={() => setConfirmDestroy({
-                        title: t("sidebar_delete_character"),
-                        body: <>{t("sidebar_are_you_sure")} <b>{tab.name}</b></>,
-                        confirmLabel: t("delete"),
-                        onConfirm: () => character.handleDeleteCharacter(tab.id),
-                      })}
-                    >
-                      <Icons.Trash /> {t("delete")}
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+              <SidebarCharacterActions
+                t={t}
+                characterId={tab.id}
+                characterName={tab.name}
+                character={character}
+                setConfirmDestroy={setConfirmDestroy}
+                menuOpen={menuOpen}
+                setCharMenuId={setCharMenuId}
+                onCloseOtherMenus={onCloseOtherMenus}
+              />
             </div>
           );
         })

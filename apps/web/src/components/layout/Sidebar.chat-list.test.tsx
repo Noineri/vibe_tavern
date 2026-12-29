@@ -31,7 +31,7 @@ const { act, fireEvent, render, within } = await import("@testing-library/react"
 
 // ── Doubles ──────────────────────────────────────────────────────────────
 
-installI18nContextSeam();
+installI18nContextSeam({ custom: { t: (key, options) => key === "chat_count" ? `chat_count:${options?.count}` : key } });
 
 const realTooltip = await import("../shared/Tooltip.js");
 mock.module("../shared/Tooltip.js", () => ({
@@ -50,9 +50,9 @@ const CHAT_STUB = {
 };
 const CHARACTER_STUB = {
 	handleCreateChat: NOOP_ASYNC,
-	handleExportCharacter: NOOP_ASYNC,
-	handleDuplicateCharacter: NOOP_ASYNC,
-	handleDeleteCharacter: NOOP_ASYNC,
+	handleExportCharacter: mock(async (_id: string) => {}),
+	handleDuplicateCharacter: mock(async (_id: string) => {}),
+	handleDeleteCharacter: mock(async (_id: string) => {}),
 	handleExportChat: NOOP_ASYNC,
 	handleExportChatJsonl: NOOP_ASYNC,
 	handleRemoveChat: NOOP_ASYNC,
@@ -76,7 +76,7 @@ mock.module("../../hooks/use-character-controller.js", () => ({
 const { Sidebar } = await import("./Sidebar.js");
 const { CoauthorSidebar } = await import("../coauthor/CoauthorSidebar.js");
 const { useBootstrapStore } = await import("../../stores/api-actions/bootstrap-actions.js");
-const { useChatStore, useNavigationStore } = await import("../../stores/index.js");
+const { useChatStore, useNavigationStore, useCharacterStore } = await import("../../stores/index.js");
 const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
 const { useChatRunActivityStore } = await import("../../stores/chat-run-activity-store.js");
 const originalActivity = useChatRunActivityStore.getState();
@@ -160,6 +160,9 @@ function seedNoActiveChat(opts: { collapsed: boolean; selectedCharacterId: strin
 beforeEach(() => {
 	useChatRunActivityStore.setState(originalActivity, true);
 	CHAT_STUB.handleSwitchChat.mockClear();
+	CHARACTER_STUB.handleExportCharacter.mockClear();
+	CHARACTER_STUB.handleDuplicateCharacter.mockClear();
+	CHARACTER_STUB.handleDeleteCharacter.mockClear();
 });
 afterAll(() => useChatRunActivityStore.setState(originalActivity, true));
 
@@ -401,4 +404,48 @@ it("keeps an open character action menu when the section changes width", async (
 	} finally {
 		useSidebarDisplayStore.setState({ preferredWidth: originalWidth });
 	}
+});
+
+
+it("updates wide character summaries from mode-scoped live chats and selects a character without chats", async () => {
+	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+	const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+	const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+	const originalWidth = useSidebarDisplayStore.getState().preferredWidth;
+	useSidebarDisplayStore.setState({ preferredWidth: 430 });
+	try {
+		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+		const ariaRow = view.getByText("Aria").parentElement!;
+		expect(ariaRow.textContent).toContain("chat_count:2");
+		expect(ariaRow.textContent).toContain(" · ");
+		expect(view.getByText("Cora").parentElement?.textContent).toContain("rail_no_chats");
+		const newChat = makeChat("chat-a4", ARIA, "New chat", ago(1000));
+		act(() => useSnapshotStore.setState((state) => ({ chatIds: [...state.chatIds, newChat.id], chatsById: { ...state.chatsById, [newChat.id]: newChat } })));
+		expect(ariaRow.textContent).toContain("chat_count:3");
+		fireEvent.click(view.getByText("Cora"));
+		expect(useChatStore.getState().selectedCharacterId).toBe(CORA);
+		view.unmount();
+	} finally {
+		useSidebarDisplayStore.setState({ preferredWidth: originalWidth });
+	}
+});
+
+it("targets the character whose menu opened for export, duplicate and delete", async () => {
+	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+	for (const label of ["sidebar_export", "duplicate", "delete"]) {
+		const view = render(<Sidebar />);
+		const row = view.getByText("Bram").parentElement!;
+		const trigger = within(row).getByRole("button", { name: "sidebar_character_actions" });
+		await act(async () => fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }));
+		await act(async () => fireEvent.click(within(document.body).getByRole("menuitem", { name: label })));
+		view.unmount();
+	}
+	expect(CHARACTER_STUB.handleExportCharacter).toHaveBeenCalledWith(BRAM);
+	expect(CHARACTER_STUB.handleDuplicateCharacter).toHaveBeenCalledWith(BRAM);
+	const confirmation = useCharacterStore.getState().confirmDestroy;
+	expect(confirmation).not.toBeNull();
+	await act(async () => confirmation!.onConfirm());
+	expect(CHARACTER_STUB.handleDeleteCharacter).toHaveBeenCalledWith(BRAM);
+	expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+	act(() => useCharacterStore.getState().setConfirmDestroy(null));
 });
