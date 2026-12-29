@@ -1,49 +1,86 @@
 import { useEffect, useRef } from "react";
-import { brandId, type ChatId } from "@vibe-tavern/domain";
-import { toast } from "sonner";
 import { useT } from "../i18n/context.js";
-import { useChatNotifications, useModalStore } from "../stores/index.js";
-import { useChatStore } from "../stores/chat-store.js";
-import { switchChatAction } from "../stores/api-actions/chat-actions.js";
-import { publishChatSummaryEvent } from "../lib/chat-summary-events.js";
+import { useChatNotifications } from "../stores/index.js";
 import { useGenerationQueueStore } from "../stores/generation-queue-store.js";
 import { refreshGenerationQueue } from "../lib/chat-generation-queue-client.js";
-import { getGatewayBaseUrl } from "../api/client.js";
-import { appendTokenQuery } from "../lib/mobile-token.js";
+import { publishChatSummaryEvent } from "../lib/chat-summary-events.js";
+import {
+  markSummaryStarted,
+  settleSummaryCancelled,
+  settleSummaryFailed,
+  settleSummaryGenerated,
+} from "../lib/chat-summary-settlement.js";
+import {
+  notificationStreamClient,
+  type NotificationChatEvent,
+} from "../lib/notification-stream-client.js";
 import { chatQuotaModel } from "./chat-quota-model.js";
 
 // ────────────────────────────────────────────────────────────────────────────
-// useChatEvents — per-chat SSE subscription (W7 / SPC-7b)
+// useChatEvents — chat watch adapter on the unified notification channel
 // ────────────────────────────────────────────────────────────────────────────
-// Opens an EventSource on the reusable `GET /api/chats/:chatId/events` channel
-// for each watched chat and dispatches typed notifications to chat-scoped state.
-// Manual and automatic summary lifecycles drive the existing memory badge:
-//   • `summary.started`   → badge flips to the spinner (generating)
-//   • `summary.generated` → badge flips to the checkmark (ready) + a sonner
-//     toast with a "review" action that opens the ContextMemory modal
-//   • `summary.failed`    → badge back to idle + an error toast
-//   • `summary.cancelled` → badge back to idle, without a toast
+// Registers the union of watched chat IDs (active chat + chats with pending or
+// running queue jobs, active summaries, or pre-flight manual holds) with the
+// single `notificationStreamClient`. Never opens a per-chat EventSource.
 //
-// Mounted once at the app-shell level. One channel per watched chat: the active
-// one, plus background chats with active queue jobs, summaries or local requests.
-// Idle background channels close; unmount closes all of them. Returning during
-// a run reuses its existing channel instead of losing completion notifications.
-//
-// EventSource auto-reconnects on transient network errors (browser default);
-// those are not surfaced — a flaky connection is not worth a user notification.
+// Watch acknowledgements return an atomic active-summary snapshot paired with
+// a monotonic watermark. Buffered summary transitions with `seq > watermark`
+// are preserved and replayed; vanished attempts trigger a quiet archive refresh
+// (`summary.gap`) without fabricating a completion toast.
 // ────────────────────────────────────────────────────────────────────────────
 
-interface SummaryGeneratedPayload {
-  summaryId: string;
-  label: string;
-  source?: "manual";
-}
-
-function manualSource(event: MessageEvent): "manual" | undefined {
-  try {
-    return JSON.parse(event.data)?.source === "manual" ? "manual" : undefined;
-  } catch {
-    return undefined;
+function applyChatEvent(
+  event: NotificationChatEvent,
+  translate: ReturnType<typeof useT>["t"],
+): void {
+  switch (event.type) {
+    case "summary.started":
+      markSummaryStarted({
+        chatId: event.chatId,
+        source: event.source,
+        attemptId: event.attemptId,
+        seq: event.seq,
+      });
+      return;
+    case "summary.generated":
+      settleSummaryGenerated(
+        {
+          chatId: event.chatId,
+          summaryId: event.summaryId,
+          label: event.label,
+          source: event.source,
+          attemptId: event.attemptId,
+          seq: event.seq,
+        },
+        translate,
+      );
+      return;
+    case "summary.failed":
+      settleSummaryFailed(
+        {
+          chatId: event.chatId,
+          source: event.source,
+          attemptId: event.attemptId,
+          seq: event.seq,
+        },
+        translate,
+      );
+      return;
+    case "summary.cancelled":
+      settleSummaryCancelled({
+        chatId: event.chatId,
+        attemptId: event.attemptId,
+        seq: event.seq,
+      });
+      return;
+    case "queue.updated":
+      void refreshGenerationQueue(event.chatId).catch((error: unknown) =>
+        console.warn("[chat-queue] refresh failed", error),
+      );
+      return;
+    case "openrouter.quota.updated":
+      void chatQuotaModel.invalidate(event.chatId);
+      return;
   }
 }
 
@@ -51,12 +88,75 @@ export function useChatEvents(activeChatId: string | null): void {
   const { t } = useT();
   const tRef = useRef(t);
   tRef.current = t;
-  const sources = useRef(new Map<string, EventSource>());
+  const watchOwnerRef = useRef<symbol | null>(null);
+  if (watchOwnerRef.current === null) watchOwnerRef.current = Symbol("useChatEvents");
+  const watchedRef = useRef<Set<string>>(new Set());
+  const ackedChatsRef = useRef<Set<string>>(new Set());
+
   const byChat = useChatNotifications((state) => state.byChat);
   const holdsByChat = useChatNotifications((state) => state.holdsByChat);
   const jobsByChat = useGenerationQueueStore((state) => state.jobsByChat);
 
   useEffect(() => {
+    const owner = watchOwnerRef.current!;
+    const refreshChat = (chatId: string) => {
+      void refreshGenerationQueue(chatId).catch((error: unknown) =>
+        console.warn("[chat-queue] refresh failed", error),
+      );
+      void chatQuotaModel.invalidate(chatId);
+    };
+
+    const unsubscribe = notificationStreamClient.subscribe({
+      onReady: () => {
+        ackedChatsRef.current = new Set();
+      },
+      onChatEvent: (event) => {
+        if (!watchedRef.current.has(event.chatId)) return;
+        applyChatEvent(event, tRef.current);
+      },
+      onWatchAcknowledged: ({ response, bufferedSummaryEvents, afterReconnect }) => {
+        const { chatIds, summaries } = response;
+        const preserveAttemptIds = new Set<string>();
+        for (const buffered of bufferedSummaryEvents) {
+          if (
+            buffered.type === "summary.started"
+            && buffered.attemptId
+            && (buffered.seq === undefined || buffered.seq > summaries.watermark)
+          ) {
+            preserveAttemptIds.add(buffered.attemptId);
+          }
+        }
+        const gapChatIds = useChatNotifications.getState().reconcileSnapshot(
+          chatIds,
+          summaries,
+          preserveAttemptIds,
+        );
+        for (const buffered of bufferedSummaryEvents) {
+          if (buffered.seq !== undefined && buffered.seq <= summaries.watermark) continue;
+          if (!chatIds.includes(buffered.chatId)) continue;
+          applyChatEvent(buffered, tRef.current);
+        }
+        for (const chatId of gapChatIds) {
+          publishChatSummaryEvent({ chatId, kind: "summary.gap" });
+        }
+        const previous = ackedChatsRef.current;
+        const nextAcked = new Set(chatIds);
+        ackedChatsRef.current = nextAcked;
+        for (const chatId of chatIds) {
+          if (afterReconnect || !previous.has(chatId)) refreshChat(chatId);
+        }
+      },
+    });
+
+    return () => {
+      unsubscribe();
+      notificationStreamClient.clearChatWatches(owner);
+      ackedChatsRef.current = new Set();
+    };
+  }, []);
+
+  useEffect(() => {
+    const owner = watchOwnerRef.current!;
     const watched = new Set<string>();
     if (activeChatId) watched.add(activeChatId);
     for (const [chatId, jobs] of Object.entries(jobsByChat)) {
@@ -68,93 +168,7 @@ export function useChatEvents(activeChatId: string | null): void {
     for (const [chatId, holds] of Object.entries(holdsByChat)) {
       if (holds > 0) watched.add(chatId);
     }
-    for (const [chatId, source] of sources.current) {
-      if (watched.has(chatId)) continue;
-      sources.current.delete(chatId);
-      source.close();
-    }
-
-    for (const chatId of watched) {
-      if (sources.current.has(chatId)) continue;
-      const eventSource = new EventSource(appendTokenQuery(`${getGatewayBaseUrl()}/api/chats/${chatId}/events`));
-      sources.current.set(chatId, eventSource);
-      const isCurrent = () => sources.current.get(chatId) === eventSource;
-      const { setGenerating, setReady, settle } = useChatNotifications.getState();
-      const onStarted = (event: MessageEvent) => {
-        if (!isCurrent()) return;
-        setGenerating(chatId);
-        publishChatSummaryEvent({ chatId, kind: "summary.started", source: manualSource(event) });
-      };
-
-      const onGenerated = (event: MessageEvent) => {
-        if (!isCurrent()) return;
-        let payload: SummaryGeneratedPayload;
-        try {
-          payload = JSON.parse(event.data) as SummaryGeneratedPayload;
-        } catch {
-          return;
-        }
-        if (!payload?.summaryId) return;
-        // A landed summary is a prompt input the warm action's authority reads (owner
-        // ruling 2026-12-18): refresh the shared chat quota model beside the events that
-        // already do, so the warm button shows its rotated action without the panel
-        // being reopened. No-op for every chat whose quota is not on screen.
-        void chatQuotaModel.invalidate(chatId);
-        setReady(chatId, payload.summaryId, payload.label ?? "");
-        publishChatSummaryEvent({ chatId, kind: "summary.generated", summaryId: payload.summaryId, label: payload.label ?? "", source: payload.source });
-        if (payload.source === "manual" && useChatStore.getState().activeChatId === chatId && useModalStore.getState().isContextMemoryOpen) return;
-        toast.success(tRef.current("summary_generated_toast", { label: payload.label ?? "" }), {
-          action: {
-            label: tRef.current("summary_review"),
-            onClick: async () => {
-              try {
-                if (useChatStore.getState().activeChatId !== chatId) {
-                  await switchChatAction(brandId<ChatId>(chatId));
-                  useChatStore.getState().setActiveChatId(brandId<ChatId>(chatId));
-                }
-                useModalStore.getState().setContextMemoryOpen(true);
-              } catch (error) {
-                toast.error(error instanceof Error ? error.message : tRef.current("request_failed"));
-              }
-            },
-          },
-        });
-      };
-
-      const onFailed = (event: MessageEvent) => {
-        if (!isCurrent()) return;
-        settle(chatId);
-        publishChatSummaryEvent({ chatId, kind: "summary.failed", source: manualSource(event) });
-        toast.error(tRef.current("summary_failed_toast"));
-      };
-      const onCancelled = () => {
-        if (!isCurrent()) return;
-        settle(chatId);
-        publishChatSummaryEvent({ chatId, kind: "summary.cancelled", source: "manual" });
-      };
-
-      eventSource.addEventListener("summary.started", onStarted as EventListener);
-      eventSource.addEventListener("summary.generated", onGenerated as EventListener);
-      eventSource.addEventListener("summary.failed", onFailed as EventListener);
-      eventSource.addEventListener("summary.cancelled", onCancelled as EventListener);
-      const onQueue = () => {
-        if (isCurrent()) void refreshGenerationQueue(chatId).catch((error: unknown) => console.warn("[chat-queue] refresh failed", error));
-      };
-      const onQuota = () => {
-        if (isCurrent()) void chatQuotaModel.invalidate(chatId);
-      };
-      eventSource.addEventListener("queue.updated", onQueue);
-      eventSource.addEventListener("openrouter.quota.updated", onQuota);
-      eventSource.addEventListener("ready", onQueue);
-      eventSource.addEventListener("ready", onQuota);
-    }
+    watchedRef.current = watched;
+    notificationStreamClient.setChatWatches(owner, [...watched]);
   }, [activeChatId, byChat, holdsByChat, jobsByChat]);
-
-  useEffect(() => {
-    const current = sources.current;
-    return () => {
-      for (const source of current.values()) source.close();
-      current.clear();
-    };
-  }, []);
 }

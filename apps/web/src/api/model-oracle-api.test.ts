@@ -40,7 +40,7 @@ test("only emits valid oracle notices and detaches the SSE listeners on close", 
   emit("model.oracle", "broken JSON");
   emit("model.oracle", JSON.stringify({ ...notice, providerProfileIds: [""] }));
   emit("model.oracle", JSON.stringify(notice));
-  expect(connect.mock.calls[0]?.[0]).toEndWith("/api/settings/model-oracle/events");
+  expect(connect.mock.calls[0]?.[0]).toEndWith("/api/events");
   expect(onReady).toHaveBeenCalledTimes(1);
   expect(onNotice.mock.calls).toEqual([[notice]]);
   stop();

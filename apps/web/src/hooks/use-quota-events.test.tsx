@@ -60,6 +60,7 @@ const originalEventSource = globalThis.EventSource;
 
 const { useQuotaStore } = await import("../stores/quota-store.js");
 const { useProviderDataStore } = await import("../stores/provider-data-store.js");
+const { notificationStreamClient } = await import("../lib/notification-stream-client.js");
 const { useQuotaEvents } = await import("./use-quota-events.js");
 
 const PROFILE = "prov_1";
@@ -99,6 +100,7 @@ function windowReset(): ProviderQuotaWindowResetEvent {
 }
 
 beforeEach(() => {
+	notificationStreamClient.resetForTests();
 	MockEventSource.instances = [];
 	toastCalls.length = 0;
 	globalThis.EventSource = MockEventSource;
@@ -109,16 +111,21 @@ beforeEach(() => {
 // R3: the mock EventSource is installed in beforeEach — restore the original
 // after the file's last test (the use-agent-run-events form).
 afterAll(() => {
+	notificationStreamClient.resetForTests();
 	globalThis.EventSource = originalEventSource;
 });
 
+function emitQuota(source: TestEventSource, type: string, payload: Record<string, unknown>) {
+	source.emit(type, { v: 1, type, ...payload });
+}
+
 describe("useQuotaEvents", () => {
-	it("opens ONE global stream for quota notifications and account balance updates", () => {
+	it("opens ONE unified stream for quota notifications and account balance updates", () => {
 		const { unmount } = renderHook(() => useQuotaEvents());
 
 		expect(MockEventSource.instances).toHaveLength(1);
 		const source = MockEventSource.instances[0]!;
-		expect(source.url).toContain("/api/quota/events");
+		expect(source.url).toContain("/api/events");
 		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.lowRemaining)).toBe(true);
 		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.windowReset)).toBe(true);
 		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated)).toBe(true);
@@ -138,8 +145,8 @@ describe("useQuotaEvents", () => {
 			} } });
 			renderHook(() => useQuotaEvents());
 			const source = MockEventSource.instances[0]!;
-			source.emit(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: "unloaded" });
-			source.emit(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: PROFILE });
+			emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: "unloaded" });
+			emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: PROFILE });
 			expect(fetchLocal.mock.calls).toEqual([[PROFILE]]);
 			expect(toastCalls).toEqual([]);
 		} finally {
@@ -167,7 +174,7 @@ describe("useQuotaEvents", () => {
 		renderHook(() => useQuotaEvents());
 		const source = MockEventSource.instances[0]!;
 
-		source.emit(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, lowRemaining());
+		emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { ...lowRemaining() });
 
 		expect(toastCalls).toHaveLength(1);
 		expect(toastCalls[0]!.level).toBe("warning");
@@ -180,13 +187,13 @@ describe("useQuotaEvents", () => {
 
 	it("falls back to the profile id when the profile is unknown", () => {
 		renderHook(() => useQuotaEvents());
-		MockEventSource.instances[0]!.emit(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, lowRemaining());
+		emitQuota(MockEventSource.instances[0]!, PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { ...lowRemaining() });
 		expect(JSON.parse(toastCalls[0]!.payload).values.provider).toBe(PROFILE);
 	});
 
 	it("toasts a reset event with the reset key", () => {
 		renderHook(() => useQuotaEvents());
-		MockEventSource.instances[0]!.emit(PROVIDER_QUOTA_EVENT_NAME.windowReset, windowReset());
+		emitQuota(MockEventSource.instances[0]!, PROVIDER_QUOTA_EVENT_NAME.windowReset, { ...windowReset() });
 
 		expect(toastCalls[0]!.level).toBe("success");
 		expect(JSON.parse(toastCalls[0]!.payload)).toEqual({
@@ -199,8 +206,8 @@ describe("useQuotaEvents", () => {
 		renderHook(() => useQuotaEvents());
 		const source = MockEventSource.instances[0]!;
 
-		source.emit(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, lowRemaining());
-		source.emit(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, lowRemaining());
+		emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { ...lowRemaining() });
+		emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { ...lowRemaining() });
 
 		expect(toastCalls).toHaveLength(1);
 	});
@@ -212,7 +219,7 @@ describe("useQuotaEvents", () => {
 		for (const listener of source.listeners.get(PROVIDER_QUOTA_EVENT_NAME.lowRemaining) ?? []) {
 			expect(() => listener({ data: "not json" } as MessageEvent)).not.toThrow();
 		}
-		source.emit(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { providerProfileId: PROFILE });
+		emitQuota(source, PROVIDER_QUOTA_EVENT_NAME.lowRemaining, { providerProfileId: PROFILE });
 
 		expect(toastCalls).toEqual([]);
 	});

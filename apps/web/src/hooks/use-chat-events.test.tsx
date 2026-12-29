@@ -1,15 +1,15 @@
 /**
- * Contracts for `useChatEvents` — the per-chat SSE subscription (W7 / SPC-7b).
+ * Contracts for `useChatEvents` — chat watch adapter on the unified
+ * `/api/events` notification channel.
  *
- * Pins the subscription lifecycle, NOT the forwarding logic (that lives in the
- * backend chat-events-feature.test.ts). Three things must hold:
- *   1. an EventSource opens for the active chat and closes on unmount;
- *   2. changing chatId closes the previous source and opens a new one;
- *   3. a null activeChatId opens nothing.
- *
- * `EventSource` is stubbed globally (happy-dom's EventSource has no useful
- * constructor surface for this); i18n's `useT` is mocked so the hook does not
- * need a provider.
+ * Verifies:
+ *   1. one physical EventSource opens on `/api/events` and survives chat switches;
+ *   2. watched sets coalesce and send `PUT /api/events/watches`;
+ *   3. manual/auto summary lifecycles, queue/quota refresh, and review actions stay intact;
+ *   4. POST result and SSE event settle once per `attemptId` (no duplicate toast or stranded hold);
+ *   5. same-ID regeneration uses distinct `attemptId`s;
+ *   6. vanished attempts on snapshot reconciliation emit `summary.gap` without a fake toast;
+ *   7. stale callbacks from closed sessions are ignored.
  */
 import { afterAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
@@ -28,6 +28,8 @@ const { useModalStore } = await import("../stores/modal-store.js");
 const { useSnapshotStore } = await import("../stores/snapshot-store.js");
 const { useGenerationQueueStore } = await import("../stores/generation-queue-store.js");
 const { refreshGenerationQueue } = await import("../lib/chat-generation-queue-client.js");
+const { subscribeChatSummaryEvents } = await import("../lib/chat-summary-events.js");
+const { notificationStreamClient } = await import("../lib/notification-stream-client.js");
 const initialQueue = useGenerationQueueStore.getState();
 const { generateChatSummaryAction } = await import("../stores/api-actions/chat-actions.js");
 const { brandId } = await import("@vibe-tavern/domain");
@@ -35,30 +37,40 @@ import type { ChatId } from "@vibe-tavern/domain";
 
 installI18nContextSeam();
 
-// THE EventSource seam (../../test/event-source-seam.ts) — one derivation
-// shared with use-agent-run-events / use-quota-events / SummaryTab. Carries
-// this suite's pin verbatim: addEventListener is a per-instance bun mock,
-// so `toHaveBeenCalledWith(kind, expect.any(Function))` keeps working.
-const MockEventSource = TestEventSource;
-
 const originalEventSource = globalThis.EventSource;
 const originalFetch = globalThis.fetch;
 const success = spyOn(toast, "success");
 const error = spyOn(toast, "error");
+let watchBodies: Array<{ connectionId: string; revision: number; chatIds: string[] }> = [];
+let nextSnapshot: { watermark: number; active: Array<{ chatId: string; attemptId: string; source: "manual" | "auto"; startedAt: number; from: number; to: number; label: string }> } = { watermark: 0, active: [] };
+
+function emitChat(source: TestEventSource, chatId: string, type: string, payload: Record<string, unknown> = {}) {
+	source.emit(type, { v: 1, type, chatId, ...payload });
+}
+
+function emitReady(source: TestEventSource, connectionId = "conn-1") {
+	source.emit("ready", { v: 1, type: "ready", connectionId });
+}
+
 beforeEach(() => {
+	notificationStreamClient.resetForTests();
 	globalThis.EventSource = originalEventSource;
 	globalThis.fetch = originalFetch;
 	success.mockClear();
 	error.mockClear();
-	useChatNotifications.setState({ byChat: {}, holdsByChat: {} });
+	watchBodies = [];
+	nextSnapshot = { watermark: 0, active: [] };
+	useChatNotifications.setState({ byChat: {}, holdsByChat: {}, serverWatermark: 0 });
 	useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
 	useModalStore.getState().setContextMemoryOpen(false);
 	useSnapshotStore.getState().clear();
 	useGenerationQueueStore.setState({ jobsByChat: {}, recordsByChat: {}, batchesByChat: {} });
-	MockEventSource.instances = [];
-	globalThis.EventSource = MockEventSource;
+	TestEventSource.instances = [];
+	globalThis.EventSource = TestEventSource;
 });
+
 afterAll(() => {
+	notificationStreamClient.resetForTests();
 	globalThis.EventSource = originalEventSource;
 	globalThis.fetch = originalFetch;
 	success.mockRestore();
@@ -68,19 +80,48 @@ afterAll(() => {
 
 const { useChatEvents } = await import("./use-chat-events.js");
 
-it("queue.updated refreshes the existing pill state and keeps its background channel until settlement", async () => {
+function defaultFetch(handler?: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+	return Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url.includes("/api/events/watches")) {
+			const body = JSON.parse(String(init?.body)) as { connectionId: string; revision: number; chatIds: string[] };
+			watchBodies.push(body);
+			return Response.json({
+				v: 1,
+				connectionId: body.connectionId,
+				revision: body.revision,
+				chatIds: body.chatIds,
+				summaries: nextSnapshot,
+			});
+		}
+		if (handler) return handler(url, init);
+		return Response.json([]);
+	}, { preconnect: originalFetch.preconnect });
+}
+
+it("queue.updated refreshes the existing pill state and keeps chat-1 watched in the single connection until settlement", async () => {
 	const job = { id: "server-job", chatId: "chat-1", messageId: "assistant", model: "model", promptPresetId: null, status: "running" as const, enqueuedAt: 1 };
 	let jobs: Array<Omit<typeof job, "status"> & { status: "running" | "done" }> = [job];
-	globalThis.fetch = Object.assign(async () => Response.json(jobs), { preconnect: originalFetch.preconnect });
+	globalThis.fetch = defaultFetch(() => Response.json(jobs));
 	const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-	const source = MockEventSource.instances[0]!;
-	await act(async () => { source.emit("queue.updated"); await refreshGenerationQueue("chat-1"); });
+	const source = TestEventSource.instances[0]!;
+	await act(async () => {
+		emitReady(source);
+		emitChat(source, "chat-1", "queue.updated");
+		await refreshGenerationQueue("chat-1");
+	});
+	expect(TestEventSource.instances).toHaveLength(1);
 	expect(useGenerationQueueStore.getState().jobsByChat["chat-1"]?.[0]?.status).toBe("running");
 	rerender({ id: "chat-2" });
-	expect(source.closed).toBe(false);
+	await act(async () => { await Promise.resolve(); });
+	expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-1", "chat-2"]);
 	jobs = [{ ...job, status: "done" }];
-	await act(async () => { source.emit("queue.updated"); await refreshGenerationQueue("chat-1"); });
-	expect(source.closed).toBe(true);
+	await act(async () => {
+		emitChat(source, "chat-1", "queue.updated");
+		await refreshGenerationQueue("chat-1");
+	});
+	await act(async () => { await Promise.resolve(); });
+	expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-2"]);
 	expect(useGenerationQueueStore.getState().recordsByChat["chat-1"]).toEqual([]);
 	expect(success).not.toHaveBeenCalled();
 	unmount();
@@ -89,32 +130,31 @@ it("queue.updated refreshes the existing pill state and keeps its background cha
 it("ready refreshes queue state missed during reconnect and ignores callbacks from a closed source", async () => {
 	const job = { id: "restored", chatId: "chat-1", messageId: "assistant", model: "model", promptPresetId: null, status: "pending", enqueuedAt: 1 };
 	let reads = 0;
-	globalThis.fetch = Object.assign(async () => { reads += 1; return Response.json([job]); }, { preconnect: originalFetch.preconnect });
-	const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-	const source = MockEventSource.instances[0]!;
-	await act(async () => { source.emit("ready"); await refreshGenerationQueue("chat-1"); });
+	globalThis.fetch = defaultFetch(() => { reads += 1; return Response.json([job]); });
+	const { unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+	const source = TestEventSource.instances[0]!;
+	await act(async () => {
+		emitReady(source, "conn-1");
+		await Promise.resolve();
+		await Promise.resolve();
+	});
 	expect(useGenerationQueueStore.getState().jobsByChat["chat-1"]?.[0]?.id).toBe("restored");
-	await act(async () => { useGenerationQueueStore.getState().replaceServerJobs("chat-1", []); });
-	rerender({ id: "chat-2" });
 	const before = reads;
-	await act(async () => { source.emit("queue.updated"); });
-	expect(reads).toBe(before);
 	unmount();
+	await act(async () => { emitChat(source, "chat-1", "queue.updated"); });
+	expect(reads).toBe(before);
 });
 
-// A landed summary is a prompt input the warm action's authority reads (owner ruling
-// 2026-12-18): the generated-summary event must refresh the shared chat quota model
-// beside the events that already do, so the warm button shows its rotated action
-// without the panel being reopened.
 it("a generated summary refreshes the chat quota model for its chat", async () => {
 	const { chatQuotaModel } = await import("./chat-quota-model.js");
 	const invalidate = spyOn(chatQuotaModel, "invalidate");
 	try {
-		renderHook(() => useChatEvents("chat-1"));
-		const source = MockEventSource.instances[0]!;
+		const { unmount } = renderHook(() => useChatEvents("chat-1"));
+		const source = TestEventSource.instances[0]!;
 		expect(invalidate).not.toHaveBeenCalled();
-		await act(async () => { source.emit("summary.generated", { summaryId: "summary-1", label: "One" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { summaryId: "summary-1", label: "One" }); });
 		expect(invalidate).toHaveBeenCalledWith("chat-1");
+		unmount();
 	} finally {
 		invalidate.mockRestore();
 	}
@@ -124,130 +164,123 @@ it("a failed summary does not refresh the chat quota model", async () => {
 	const { chatQuotaModel } = await import("./chat-quota-model.js");
 	const invalidate = spyOn(chatQuotaModel, "invalidate");
 	try {
-		renderHook(() => useChatEvents("chat-1"));
-		const source = MockEventSource.instances[0]!;
-		await act(async () => { source.emit("summary.failed", { source: "manual" }); });
+		const { unmount } = renderHook(() => useChatEvents("chat-1"));
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitChat(source, "chat-1", "summary.failed", { source: "manual" }); });
 		expect(invalidate).not.toHaveBeenCalled();
+		unmount();
 	} finally {
 		invalidate.mockRestore();
 	}
 });
 
-describe("useChatEvents — SPC-7b", () => {
-	it("opens an EventSource for the active chat and closes it on unmount", () => {
+describe("useChatEvents — unified channel", () => {
+	it("opens ONE EventSource on /api/events and closes it on unmount", () => {
 		const { unmount } = renderHook(({ id }) => useChatEvents(id), {
 			initialProps: { id: "chat-1" as string | null },
 		});
 
-		expect(MockEventSource.instances).toHaveLength(1);
-		expect(MockEventSource.instances[0]!.url).toContain("/api/chats/chat-1/events");
-		for (const kind of ["summary.started", "summary.generated", "summary.failed", "summary.cancelled", "queue.updated", "ready"]) {
-			expect(MockEventSource.instances[0]!.addEventListener).toHaveBeenCalledWith(kind, expect.any(Function));
+		expect(TestEventSource.instances).toHaveLength(1);
+		expect(TestEventSource.instances[0]!.url).toContain("/api/events");
+		for (const kind of ["summary.started", "summary.generated", "summary.failed", "summary.cancelled", "queue.updated", "openrouter.quota.updated", "ready"]) {
+			expect(TestEventSource.instances[0]!.listeners.has(kind)).toBe(true);
 		}
 
 		unmount();
-		expect(MockEventSource.instances[0]!.closed).toBe(true);
+		expect(TestEventSource.instances[0]!.closed).toBe(true);
 	});
 
-	it("closes the previous source and opens a new one when chatId changes", () => {
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), {
+	it("keeps the same physical EventSource across chat switches and updates the watch list", async () => {
+		globalThis.fetch = defaultFetch();
+		const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), {
 			initialProps: { id: "chat-1" as string | null },
 		});
-		expect(MockEventSource.instances).toHaveLength(1);
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitReady(source); await Promise.resolve(); });
 
 		rerender({ id: "chat-2" });
-		expect(MockEventSource.instances).toHaveLength(2);
-		expect(MockEventSource.instances[0]!.closed).toBe(true);
-		expect(MockEventSource.instances[1]!.url).toContain("/api/chats/chat-2/events");
+		await act(async () => { await Promise.resolve(); });
+		expect(TestEventSource.instances).toHaveLength(1);
+		expect(source.closed).toBe(false);
+		expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-2"]);
+		rerender({ id: null });
+		await act(async () => { await Promise.resolve(); });
+		expect(watchBodies.at(-1)?.chatIds).toEqual([]);
+		unmount();
 	});
 
-	it("opens nothing when activeChatId is null", () => {
-		renderHook(() => useChatEvents(null));
-		expect(MockEventSource.instances).toHaveLength(0);
-	});
-
-	it("keeps a running chat subscribed in the background, isolates its state, then closes it", async () => {
+	it("keeps a running chat watched in the background, isolates its state, then drops it on completion", async () => {
+		globalThis.fetch = defaultFetch();
 		const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" as string | null } });
-		const first = MockEventSource.instances[0]!;
-		await act(async () => { first.emit("summary.started", { source: "manual" }); });
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitReady(source); await Promise.resolve(); });
+		await act(async () => { emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "att-1", seq: 1 }); });
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("generating");
 		rerender({ id: "chat-2" });
-		expect(first.closed).toBe(false);
+		await act(async () => { await Promise.resolve(); });
+		expect(watchBodies.map((b) => b.chatIds)).toContainEqual(["chat-1", "chat-2"]);
+		expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-1", "chat-2"]);
 		expect(useChatNotifications.getState().byChat["chat-2"]).toBeUndefined();
-		await act(async () => { first.emit("summary.generated", { source: "manual", summaryId: "summary-a", label: "A" }); });
-		expect(first.closed).toBe(true);
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "att-1", seq: 2, summaryId: "summary-a", label: "A" }); });
+		await act(async () => { await Promise.resolve(); });
+		expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-2"]);
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("ready");
 		expect(useChatNotifications.getState().byChat["chat-2"]).toBeUndefined();
 		expect(success).toHaveBeenCalledTimes(1);
 		unmount();
-		expect(MockEventSource.instances.every((source) => source.closed)).toBe(true);
-	});
-
-	it("reattaches to its existing subscription when returning during generation", async () => {
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-		const first = MockEventSource.instances[0]!;
-		await act(async () => { first.emit("summary.started"); });
-		rerender({ id: "chat-2" });
-		rerender({ id: "chat-1" });
-		expect(MockEventSource.instances).toHaveLength(2);
-		expect(first.closed).toBe(false);
-		expect(MockEventSource.instances[1]?.closed).toBe(true);
 	});
 
 	it("quiet cancellation returns only its own chat to idle without a toast", async () => {
-		renderHook(() => useChatEvents("chat-1"));
-		const source = MockEventSource.instances[0]!;
-		await act(async () => { source.emit("summary.started", { source: "manual" }); });
-		await act(async () => { source.emit("summary.cancelled", { source: "manual" }); });
+		const { unmount } = renderHook(() => useChatEvents("chat-1"));
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "att-c", seq: 1 }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.cancelled", { source: "manual", attemptId: "att-c", seq: 2 }); });
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("idle");
 		expect(success).not.toHaveBeenCalled();
 		expect(error).not.toHaveBeenCalled();
+		unmount();
 	});
 
 	it("manual success reads the modal state at completion; auto success still toasts", async () => {
-		renderHook(() => useChatEvents("chat-1"));
-		const source = MockEventSource.instances[0]!;
-		await act(async () => { source.emit("summary.started", { source: "manual" }); });
+		const { unmount } = renderHook(() => useChatEvents("chat-1"));
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "m-1", seq: 1 }); });
 		useModalStore.getState().setContextMemoryOpen(true);
-		await act(async () => { source.emit("summary.generated", { source: "manual", summaryId: "manual", label: "Manual" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "m-1", seq: 2, summaryId: "manual", label: "Manual" }); });
 		expect(success).not.toHaveBeenCalled();
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("ready");
-		await act(async () => { source.emit("summary.generated", { summaryId: "auto", label: "Auto" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "auto", attemptId: "a-1", seq: 3, summaryId: "auto", label: "Auto" }); });
 		expect(success).toHaveBeenCalledTimes(1);
 		useModalStore.getState().setContextMemoryOpen(false);
-		await act(async () => { source.emit("summary.generated", { source: "manual", summaryId: "closed", label: "Closed" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "m-2", seq: 4, summaryId: "closed", label: "Closed" }); });
 		expect(success).toHaveBeenCalledTimes(2);
+		unmount();
 	});
 
 	it("failure preserves the error toast and cannot stop another pending summary", async () => {
-		renderHook(() => useChatEvents("chat-1"));
-		const source = MockEventSource.instances[0]!;
-		await act(async () => { source.emit("summary.started"); source.emit("summary.started", { source: "manual" }); });
-		await act(async () => { source.emit("summary.failed", { source: "manual" }); });
+		const { unmount } = renderHook(() => useChatEvents("chat-1"));
+		const source = TestEventSource.instances[0]!;
+		await act(async () => {
+			emitChat(source, "chat-1", "summary.started", { source: "auto", attemptId: "a-1", seq: 1 });
+			emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "m-1", seq: 2 });
+		});
+		await act(async () => { emitChat(source, "chat-1", "summary.failed", { source: "manual", attemptId: "m-1", seq: 3 }); });
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("generating");
 		expect(error).toHaveBeenCalledWith("summary_failed_toast");
-		await act(async () => { source.emit("summary.generated", { summaryId: "auto", label: "Auto" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "auto", attemptId: "a-1", seq: 4, summaryId: "auto", label: "Auto" }); });
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("ready");
-	});
-
-	it("ignores stale callbacks from a closed source", async () => {
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-		const first = MockEventSource.instances[0]!;
-		rerender({ id: "chat-2" });
-		await act(async () => { first.emit("summary.generated", { summaryId: "stale", label: "Stale" }); });
-		expect(useChatNotifications.getState().byChat["chat-1"]).toBeUndefined();
-		expect(success).not.toHaveBeenCalled();
+		unmount();
 	});
 
 	it("review from a background summary opens that chat before memory", async () => {
-		globalThis.fetch = Object.assign(async () => Response.json({ activeChat: { id: "chat-1" }, messages: [] }), { preconnect: originalFetch.preconnect });
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-		const first = MockEventSource.instances[0]!;
-		await act(async () => { first.emit("summary.started", { source: "manual" }); });
+		globalThis.fetch = defaultFetch(() => Response.json({ activeChat: { id: "chat-1" }, messages: [] }));
+		const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "bg-1", seq: 1 }); });
 		useChatStore.getState().setActiveChatId(brandId<ChatId>("chat-2"));
 		rerender({ id: "chat-2" });
 		useModalStore.getState().setContextMemoryOpen(true);
-		await act(async () => { first.emit("summary.generated", { source: "manual", summaryId: "background", label: "Background" }); });
+		await act(async () => { emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "bg-1", seq: 2, summaryId: "background", label: "Background" }); });
 		expect(success).toHaveBeenCalledTimes(1);
 		useModalStore.getState().setContextMemoryOpen(false);
 		const options = success.mock.calls[0]?.[1];
@@ -259,90 +292,100 @@ describe("useChatEvents — SPC-7b", () => {
 		expect(useChatStore.getState().activeChatId).toBe(brandId<ChatId>("chat-1"));
 		expect(useSnapshotStore.getState().activeChat?.id).toBe(brandId<ChatId>("chat-1"));
 		expect(useModalStore.getState().isContextMemoryOpen).toBe(true);
+		unmount();
 	});
 
-	it("retains the channel during manual-request preflight and prevents its response from replacing another chat", async () => {
+	it("POST and SSE settle once per attemptId even when the SSE event is lost or arrives late, and regeneration uses distinct attemptIds", async () => {
 		let finish!: (response: Response) => void;
-		globalThis.fetch = Object.assign(() => new Promise<Response>((resolve) => { finish = resolve; }), { preconnect: originalFetch.preconnect });
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		globalThis.fetch = defaultFetch((url) => {
+			if (url.includes("/summaries/generate")) return new Promise<Response>((resolve) => { finish = resolve; });
+			return Response.json([]);
+		});
+		const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		const source = TestEventSource.instances[0]!;
+		await act(async () => { emitReady(source); await Promise.resolve(); });
+
 		let pending!: ReturnType<typeof generateChatSummaryAction>;
 		await act(async () => {
 			pending = generateChatSummaryAction(brandId<ChatId>("chat-1"), { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2 });
 		});
-		const first = MockEventSource.instances[0]!;
 		useChatStore.getState().setActiveChatId(brandId<ChatId>("chat-2"));
 		rerender({ id: "chat-2" });
-		expect(first.closed).toBe(false);
-		await act(async () => { first.emit("summary.started", { source: "manual" }); });
-		await act(async () => { first.emit("summary.generated", { source: "manual", summaryId: "manual", label: "Manual" }); });
-		await act(async () => {
-			finish(Response.json({ chatSummary: { id: "manual" }, snapshot: { activeChat: { id: "chat-1" }, summaries: [] } }));
-			await pending;
-		});
-		expect(first.closed).toBe(true);
-		expect(useSnapshotStore.getState().activeChat).toBeNull();
-		expect(useChatStore.getState().activeChatId).toBe(brandId<ChatId>("chat-2"));
-	});
+		await act(async () => { await Promise.resolve(); });
+		expect(watchBodies.at(-1)?.chatIds).toEqual(["chat-1", "chat-2"]);
 
-	it("a JSON response arriving before SSE cannot close the channel and lose completion", async () => {
-		let finish!: (response: Response) => void;
-		globalThis.fetch = Object.assign(() => new Promise<Response>((resolve) => { finish = resolve; }), { preconnect: originalFetch.preconnect });
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-		let pending!: ReturnType<typeof generateChatSummaryAction>;
+		// POST settles FIRST with attemptId; hold releases immediately even with no SSE event.
 		await act(async () => {
-			pending = generateChatSummaryAction(brandId<ChatId>("chat-1"), { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2 });
-		});
-		const first = MockEventSource.instances[0]!;
-		rerender({ id: "chat-2" });
-		await act(async () => {
-			finish(Response.json({ chatSummary: { id: "late-event" }, snapshot: {} }));
+			finish(Response.json({ attemptId: "att-post-first", chatSummary: { id: "same-id", label: "Manual 1" }, snapshot: { activeChat: { id: "chat-1" }, summaries: [] } }));
 			await pending;
 		});
-		expect(first.closed).toBe(false);
-		await act(async () => {
-			first.emit("summary.started", { source: "manual" });
-			first.emit("summary.generated", { source: "manual", summaryId: "late-event", label: "Late SSE" });
-		});
-		expect(first.closed).toBe(true);
+		expect(useChatNotifications.getState().holdsByChat["chat-1"]).toBeUndefined();
 		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("ready");
+		expect(useSnapshotStore.getState().activeChat).toBeNull();
 		expect(success).toHaveBeenCalledTimes(1);
+
+		// Late SSE for the same attemptId does not duplicate toast or state.
+		await act(async () => {
+			emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "att-post-first", seq: 2, summaryId: "same-id", label: "Manual 1" });
+		});
+		expect(success).toHaveBeenCalledTimes(1);
+
+		// Regenerating the SAME summaryId with a NEW attemptId while watching chat-1
+		// triggers a fresh completion once.
+		rerender({ id: "chat-1" });
+		await act(async () => { await Promise.resolve(); });
+		await act(async () => {
+			emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "att-regen-2", seq: 3 });
+		});
+		await act(async () => {
+			emitChat(source, "chat-1", "summary.generated", { source: "manual", attemptId: "att-regen-2", seq: 4, summaryId: "same-id", label: "Manual 2" });
+		});
+		expect(success).toHaveBeenCalledTimes(2);
+		unmount();
 	});
 
 	it("a request rejected before a lifecycle starts releases its subscription hold", async () => {
 		let fail!: (error: unknown) => void;
-		globalThis.fetch = Object.assign(() => new Promise<Response>((_resolve, reject) => { fail = reject; }), { preconnect: originalFetch.preconnect });
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		globalThis.fetch = defaultFetch(() => new Promise<Response>((_resolve, reject) => { fail = reject; }));
+		const { rerender, unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
 		let pending!: ReturnType<typeof generateChatSummaryAction>;
 		await act(async () => {
 			pending = generateChatSummaryAction(brandId<ChatId>("chat-1"), { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2 });
 		});
-		const first = MockEventSource.instances[0]!;
 		rerender({ id: "chat-2" });
 		await act(async () => {
 			fail(new Error("Offline"));
 			await expect(pending).rejects.toThrow("Offline");
 		});
-		expect(first.closed).toBe(true);
 		expect(useChatNotifications.getState().holdsByChat["chat-1"]).toBeUndefined();
+		unmount();
 	});
 
-	it("characterization: a lost terminal event strands the hold and keeps the background source open", async () => {
-		let finish!: (response: Response) => void;
-		globalThis.fetch = Object.assign(() => new Promise<Response>((resolve) => { finish = resolve; }), { preconnect: originalFetch.preconnect });
-		const { rerender } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
-		let pending!: ReturnType<typeof generateChatSummaryAction>;
-		await act(async () => {
-			pending = generateChatSummaryAction(brandId<ChatId>("chat-1"), { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2 });
+	it("reconciling a snapshot after a vanished attempt emits summary.gap without fabricating a toast", async () => {
+		const gaps: string[] = [];
+		const offGap = subscribeChatSummaryEvents((ev) => {
+			if (ev.kind === "summary.gap") gaps.push(ev.chatId);
 		});
-		const first = MockEventSource.instances[0]!;
-		rerender({ id: "chat-2" });
+		globalThis.fetch = defaultFetch();
+		const { unmount } = renderHook(({ id }) => useChatEvents(id), { initialProps: { id: "chat-1" } });
+		const source = TestEventSource.instances[0]!;
 		await act(async () => {
-			finish(Response.json({ chatSummary: { id: "lost-event" }, snapshot: {} }));
-			await pending;
+			emitChat(source, "chat-1", "summary.started", { source: "manual", attemptId: "lost-att", seq: 1 });
 		});
-		// Current defect before steps 2–4: without the matching summary.generated event,
-		// the hold waits indefinitely and chat-1 stays subscribed in the background.
-		expect(useChatNotifications.getState().holdsByChat["chat-1"]).toBe(1);
-		expect(first.closed).toBe(false);
+		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("generating");
+
+		// Reconnect snapshot no longer lists lost-att (its terminal event was missed while offline).
+		nextSnapshot = { watermark: 5, active: [] };
+		await act(async () => {
+			emitReady(source, "conn-2");
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(useChatNotifications.getState().byChat["chat-1"]?.status).toBe("idle");
+		expect(gaps).toEqual(["chat-1"]);
+		expect(success).not.toHaveBeenCalled();
+		expect(error).not.toHaveBeenCalled();
+		offGap();
+		unmount();
 	});
 });

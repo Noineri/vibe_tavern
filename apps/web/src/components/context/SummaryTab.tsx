@@ -222,8 +222,9 @@ export function useSummaryTab({
   /* ─── effects ─── */
   const { loading, generating, checking, generate, stop } = useSummaryRun({
     isOpen, chatId: activeChatId, branchId: activeBranchId,
-    onLoaded: (rows, preferredId) => {
+    onLoaded: (rows, preferredId, options) => {
       setSummaries(rows);
+      if (options?.preserveDraft && dirty) return;
       const selected = rows.find((row) => row.id === preferredId) ?? rows[0];
       if (selected) selectSummary(selected); else startNewSummary();
     },

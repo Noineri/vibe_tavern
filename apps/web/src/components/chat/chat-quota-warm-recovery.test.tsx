@@ -39,6 +39,7 @@ const { useChatStore } = await import("../../stores/chat-store.js");
 const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
 const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
 const { chatQuotaModel } = await import("../../hooks/chat-quota-model.js");
+import { notificationStreamClient } from "../../lib/notification-stream-client.js";
 const { useChatEvents } = await import("../../hooks/use-chat-events.js");
 
 const originalFetch = globalThis.fetch;
@@ -55,6 +56,7 @@ function restore() {
   cleanup();
   chatQuotaModel.clear();
   globalThis.fetch = originalFetch;
+  notificationStreamClient.resetForTests();
   globalThis.EventSource = originalEventSource;
   useQuotaStore.setState(quotaState, true);
   useChatStore.setState(chatState, true);
@@ -124,6 +126,16 @@ function makeFixture(host: "desktop" | "mobile", initialManualWarm?: ChatOpenRou
   let servedBranchId = branchId;
   globalThis.fetch = testFetch((input, init) => {
     const path = String(input);
+    if (path.endsWith("/api/events/watches")) {
+      const body = JSON.parse(String(init?.body)) as { connectionId: string; revision: number; chatIds: string[] };
+      return Promise.resolve(Response.json({
+        v: 1,
+        connectionId: body.connectionId,
+        revision: body.revision,
+        chatIds: body.chatIds,
+        summaries: { watermark: 0, active: [] },
+      }));
+    }
     if (path.endsWith("/warming-once") || path.endsWith("/warming-once/stop")) {
       postBodies.push(JSON.parse(String(init?.body)));
       const post = Promise.withResolvers<Response>();
@@ -294,23 +306,28 @@ describe("C1 warm now — acknowledgement and UI recovery", () => {
   });
 
   test("C1.4 SSE reconnect: the re-handshake ready event invalidates and converges", async () => {
+    notificationStreamClient.resetForTests();
     globalThis.EventSource = TestEventSource;
     const h = makeFixture("desktop", ready(intentA));
     const events = render(<ChatEventsHarness chatId="chat-1" />);
     const button = await openReady(h);
-    const source = TestEventSource.instances.filter((item) => item.url.includes("/api/chats/chat-1/events")).at(-1);
-    if (!source) throw new Error("probe: the per-chat EventSource was not opened");
+    const source = TestEventSource.instances.filter((item) => item.url.includes("/api/events")).at(-1);
+    if (!source) throw new Error("probe: the unified EventSource was not opened");
     fireEvent.click(button);
     await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intentA.actionId }, { status: 202 })));
     await act(async () => h.resolveNextGet(pendingState(intentA)));
     expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
-    // A dead connection: EventSource reconnects transparently (browser
-    // default, deliberately not surfaced), the server re-handshakes with a
-    // fresh `ready` event on the new connection (chat-events-feature.ts).
+    // A dead connection: EventSource reconnects transparently, the server
+    // re-handshakes with a fresh `ready` event on the unified connection and
+    // watch ack invalidates the acknowledged chat's quota model.
     source.fire("error");
     expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
     const getsBefore = h.chatGets.length;
-    source.raw("ready", "{}");
+    await act(async () => {
+      source.emit("ready", { v: 1, type: "ready", connectionId: "conn-reconnect" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(h.chatGets.length).toBe(getsBefore + 1);
     await act(async () => h.resolveNextGet(ready(intentB, { outcome: "hit", costUsd: "0.0009", cachedTokens: 1234 })));
     expect(h.view.getByText("quota_chat_warm_now_hit")).toBeTruthy();

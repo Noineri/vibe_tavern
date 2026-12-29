@@ -485,7 +485,7 @@ export async function generateChatSummary(
     contextBudget?: number;
   },
   options?: { signal?: AbortSignal },
-): Promise<{ summary: string; chatSummary: ChatSummaryRecord; snapshot: AppSnapshot }> {
+): Promise<{ summary: string; chatSummary: ChatSummaryRecord; snapshot: AppSnapshot; attemptId?: string }> {
   const response = await client.api.chats[":chatId"].summaries.generate.$post(
     { param: { chatId }, json: input },
     { init: { signal: options?.signal } },

@@ -24,7 +24,7 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
   isOpen: boolean;
   chatId: ChatId | null;
   branchId: string | null;
-  onLoaded: (rows: ChatSummaryRecord[], preferredId?: string) => void;
+  onLoaded: (rows: ChatSummaryRecord[], preferredId?: string, options?: { preserveDraft?: boolean }) => void;
   onGenerated: (summary: ChatSummaryRecord) => void;
 }) {
   const { t } = useT();
@@ -41,12 +41,12 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
     if (current(target)) setState((previous) => ({ ...previous, scope: target.scope, ...values }));
   }
 
-  async function loadSummaries(target: SummaryRunView, preferredId?: string) {
+  async function loadSummaries(target: SummaryRunView, preferredId?: string, options?: { preserveDraft?: boolean }) {
     const revision = ++target.listRevision;
     patch(target, { loading: true });
     try {
       const rows = await listChatSummariesAction(target.chatId);
-      if (current(target) && target.listRevision === revision) latest.current.onLoaded(rows, preferredId);
+      if (current(target) && target.listRevision === revision) latest.current.onLoaded(rows, preferredId, options);
     } catch (error) {
       if (current(target) && target.listRevision === revision) report(error, "summary_save_failed");
     } finally {
@@ -73,6 +73,11 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
     setState({ scope, generating: false, loading: true, checking: true });
     const unsubscribe = subscribeChatSummaryEvents((event) => {
       if (event.chatId !== chatId || !current(target)) return;
+      if (event.kind === "summary.gap") {
+        void loadSummaries(target, undefined, { preserveDraft: true });
+        void recover(target);
+        return;
+      }
       if ("source" in event && event.source === "manual") {
         ++target.runRevision;
         patch(target, { generating: event.kind === "summary.started", checking: false });
