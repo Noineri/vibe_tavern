@@ -459,6 +459,7 @@ export default interface Resources {
     "character_duplicated": "Character duplicated.",
     "character_import_sub": "Upload a PNG character card or JSON character file.",
     "character_import_title": "Import character",
+    "character_library": "Character library",
     "character_post_history": "Character Post-History",
     "character_profile": "Character profile",
     "character_system_prompt": "Character System Prompt",

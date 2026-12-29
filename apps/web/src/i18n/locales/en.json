@@ -1080,6 +1080,7 @@
   "create_character_manual": "Create Character",
   "build_prompt_trace": "Prompt Trace",
   "editor": "Editor",
+  "character_library": "Character library",
   "characters": "Characters",
   "trace_total_tokens": "Total: {n}",
   "trace_no_active": "No active trace.",

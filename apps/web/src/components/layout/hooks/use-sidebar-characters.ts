@@ -35,6 +35,8 @@ import { summarizeChatsByCharacter, type CharacterChatsSummary } from "../sideba
 
 export interface SidebarCharacter extends CharacterTab {
 	readonly chatSummary: CharacterChatsSummary;
+	readonly recentKey: string;
+	readonly tags: readonly string[];
 }
 
 export interface UseSidebarCharactersArgs {

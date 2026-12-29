@@ -1124,6 +1124,7 @@
   "create_character_manual": "Создать персонажа",
   "build_prompt_trace": "Трассировка промпта",
   "editor": "Редактор",
+  "character_library": "Библиотека персонажей",
   "characters": "Персонажи",
   "trace_total_tokens": "Итого: {n}",
   "trace_no_active": "Нет активной трассировки.",
