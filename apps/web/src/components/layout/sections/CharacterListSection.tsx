@@ -14,6 +14,7 @@
  * for now the JSX extraction is the priority (it removes ~115 lines × 2).
  */
 import { useLayoutEffect, useRef } from "react";
+import { SidebarCharacterDisplayControls } from "./sidebar-character-display-controls.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
 import { SidebarCharacterTiles } from "./sidebar-character-tiles.js";
@@ -79,6 +80,7 @@ export function CharacterListSection({
   framedWide?: boolean;
 }) {
   const wideView = useSidebarDisplayStore((state) => state.wideView);
+  const density = useSidebarDisplayStore((state) => state.density);
   const setWideView = useSidebarDisplayStore((state) => state.setWideView);
   const renderer = framedWide && wideView === "tiles" ? "tiles" : "list";
   const sectionRef = useRef<HTMLDivElement>(null);
@@ -141,7 +143,7 @@ export function CharacterListSection({
             >
               <button type="button" data-character-select={tab.id} aria-pressed={isActive}
                 onClick={() => onSelectCharacter(tab)}
-                className="flex w-full cursor-pointer items-center gap-[9px] rounded px-2.5 py-1.5 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+                className={cn("flex w-full cursor-pointer items-center gap-[9px] rounded px-2.5 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", framedWide && density === "roomy" ? "py-3" : "py-1.5")}>
               <span className="relative h-8 w-8 shrink-0">
                 <span className={cn(
                   'flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full font-ui text-[calc(var(--ui-fs)-2px)] not-italic avatar-fallback initials crop-framing',
@@ -179,8 +181,8 @@ export function CharacterListSection({
   );
   if (framedWide !== undefined) {
     return <SidebarSectionFrame wide={framedWide} className="flex-[2_1_0%] border-b border-border" header={header}
-      displayControls={<SegmentedControl compact wrap ariaLabel={t("sidebar_character_view")} value={wideView}
-        options={[{ value: "list", label: t("sidebar_view_list") }, { value: "tiles", label: t("sidebar_view_tiles") }]} onChange={setWideView} />}>
+      displayControls={<div className="flex flex-wrap items-center gap-1"><SegmentedControl compact wrap ariaLabel={t("sidebar_character_view")} value={wideView}
+        options={[{ value: "list", label: t("sidebar_view_list") }, { value: "tiles", label: t("sidebar_view_tiles") }]} onChange={setWideView} /><SidebarCharacterDisplayControls t={t} /></div>}>
       <div ref={sectionRef} onFocusCapture={(event) => { focusedCharacterId.current = (event.target as HTMLElement).closest<HTMLElement>("[data-character-id]")?.dataset.characterId ?? null; }}
         onBlurCapture={(event) => { if (event.relatedTarget) focusedCharacterId.current = null; }}>{rows}</div>
     </SidebarSectionFrame>;

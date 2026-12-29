@@ -238,7 +238,7 @@ describe("Sidebar — chats section without an active chat", () => {
 			useChatRunActivityStore.getState().setRunning("chat-a2", true);
 			useChatRunActivityStore.getState().setRunning("chat-b1", true);
 		});
-		const characterRows = view.getByText("Bram").closest(".group")!;
+		const characterRows = view.getByText("Bram").closest<HTMLElement>(".group")!;
 		const characterBadge = within(characterRows).getByRole("status");
 		expect(characterBadge.getAttribute("aria-label")).toBe("chat_writing_badge");
 		expect(characterBadge.parentElement?.classList.contains("h-8")).toBe(true);
@@ -391,7 +391,7 @@ it("keeps an open character action menu when the section changes width", async (
 	try {
 		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={300} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
 		const characterSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_characters"))!;
-		const ariaRow = within(characterSection).getByText("Aria").closest(".group")!;
+		const ariaRow = within(characterSection).getByText("Aria").closest<HTMLElement>(".group")!;
 		const trigger = within(ariaRow).getByRole("button", { name: "sidebar_character_actions" });
 		await act(async () => { fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }); });
 		expect(trigger.getAttribute("data-state")).toBe("open");
@@ -434,7 +434,7 @@ it("targets the character whose menu opened for export, duplicate and delete", a
 	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
 	for (const label of ["sidebar_export", "duplicate", "delete"]) {
 		const view = render(<Sidebar />);
-		const row = view.getByText("Bram").closest(".group")!;
+		const row = view.getByText("Bram").closest<HTMLElement>(".group")!;
 		const trigger = within(row).getByRole("button", { name: "sidebar_character_actions" });
 		await act(async () => fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }));
 		await act(async () => fireEvent.click(within(document.body).getByRole("menuitem", { name: label })));
@@ -515,6 +515,34 @@ it("opens a tile action without selecting the character", async () => {
     await act(async () => fireEvent.click(within(document.body).getByRole("menuitem", { name: "sidebar_export" })));
     expect(CHARACTER_STUB.handleExportCharacter).toHaveBeenCalledWith(BRAM);
     expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
+});
+
+it("applies display preferences only to wide sidebar rows and tiles", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "tiles", tileSize: "small", density: "roomy" });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    expect(view.getByRole("button", { name: "sidebar_display_options" })).toBeTruthy();
+    const tile = view.container.querySelector('[data-character-id="char-aria"]')!;
+    expect(tile.parentElement?.className).toContain("minmax(88px,1fr)");
+    expect(tile.parentElement?.className).toContain("minmax(108px,1fr)");
+    act(() => useSidebarDisplayStore.setState({ tileSize: "medium" }));
+    expect(tile.parentElement?.className).toContain("minmax(104px,1fr)");
+    expect(tile.parentElement?.className).toContain("minmax(128px,1fr)");
+    act(() => useSidebarDisplayStore.setState({ tileSize: "large" }));
+    expect(tile.parentElement?.className).toContain("minmax(152px,1fr)");
+    expect(view.getByText("Moonlit Harbor").parentElement?.className).toContain("py-3");
+    act(() => useSidebarDisplayStore.setState({ wideView: "list" }));
+    expect(view.container.querySelector('[data-character-select="char-aria"]')?.className).toContain("py-3");
+    act(() => useSidebarDisplayStore.setState({ preferredWidth: 300 }));
+    expect(view.container.querySelector('[data-character-select="char-aria"]')?.className).not.toContain("py-3");
   } finally {
     view.unmount();
     useSidebarDisplayStore.setState(original, true);

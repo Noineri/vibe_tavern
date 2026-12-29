@@ -1,3 +1,4 @@
+import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
 import { initials } from "../app-shell-helpers.js";
 import { tabAvatarSrc } from "../sidebar-utils.js";
 import type { SidebarCharacter } from "../hooks/use-sidebar-characters.js";
@@ -21,7 +22,13 @@ export function SidebarCharacterTiles({ tabs, isActive, onSelect, t, character, 
   setCharMenuId: (id: string | null) => void;
   onCloseOtherMenus?: () => void;
 }) {
-  return <div className="grid grid-cols-[repeat(auto-fill,minmax(104px,1fr))] gap-2.5 px-2.5 py-2 [@media(pointer:coarse)]:grid-cols-[repeat(auto-fill,minmax(128px,1fr))]">
+  const tileSize = useSidebarDisplayStore((state) => state.tileSize);
+  const gridSize = {
+    small: "grid-cols-[repeat(auto-fill,minmax(88px,1fr))] [@media(pointer:coarse)]:grid-cols-[repeat(auto-fill,minmax(108px,1fr))]",
+    medium: "grid-cols-[repeat(auto-fill,minmax(104px,1fr))] [@media(pointer:coarse)]:grid-cols-[repeat(auto-fill,minmax(128px,1fr))]",
+    large: "grid-cols-[repeat(auto-fill,minmax(128px,1fr))] [@media(pointer:coarse)]:grid-cols-[repeat(auto-fill,minmax(152px,1fr))]",
+  }[tileSize];
+  return <div className={cn("grid gap-2.5 px-2.5 py-2", gridSize)}>
     {tabs.map((tab) => {
       const active = isActive(tab);
       const avatar = tabAvatarSrc(tab);

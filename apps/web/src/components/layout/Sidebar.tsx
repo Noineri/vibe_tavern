@@ -1,3 +1,4 @@
+import { useSidebarDisplayStore } from "../../stores/sidebar-display-store.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useActivePersonaDisplay } from "./hooks/use-active-persona-display.js";
@@ -44,6 +45,7 @@ export function Sidebar() {
   const manualCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
   const layout = useDesktopSidebarLayout();
   const sidebarCollapsed = layout?.collapsed ?? manualCollapsed;
+  const sidebarDensity = useSidebarDisplayStore((state) => state.density);
   const framedWide = layout ? layout.left.width >= SIDEBAR_WIDE_THRESHOLD : undefined;
   const mode = useNavigationStore((s) => s.mode);
   const buildTab = useCharacterStore((s) => s.buildTab);
@@ -268,6 +270,7 @@ export function Sidebar() {
               renderRow={(chatItem, isActive) => (
                 <RichChatRow
                   key={chatItem.id}
+                  roomy={framedWide === true && sidebarDensity === "roomy"}
                   chatItem={chatItem}
                   isActive={isActive}
                   branches={branches}

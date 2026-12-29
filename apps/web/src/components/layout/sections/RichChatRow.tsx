@@ -40,6 +40,7 @@ import { SidebarChatRename } from "./SidebarChatRename.js";
 import { openDeleteBranchConfirm } from "../../../lib/branch-sidechat-confirm.js";
 
 export interface RichChatRowProps {
+  roomy?: boolean;
   chatItem: ChatListItem;
   isActive: boolean;
   /** Branches of the ACTIVE chat (only consulted when `isActive`). */
@@ -52,6 +53,7 @@ export interface RichChatRowProps {
 
 export function RichChatRow({
   chatItem,
+  roomy,
   isActive,
   branches,
   activeBranchId,
@@ -92,7 +94,8 @@ export function RichChatRow({
     >
       <div
         className={cn(
-          'relative cursor-pointer rounded px-2.5 py-1.5 transition-colors duration-100',
+          'relative cursor-pointer rounded px-2.5 transition-colors duration-100',
+          roomy ? 'py-3' : 'py-1.5',
           isActive ? 'bg-accent-dim hover:bg-accent-dim' : 'hover:bg-s2',
         )}
         onClick={() => void chat.handleSwitchChat(chatItem.id)}
