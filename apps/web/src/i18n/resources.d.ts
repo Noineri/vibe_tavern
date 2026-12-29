@@ -3386,6 +3386,7 @@ export default interface Resources {
     "resend_failed": "Resend failed.",
     "resend_unavailable_no_provider": "Resend is unavailable until a provider profile is activated.",
     "reset": "Reset",
+    "resize_pane_label": "Resize pane",
     "retry": "Retry",
     "role": "Role",
     "root_crash_body": "The page ran into a problem. Reloading usually restores it.",

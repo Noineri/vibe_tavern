@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { usePersistedNumber } from "../../hooks/use-persisted-boolean.js";
 import { cn } from "../../lib/cn.js";
 import { PaneWidthHandle } from "./pane-width-handle.js";
+import { useT } from "../../i18n/context.js";
 
 /**
  * One shared resizable side pane (SIDECHAT_PLAN, SC-16b; slide rework SC-16e)
@@ -66,6 +67,7 @@ interface PaneWidthControl {
   readonly onWidthChange: (width: number) => void;
   readonly onReset: () => void;
   readonly alwaysPresent?: boolean;
+  readonly disabled?: boolean;
   readonly onPresenceChange?: (present: boolean) => void;
 }
 
@@ -144,6 +146,7 @@ export function ResizableSidePane(props: ResizableSidePaneProps) {
 }
 
 function PersistedPane(props: PaneCommonProps & { readonly storageKey: string }) {
+  const { t } = useT();
   const [storedWidth, setStoredWidth] = usePersistedNumber(props.storageKey, props.defaultWidth, { min: props.minWidth });
   const [viewportWidth, setViewportWidth] = useState(readViewportWidth);
   useEffect(() => {
@@ -153,7 +156,7 @@ function PersistedPane(props: PaneCommonProps & { readonly storageKey: string })
   }, []);
   const maxWidth = maxWidthFor(viewportWidth, props.minWidth);
   const width = Math.min(Math.max(storedWidth, props.minWidth), maxWidth);
-  return <PaneBody {...props} widthControl={{ width, maxWidth, label: "Resize pane", onWidthChange: setStoredWidth, onReset: () => setStoredWidth(Math.min(Math.max(props.defaultWidth, props.minWidth), maxWidth)) }} />;
+  return <PaneBody {...props} widthControl={{ width, maxWidth, label: t("resize_pane_label"), onWidthChange: setStoredWidth, onReset: () => setStoredWidth(Math.min(Math.max(props.defaultWidth, props.minWidth), maxWidth)) }} />;
 }
 
 function PaneBody({
@@ -298,7 +301,7 @@ function PaneBody({
         minWidth={minWidth}
         maxWidth={widthControl.maxWidth}
         label={widthControl.label}
-        disabled={!paneOpen}
+        disabled={!paneOpen || widthControl.disabled}
         testId={resizeHandleTestId}
         onWidthChange={widthControl.onWidthChange}
         onReset={widthControl.onReset}

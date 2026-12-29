@@ -18,8 +18,8 @@
  *   under the new chat's key.
  * - Width is one global numeric preference (`vt.sidechat.width`, default 400,
  *   min 320, max 50% of the viewport) shared by all chats — owned by the
- *   shared `ResizableSidePane` primitive (persisted hook, live-max clamp,
- *   resize re-clamp without touching the stored intent).
+ *   RP shell's shared layout (live-max clamp without touching stored intent).
+ *   Outside that shell the shared pane retains its persisted-width fallback.
  * - The closed tab is an overlay straddling nothing: it sits fully inside the
  *   chat column's right edge (the AppShell root clips anything past the edge),
  *   24 px wide and 44 px tall at vertical center — message text (centered,
@@ -44,54 +44,39 @@ import { memo } from "react";
 import { AgentShell } from "../../shared/agent-shell/AgentShell.js";
 import { ResizableSidePane } from "../../shared/resizable-side-pane.js";
 import { useT } from "../../../i18n/context.js";
-import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useSidechatOpen } from "../../../stores/sidechat-open-store.js";
-import { selectSidechatServedChatModes, SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
-import { useBootstrapStore } from "../../../stores/api-actions/bootstrap-actions.js";
-import { useSnapshotStore } from "../../../stores/snapshot-store.js";
+import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 // Module-load registration of the `sidechat-ooc` host (SC-13b) — the shell
 // below resolves its descriptor by kind at render time.
-import { selectSidechatOwner, SIDECHAT_OPEN_KEY_PREFIX } from "./sidechat-host.js";
+import { SIDECHAT_OPEN_KEY_PREFIX } from "./sidechat-host.js";
 import { EDGE_PANE_GROUP, SidechatHandle } from "./SidechatHandle.js";
+import { useSidechatEligibility } from "./use-sidechat-eligibility.js";
+import { SIDECHAT_DEFAULT_WIDTH, SIDECHAT_WIDTH_KEY, useDesktopSidebarLayout } from "../../layout/rp-sidebar-layout.js";
+import { SIDECHAT_MIN_WIDTH } from "../../../lib/desktop-sidebar-geometry.js";
+export { SIDECHAT_DEFAULT_WIDTH, SIDECHAT_WIDTH_KEY } from "../../layout/rp-sidebar-layout.js";
+export { SIDECHAT_MIN_WIDTH } from "../../../lib/desktop-sidebar-geometry.js";
 
 // Re-exported for any importer that reached the key through the panel — the
 // single spelling lives in `sidechat-host.ts` (shared with the mobile tabs).
 export { SIDECHAT_OPEN_KEY_PREFIX };
 
-/** Storage key for the one global width preference (all chats share it). */
-export const SIDECHAT_WIDTH_KEY = "vt.sidechat.width";
-
-/** Default panel width (px) — plan-settled, not an agent-chosen number. */
-export const SIDECHAT_DEFAULT_WIDTH = 400;
-
-/** Minimum panel width (px) — plan-settled, enforced by the persisted hook. */
-export const SIDECHAT_MIN_WIDTH = 320;
-
 export const SidechatPanel = memo(function SidechatPanel() {
   const { t } = useT();
-  const isMobile = useIsMobile();
+  const layout = useDesktopSidebarLayout();
   // LAG-1: primitive selectors — the whole activeChat/activeBranch objects
   // swapped on every snapshot ingest, re-rendering the full shell for nothing
   // (the panel reads only the chat id/mode and the branch id below).
-  const chatId = useSnapshotStore((s) => s.activeChat?.id ?? null);
-  const chatMode = useSnapshotStore((s) => s.activeChat?.mode ?? "rp");
-  const branchId = useSnapshotStore((s) => s.activeBranch?.id ?? null);
-  const agentKindSettings = useBootstrapStore((s) => s.data?.agentKindSettings);
-  const served = selectSidechatServedChatModes(agentKindSettings).includes(chatMode);
+  const { chatId, owner, eligible } = useSidechatEligibility();
   const [open, setOpen] = useSidechatOpen(chatId);
 
-  const owner = selectSidechatOwner(
-    chatId === null ? null : { id: chatId },
-    branchId === null ? null : { id: branchId },
-  );
-  if (isMobile || owner === null || !served) return null;
+  if (!eligible || owner === null) return null;
 
   const label = t("sidechat_toggle_label");
 
   return (
     <ResizableSidePane
       open={open}
-      storageKey={SIDECHAT_WIDTH_KEY}
+      {...(layout ? { managedWidth: layout.right } : { storageKey: SIDECHAT_WIDTH_KEY })}
       defaultWidth={SIDECHAT_DEFAULT_WIDTH}
       minWidth={SIDECHAT_MIN_WIDTH}
       resizeEdge="left"

@@ -54,6 +54,7 @@ export function PaneWidthHandle({ edge, width, minWidth, maxWidth, label, disabl
       aria-valuemax={maxWidth}
       aria-valuenow={width}
       aria-disabled={disabled || undefined}
+      hidden={disabled}
       tabIndex={disabled ? -1 : 0}
       onPointerDown={(event) => {
         if (disabled || event.button !== 0 || gesture.current) return;

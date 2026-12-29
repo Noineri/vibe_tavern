@@ -29,6 +29,9 @@ import { CustomTooltip } from "../shared/Tooltip.js";
 import { OverflowTooltip } from "../shared/OverflowTooltip.js";
 import { useBuildPanels } from "../../hooks/use-build-panels.js";
 import { ScrollArea } from "../shared/scroll-area.js";
+import { ResizableSidePane } from "../shared/resizable-side-pane.js";
+import { SIDEBAR_MIN_WIDTH } from "../../lib/desktop-sidebar-geometry.js";
+import { useDesktopSidebarLayout } from "./rp-sidebar-layout.js";
 
 export function Sidebar() {
   const { t, tDynamic } = useT();
@@ -38,7 +41,9 @@ export function Sidebar() {
   const character = useCharacterController();
 
   // --- Store subscriptions ---
-  const sidebarCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
+  const manualCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
+  const layout = useDesktopSidebarLayout();
+  const sidebarCollapsed = layout?.collapsed ?? manualCollapsed;
   const mode = useNavigationStore((s) => s.mode);
   const buildTab = useCharacterStore((s) => s.buildTab);
   const setBuildTab = useCharacterStore((s) => s.setBuildTab);
@@ -123,11 +128,8 @@ export function Sidebar() {
   ];
 
   return (
-    <div className={cn(
-        sidebarCollapsed ? 'w-[54px] min-w-[54px]' : 'w-[var(--sw)] min-w-[var(--sw)]',
-        'shrink-0 overflow-hidden border-r border-border bg-surface flex flex-col backdrop-blur-md transition-all duration-[180ms] ease-out'
-      )}>
-        <SidebarHeader sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} t={t} />
+    <SidebarFrame layout={layout} sidebarCollapsed={sidebarCollapsed}>
+        <SidebarHeader sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} expansionUnavailable={layout?.forcedStrip} t={t} />
 
         {sidebarCollapsed && mode === 'play' && (
           <div className="flex min-h-0 flex-1 flex-col items-center">
@@ -322,6 +324,22 @@ export function Sidebar() {
           </>
         )}
         <SidebarImportModals importModal={importModal} setImportModal={setImportModal} character={character} activeChatId={activeChatId} />
-      </div>
+      </SidebarFrame>
   );
+}
+
+function SidebarFrame({ children, layout, sidebarCollapsed }: {
+  children: React.ReactNode;
+  layout: ReturnType<typeof useDesktopSidebarLayout>;
+  sidebarCollapsed: boolean;
+}) {
+  if (!layout) return <div className={cn(
+    sidebarCollapsed ? 'w-[54px] min-w-[54px]' : 'w-[var(--sw)] min-w-[var(--sw)]',
+    'shrink-0 overflow-hidden border-r border-border bg-surface flex flex-col backdrop-blur-md transition-all duration-[180ms] ease-out',
+  )}>{children}</div>;
+  return <ResizableSidePane open defaultWidth={SIDEBAR_MIN_WIDTH} minWidth={SIDEBAR_MIN_WIDTH} resizeEdge="right"
+    managedWidth={layout.left} panelTestId="rp-sidebar-panel" resizeHandleTestId="rp-sidebar-resize"
+    className="border-r border-border bg-surface backdrop-blur-md">
+    {children}
+  </ResizableSidePane>;
 }
