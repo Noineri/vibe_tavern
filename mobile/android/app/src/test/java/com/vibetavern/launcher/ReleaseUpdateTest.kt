@@ -126,7 +126,10 @@ class ReleaseUpdateTest {
         val decision = client.checkForUpdate("1.0.0")
 
         assertTrue(decision is ReleaseUpdateDecision.Error)
-        assertEquals("offline", (decision as ReleaseUpdateDecision.Error).message)
+        // The system message reads verbatim in every language (systemMessageOr), so the
+        // English — what the screen showed before the reasons spoke three languages —
+        // pins the same boundary the message field carried.
+        assertEquals("offline", (decision as ReleaseUpdateDecision.Error).reason.get(LANGUAGE_EN))
     }
 
     @Test

@@ -78,6 +78,16 @@ internal data class LauncherText(val en: String, val ru: String, val zh: String)
 }
 
 /**
+ * A failure's text when its message is the system's own — the update check's fallbacks
+ * resolve through it (ReleaseUpdate.kt): the message shows verbatim in every language,
+ * there being no text of ours in it to translate, the same rule `LegacyMigration` applies
+ * to a library error passed through; only when there is no message does the translated
+ * [fallback] show. The one place for the rule — the check's fallback sites do not repeat it.
+ */
+internal fun systemMessageOr(message: String?, fallback: LauncherText): LauncherText =
+    message?.let { LauncherText(en = it, ru = it, zh = it) } ?: fallback
+
+/**
  * The launcher's preferences file and its key for the language the dialog saved. They moved
  * here from `MainActivity` unchanged — a different value would orphan every saved choice
  * and every other saved preference of the launcher.

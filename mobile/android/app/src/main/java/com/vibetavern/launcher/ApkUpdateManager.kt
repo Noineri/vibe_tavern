@@ -17,12 +17,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * The update download's user-visible texts (ZH-27 of the Simplified Chinese locale plan).
+ * The update download's user-visible texts (ZH-27 of the Simplified Chinese locale plan;
+ * the download start's three and the downloaded APK's rejection reasons are ZH-26b).
  * The description travels on the download manager's own notification, built at enqueue time
  * and shown while the launcher may be closed; a failed download's reason reaches the screen
  * inside MainActivity's "Download failed" line, resolved there. Each is a [LauncherText],
  * and `LauncherServiceTextsTest` sweeps this file's source for the reasons passed to
- * `failAndClear` — the English wording of every text stays as it is.
+ * `failAndClear` — the English wording of every text stays as it is. The reasons `enqueue`
+ * fails with before the download exists are thrown as [LauncherException]s, and
+ * `MainActivity` resolves them the same way.
  */
 
 /** The download manager notification's description. */
@@ -74,17 +77,80 @@ internal val APK_REASON_QUERY_FAILED = LauncherText(
     zh = "无法查询启动器下载状态",
 )
 
+/** The app-specific downloads directory could not be located (enqueue). */
+internal val APK_REASON_DOWNLOADS_DIRECTORY_UNAVAILABLE = LauncherText(
+    en = "App-specific downloads directory is unavailable",
+    ru = "Каталог загрузок приложения недоступен",
+    zh = "应用的下载目录不可用",
+)
+
+/** The launcher's update directory under it could not be created (enqueue). */
+internal val APK_REASON_UPDATE_DIRECTORY_NOT_CREATED = LauncherText(
+    en = "Could not create the launcher update directory",
+    ru = "Не удалось создать каталог обновлений лаунчера",
+    zh = "无法创建启动器更新目录",
+)
+
+/** The previous download's APK could not be removed to make room (enqueue). */
+internal val APK_REASON_COULD_NOT_REPLACE_PREVIOUS_APK = LauncherText(
+    en = "Could not replace the previous launcher APK",
+    ru = "Не удалось заменить прежний APK лаунчера",
+    zh = "无法替换之前的启动器 APK",
+)
+
+/**
+ * Every reason `enqueue` fails with on its own — before the download manager is asked for
+ * anything. The language test reads this list to prove that each one reads in all three
+ * languages, as it reads [APK_REASON_QUERY_FAILED] and its siblings.
+ */
+internal val APK_START_REASONS: List<LauncherText> = listOf(
+    APK_REASON_DOWNLOADS_DIRECTORY_UNAVAILABLE,
+    APK_REASON_UPDATE_DIRECTORY_NOT_CREATED,
+    APK_REASON_COULD_NOT_REPLACE_PREVIOUS_APK,
+)
+
 data class DownloadedApkIdentity(
     val packageName: String,
     val versionCode: Long,
     val versionName: String?,
 )
 
-enum class ApkRejectionReason {
-    INVALID_APK,
-    WRONG_PACKAGE,
-    VERSION_NOT_NEWER,
-    VERSION_NAME_MISMATCH,
+/**
+ * Why a downloaded APK was rejected, in the launcher's three languages (ZH-26b): the bare
+ * enum name the screen showed before could not translate. `MainActivity` resolves
+ * [text] in the launcher's language where it builds the "Downloaded APK rejected" line,
+ * the way it resolves a download failure's reason. The constructor keeps the entries equal
+ * by identity, as the update tests compare them.
+ */
+enum class ApkRejectionReason(internal val text: LauncherText) {
+    INVALID_APK(
+        LauncherText(
+            en = "Downloaded file is not a valid APK",
+            ru = "Загруженный файл не является корректным APK",
+            zh = "已下载的文件不是有效的 APK",
+        ),
+    ),
+    WRONG_PACKAGE(
+        LauncherText(
+            en = "Downloaded APK belongs to another app",
+            ru = "Загруженный APK принадлежит другому приложению",
+            zh = "已下载的 APK 属于其他应用",
+        ),
+    ),
+    VERSION_NOT_NEWER(
+        LauncherText(
+            en = "Downloaded APK is not newer than the installed launcher",
+            ru = "Версия загруженного APK не новее установленного лаунчера",
+            zh = "已下载的 APK 不比已安装的启动器新",
+        ),
+    ),
+    VERSION_NAME_MISMATCH(
+        LauncherText(
+            en = "Downloaded APK's version name differs from the release's",
+            ru = "Имя версии загруженного APK не совпадает с релизом",
+            zh = "已下载的 APK 的版本名称与发布版本不一致",
+        ),
+    ),
 }
 
 sealed interface ApkIdentityDecision {
@@ -177,18 +243,19 @@ internal class ApkUpdateManager(
         clearTrackedDownload(removeFromDownloadManager = true)
 
         val relativePath = "updates/${release.asset.name}"
-        val updatesDirectory = File(
-            requireNotNull(appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)) {
-                "App-specific downloads directory is unavailable"
-            },
-            "updates",
-        )
-        check(updatesDirectory.exists() || updatesDirectory.mkdirs()) {
-            "Could not create the launcher update directory"
+        // The three failures of our own below carry their reason in the three languages
+        // (LauncherException): the line that shows them resolves the launcher's language,
+        // the way the download failure's reason is resolved. Everything the download
+        // manager or the file system throws past them is the system's, and reads as it did.
+        val externalDownloads = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: throw LauncherException(APK_REASON_DOWNLOADS_DIRECTORY_UNAVAILABLE)
+        val updatesDirectory = File(externalDownloads, "updates")
+        if (!(updatesDirectory.exists() || updatesDirectory.mkdirs())) {
+            throw LauncherException(APK_REASON_UPDATE_DIRECTORY_NOT_CREATED)
         }
         val destination = File(updatesDirectory, release.asset.name)
-        if (destination.exists()) check(destination.delete()) {
-            "Could not replace the previous launcher APK"
+        if (destination.exists() && !destination.delete()) {
+            throw LauncherException(APK_REASON_COULD_NOT_REPLACE_PREVIOUS_APK)
         }
 
         val request = DownloadManager.Request(Uri.parse(release.asset.downloadUrl))

@@ -9,6 +9,62 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+/**
+ * The update check's five fallback reasons (ZH-26b of the Simplified Chinese locale plan).
+ * A failure that carries a system message — an IOException's, a JSON parser's — shows that
+ * message verbatim in every language through [systemMessageOr]; only a failure that says
+ * nothing of its own shows one of these, translated. The English wording is the one the
+ * launcher has shown since the update check existed. [RELEASE_REASONS] lists every reason
+ * for the language test, which proves that each one reads in all three languages.
+ */
+
+/** The configured release API URL failed the allow-list check ([isAllowedUpdateUrl]). */
+internal val RELEASE_REASON_URL_NOT_ALLOWED = LauncherText(
+    en = "Release API URL is not allowed",
+    ru = "URL API релизов не разрешён",
+    zh = "版本发布 API 的 URL 不被允许",
+)
+
+/** The release API answered with a status outside 200..299. */
+internal fun releaseReasonHttpFailed(statusCode: Int): LauncherText = LauncherText(
+    en = "GitHub release request failed with HTTP $statusCode",
+    ru = "Запрос релиза GitHub завершился с ошибкой HTTP $statusCode",
+    zh = "GitHub 版本发布请求失败 (HTTP $statusCode)",
+)
+
+/** A failure of the check itself that carries no message of its own. */
+internal val RELEASE_REASON_CHECK_FAILED = LauncherText(
+    en = "Release update check failed",
+    ru = "Не удалось проверить обновление релизов",
+    zh = "检查版本发布更新失败",
+)
+
+/** The launcher's own version string is not a semantic version. */
+internal val RELEASE_REASON_CURRENT_VERSION_INVALID = LauncherText(
+    en = "Current launcher version is invalid",
+    ru = "Текущая версия лаунчера недопустима",
+    zh = "当前启动器版本无效",
+)
+
+/** The release API's response is not a JSON object this launcher can read. */
+internal val RELEASE_REASON_RESPONSE_INVALID = LauncherText(
+    en = "GitHub release response is invalid",
+    ru = "Ответ GitHub с релизом недопустим",
+    zh = "GitHub 版本发布响应无效",
+)
+
+/**
+ * Every reason above — the functions with the value the check meets: [RELEASE_REASONS] is
+ * the completeness check, as `MIGRATION_REASONS` is for the migration's.
+ */
+internal val RELEASE_REASONS: List<LauncherText> = listOf(
+    RELEASE_REASON_URL_NOT_ALLOWED,
+    releaseReasonHttpFailed(statusCode = 404),
+    RELEASE_REASON_CHECK_FAILED,
+    RELEASE_REASON_CURRENT_VERSION_INVALID,
+    RELEASE_REASON_RESPONSE_INVALID,
+)
+
 data class SemanticVersion(
     val major: Int,
     val minor: Int,
@@ -56,7 +112,12 @@ enum class ReleaseUnavailableReason {
     ANDROID_ASSET_MISSING,
 }
 
-sealed interface ReleaseUpdateDecision {
+/**
+ * The outcome of an update check. The hierarchy is internal because [Error] carries a
+ * [LauncherText] — an internal type — the way `ApkDownloadState` and `RestartDecision` do:
+ * everything here lives inside the app module.
+ */
+internal sealed interface ReleaseUpdateDecision {
     data class UpdateAvailable(
         val currentVersion: SemanticVersion,
         val release: PublishedRelease,
@@ -71,8 +132,15 @@ sealed interface ReleaseUpdateDecision {
         val reason: ReleaseUnavailableReason,
     ) : ReleaseUpdateDecision
 
+    /**
+     * A failed check. [reason] is what the screen shows — `MainActivity` resolves the
+     * launcher's language where it builds the line, the way it resolves a migration
+     * failure's reason; when the failure carried a system message, that message stands
+     * verbatim in all three of the reason's languages ([systemMessageOr]), and the
+     * reason's English is what a log line reads.
+     */
     data class Error(
-        val message: String,
+        val reason: LauncherText,
     ) : ReleaseUpdateDecision
 }
 
@@ -123,21 +191,23 @@ class GitHubReleaseClient(
     private val endpointUrl: String = PRODUCTION_RELEASE_API_URL,
     private val allowInsecureHttp: Boolean = false,
 ) {
-    suspend fun checkForUpdate(currentVersion: String): ReleaseUpdateDecision {
+    // Internal because ReleaseUpdateDecision is: it carries a LauncherText (an internal
+    // type), and the decision is read only inside the app module — MainActivity's line.
+    internal suspend fun checkForUpdate(currentVersion: String): ReleaseUpdateDecision {
         if (!isAllowedUpdateUrl(endpointUrl, allowInsecureHttp)) {
-            return ReleaseUpdateDecision.Error("Release API URL is not allowed")
+            return ReleaseUpdateDecision.Error(RELEASE_REASON_URL_NOT_ALLOWED)
         }
         return try {
             val response = transport.get(latestReleaseRequest())
             if (response.statusCode !in 200..299) {
-                ReleaseUpdateDecision.Error("GitHub release request failed with HTTP ${response.statusCode}")
+                ReleaseUpdateDecision.Error(releaseReasonHttpFailed(response.statusCode))
             } else {
                 classifyLatestRelease(currentVersion, response.body, allowInsecureHttp)
             }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            ReleaseUpdateDecision.Error(error.message ?: "Release update check failed")
+            ReleaseUpdateDecision.Error(systemMessageOr(error.message, RELEASE_REASON_CHECK_FAILED))
         }
     }
 
@@ -174,7 +244,9 @@ fun isAllowedUpdateUrl(url: String, allowInsecureHttp: Boolean): Boolean {
         (octets[0] == 192 && octets[1] == 168)
 }
 
-fun classifyLatestRelease(
+// Internal because ReleaseUpdateDecision is: it carries a LauncherText (an internal type),
+// and the decision is read only inside the app module — the update tests read it too.
+internal fun classifyLatestRelease(
     currentVersion: String,
     json: String,
     allowInsecureHttp: Boolean = false,
@@ -182,13 +254,13 @@ fun classifyLatestRelease(
     val current = try {
         SemanticVersion.parse(currentVersion)
     } catch (error: IllegalArgumentException) {
-        return ReleaseUpdateDecision.Error(error.message ?: "Current launcher version is invalid")
+        return ReleaseUpdateDecision.Error(systemMessageOr(error.message, RELEASE_REASON_CURRENT_VERSION_INVALID))
     }
 
     val releaseJson = try {
         JSONObject(json)
     } catch (error: Exception) {
-        return ReleaseUpdateDecision.Error(error.message ?: "GitHub release response is invalid")
+        return ReleaseUpdateDecision.Error(systemMessageOr(error.message, RELEASE_REASON_RESPONSE_INVALID))
     }
 
     if (releaseJson.optBoolean("draft") || releaseJson.optBoolean("prerelease")) {

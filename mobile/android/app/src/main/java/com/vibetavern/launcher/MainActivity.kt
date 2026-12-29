@@ -175,11 +175,15 @@ class MainActivity : AppCompatActivity() {
     // not build — and LauncherText.get is the one place a language picks its text.
     private fun tr(en: String, ru: String, zh: String): String = LauncherText(en, ru, zh).get(currentLanguage())
 
-    // A migration's failure carries its reason in the three languages (MigrationReasons.kt),
-    // and the launcher's language is resolved here, where the line is built. Any other error
-    // shows its own message, as it always did.
-    private fun migrationFailureText(error: Exception): String? =
-        (error as? MigrationException)?.reason?.get(currentLanguage()) ?: error.message
+    // A failure that carries its reason in the three languages — a migration's
+    // (MigrationReasons.kt) or the launcher's own checks' (LauncherException.kt) — resolves
+    // the launcher's language here, where the line is built. Any other error shows its own
+    // message, as it always did: an IOException's text is the system's message, not ours.
+    private fun failureText(error: Exception): String? = when (error) {
+        is MigrationException -> error.reason.get(currentLanguage())
+        is LauncherException -> error.reason.get(currentLanguage())
+        else -> error.message
+    }
 
     private fun showLaunchScreen() {
         setContentView(R.layout.screen_launch)
@@ -247,9 +251,9 @@ class MainActivity : AppCompatActivity() {
                     setServerState(ServerUiState.STOPPED)
                     setProgress(
                         tr(
-                            "Could not recover the previous migration: ${migrationFailureText(recoveryError)}. Restart the launcher to retry.",
-                            "Не удалось восстановить предыдущую миграцию: ${migrationFailureText(recoveryError)}. Перезапустите лаунчер для повторной попытки.",
-                            "无法恢复上一次迁移：${migrationFailureText(recoveryError)}。请重启启动器以重试。",
+                            "Could not recover the previous migration: ${failureText(recoveryError)}. Restart the launcher to retry.",
+                            "Не удалось восстановить предыдущую миграцию: ${failureText(recoveryError)}. Перезапустите лаунчер для повторной попытки.",
+                            "无法恢复上一次迁移：${failureText(recoveryError)}。请重启启动器以重试。",
                         ),
                         visible = false,
                     )
@@ -384,7 +388,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("❌ Migration failed: ${migrationFailureText(error)}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${migrationFailureText(error)}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${migrationFailureText(error)}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
+                    setProgress(tr("❌ Migration failed: ${failureText(error)}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${failureText(error)}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${failureText(error)}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } finally {
@@ -454,10 +458,13 @@ class MainActivity : AppCompatActivity() {
         // a text of the interface, the name is the language's own.
         languageBtn.text = tr("🌐 Language: ", "🌐 Язык: ", "🌐 语言：") + launcherLanguageEntry(currentLanguage()).name
         findViewById<Button>(R.id.btn_help).text = tr("❓ Help / Troubleshooting", "❓ Справка / проблемы", "❓ 帮助 / 故障排除")
+        // The battery texts' Chinese follows the system's own dialog term for the
+        // exemption — one term for one thing (the supervisor's reading of ZH-26); the
+        // Russian of these three sentences stays as it is.
         findViewById<TextView>(R.id.help_hint).text = tr(
             "Tip: if the web UI lags after switching apps, disable battery optimization for Vibe Tavern.",
             "Совет: если веб-интерфейс лагает после сворачивания, отключите оптимизацию батареи для Vibe Tavern.",
-            "提示：如果切换应用后网页界面卡顿，请为 Vibe Tavern 关闭电池优化。",
+            "提示：如果切换应用后网页界面卡顿，请允许 Vibe Tavern 忽略电池优化。",
         )
         updateLauncherActionUi()
         updateVersionStatus()
@@ -516,9 +523,9 @@ class MainActivity : AppCompatActivity() {
                     extractingPayload = false
                     setProgress(
                         tr(
-                            "❌ Could not extract server files: ${error.message}. Try Start again.",
-                            "❌ Не удалось извлечь файлы сервера: ${error.message}. Повторите Start.",
-                            "❌ 无法解压服务器文件：${error.message}。请再次点击“启动服务器”。",
+                            "❌ Could not extract server files: ${failureText(error)}. Try Start again.",
+                            "❌ Не удалось извлечь файлы сервера: ${failureText(error)}. Повторите Start.",
+                            "❌ 无法解压服务器文件：${failureText(error)}。请再次点击“启动服务器”。",
                         ),
                         visible = false,
                     )
@@ -528,13 +535,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // The four failures of our own carry their reason in the three languages
+    // (LauncherException.kt), and the line that shows them resolves the launcher's
+    // language through failureText — the way a migration failure's reason is. Everything
+    // else this loop throws (an IOException from the assets) is the system's, and its own
+    // message shows, as it always did.
     private fun extractPayloadFromAssets(onProgress: (Int, Int) -> Unit) {
         val files = listAssetFiles(PAYLOAD_DIRECTORY)
-        check(files.isNotEmpty()) { "Bundled server payload is missing" }
+        if (files.isEmpty()) throw LauncherException(PAYLOAD_REASON_MISSING)
         val temporary = File(filesDir, "$PAYLOAD_DIRECTORY-copy-${UUID.randomUUID()}")
         val destination = File(filesDir, PAYLOAD_DIRECTORY)
         try {
-            check(temporary.mkdirs()) { "Could not create payload staging directory" }
+            if (!temporary.mkdirs()) throw LauncherException(PAYLOAD_REASON_STAGING_DIRECTORY)
             files.forEachIndexed { index, relativePath ->
                 val output = File(temporary, relativePath.removePrefix("$PAYLOAD_DIRECTORY/"))
                 output.parentFile?.mkdirs()
@@ -543,9 +555,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 onProgress(index + 1, files.size)
             }
-            check(hasRequiredPayload(temporary)) { "Bundled payload is incomplete" }
+            if (!hasRequiredPayload(temporary)) throw LauncherException(PAYLOAD_REASON_INCOMPLETE)
             if (destination.exists()) destination.deleteRecursively()
-            check(temporary.renameTo(destination)) { "Could not activate extracted payload" }
+            if (!temporary.renameTo(destination)) throw LauncherException(PAYLOAD_REASON_NOT_ACTIVATED)
         } catch (error: Exception) {
             temporary.deleteRecursively()
             throw error
@@ -823,7 +835,7 @@ class MainActivity : AppCompatActivity() {
                 .setMessage(tr(
                     "Android could not open the battery-exemption request. Open Vibe Tavern's app settings and set its battery use to unrestricted if your phone provides that option.",
                     "Android не смог открыть запрос на исключение из оптимизации батареи. Откройте настройки Vibe Tavern и выберите неограниченное использование батареи, если телефон предоставляет эту возможность.",
-                    "Android 无法打开电池优化豁免请求。请打开 Vibe Tavern 的应用设置；如果您的手机提供该选项，请将其电池用量设为“不受限制”。",
+                    "Android 无法打开忽略电池优化的请求窗口。请打开 Vibe Tavern 的应用设置；如果您的手机提供该选项，请将其电池用量设为“不受限制”。",
                 ))
                 .setPositiveButton(tr("Open app settings", "Открыть настройки приложения", "打开应用设置")) { _, _ -> openAppSettings() }
                 .setNegativeButton(tr("Cancel", "Отмена", "取消"), null)
@@ -861,7 +873,7 @@ class MainActivity : AppCompatActivity() {
         val help = tr(
             "If Start does not make the server ready:\n• Copy the server log and check the last lines for the error.\n• Stop the old Termux server if it is still using port 8787.\n• Try Start again after the bundled files finish extracting.\n\nIf the web UI lags or freezes after switching apps:\n• Disable battery optimization for Vibe Tavern.\n• Keep Vibe Tavern in your recent-apps list while using it.\n• Disable aggressive vendor battery-saver modes.\n\nOpen in Browser works only after the local API is ready at $serverUrl.",
             "Если Start не делает сервер готовым:\n• Скопируйте журнал сервера и проверьте последние строки с ошибкой.\n• Остановите старый сервер Termux, если он всё ещё использует порт 8787.\n• Повторите Start после завершения извлечения встроенных файлов.\n\nЕсли веб-интерфейс лагает или зависает после переключения приложений:\n• Отключите оптимизацию батареи для Vibe Tavern.\n• Оставьте Vibe Tavern в списке недавних приложений во время работы.\n• Отключите агрессивные режимы энергосбережения производителя.\n\n«Открыть в браузере» работает только после готовности локального API по адресу $serverUrl.",
-            "如果点击“启动服务器”后服务器没有就绪：\n• 复制服务器日志，查看最后几行以找出错误。\n• 如果旧的 Termux 服务器仍在使用端口 8787，请将其停止。\n• 等内置文件解压完成后，再次点击“启动服务器”。\n\n如果切换应用后网页界面卡顿或冻结：\n• 为 Vibe Tavern 关闭电池优化。\n• 使用期间让 Vibe Tavern 保留在最近任务列表中。\n• 关闭厂商激进的省电模式。\n\n只有当本地 API 在 ${serverUrl} 上就绪后，“在浏览器中打开”才能使用。",
+            "如果点击“启动服务器”后服务器没有就绪：\n• 复制服务器日志，查看最后几行以找出错误。\n• 如果旧的 Termux 服务器仍在使用端口 8787，请将其停止。\n• 等内置文件解压完成后，再次点击“启动服务器”。\n\n如果切换应用后网页界面卡顿或冻结：\n• 允许 Vibe Tavern 忽略电池优化。\n• 使用期间让 Vibe Tavern 保留在最近任务列表中。\n• 关闭厂商激进的省电模式。\n\n只有当本地 API 在 ${serverUrl} 上就绪后，“在浏览器中打开”才能使用。",
         )
         AlertDialog.Builder(this)
             .setTitle(tr("Help / Troubleshooting", "Справка / проблемы", "帮助 / 故障排除"))
@@ -935,7 +947,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 is ReleaseUpdateDecision.UpToDate -> if (manual) setLauncherUpdateStatus(tr("Launcher is up to date.", "Лаунчер уже обновлён.", "启动器已是最新。"))
                 is ReleaseUpdateDecision.Unavailable -> if (manual) setLauncherUpdateStatus(tr("No compatible Android launcher release was found.", "Совместимый Android-релиз лаунчера не найден.", "未找到兼容的 Android 启动器版本。"))
-                is ReleaseUpdateDecision.Error -> if (manual) setLauncherUpdateStatus(tr("Update check failed: ${decision.message}", "Не удалось проверить обновление: ${decision.message}", "检查更新失败：${decision.message}"))
+                is ReleaseUpdateDecision.Error -> if (manual) {
+                    // The decision's reason reads in the launcher's language here, where the
+                    // line is built (ReleaseUpdate.kt): a system message inside it stands
+                    // verbatim in every language, a fallback of ours is translated.
+                    val detail = decision.reason.get(currentLanguage())
+                    setLauncherUpdateStatus(tr("Update check failed: $detail", "Не удалось проверить обновление: $detail", "检查更新失败：$detail"))
+                }
             }
             updateLauncherActionUi()
         }
@@ -971,7 +989,10 @@ class MainActivity : AppCompatActivity() {
         } catch (error: Exception) {
             launcherUpdateAction = LauncherUpdateAction.CHECK
             updateLauncherActionUi()
-            setLauncherUpdateStatus(tr("Could not start download: ${error.message}", "Не удалось начать загрузку: ${error.message}", "无法开始下载：${error.message}"))
+            // The download start's own failures carry their reason in the three languages
+            // (ApkUpdateManager.kt); the download manager's and the file system's read as
+            // they did.
+            setLauncherUpdateStatus(tr("Could not start download: ${failureText(error)}", "Не удалось начать загрузку: ${failureText(error)}", "无法开始下载：${failureText(error)}"))
         }
     }
 
@@ -1036,7 +1057,11 @@ class MainActivity : AppCompatActivity() {
                     installerHandoffInProgress = false
                     launcherUpdateAction = LauncherUpdateAction.CHECK
                     updateLauncherActionUi()
-                    setLauncherUpdateStatus(tr("Downloaded APK rejected: ${handoff.reason}", "Загруженный APK отклонён: ${handoff.reason}", "已下载的 APK 被拒绝：${handoff.reason}"))
+                    // The rejection reason is a LauncherText (ApkUpdateManager.kt), resolved
+                    // here where the line that shows it is built — as the download failure's
+                    // reason is.
+                    val reason = handoff.reason.text.get(currentLanguage())
+                    setLauncherUpdateStatus(tr("Downloaded APK rejected: $reason", "Загруженный APK отклонён: $reason", "已下载的 APK 被拒绝：$reason"))
                 }
                 ApkInstallHandoff.MissingDownload -> {
                     installerHandoffInProgress = false
