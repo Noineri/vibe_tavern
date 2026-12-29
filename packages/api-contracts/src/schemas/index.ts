@@ -792,3 +792,6 @@ export {
 } from "./image-description-settings-schema.js";
 
 export { openRouterEndpointsLookupSchema, openRouterEndpointSchema, openRouterEndpointsStatusSchema, type OpenRouterEndpointsLookup, type OpenRouterEndpointsStatusDto } from "./provider-schema.js";
+
+export { sidebarChatPreviewRequestSchema, sidebarChatPreviewSchema, sidebarChatPreviewResponseSchema } from "./chat-sidebar-preview-schema.js";
+export type { SidebarChatPreviewRequest, SidebarChatPreviewResponse } from "./chat-sidebar-preview-schema.js";

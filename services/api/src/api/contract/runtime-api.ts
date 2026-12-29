@@ -145,6 +145,7 @@ export interface BootstrapRuntimeApi {
 // ─── Chat ────────────────────────────────────────────────────────────
 
 export interface ChatRuntimeApi extends ChatMessageRuntimeApi, ChatSummaryRuntimeApi, CoauthorModuleRuntimeApi {
+	getSidebarChatPreviews: (body: import("@vibe-tavern/api-contracts").SidebarChatPreviewRequest) => Promise<import("@vibe-tavern/api-contracts").SidebarChatPreviewResponse>;
 	getChatSnapshot: (chatId: string) => Promise<ChatSwitchResponse>;
 	createChatForCharacter: (characterId: string, mode?: ChatMode) => Promise<ChatCreateResponse>;
 	/** Co-Author chats for a character (mode='coauthor'), for the Co-Author

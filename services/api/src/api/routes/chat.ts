@@ -25,6 +25,12 @@ async function startChatGenerationSse(c: Context, runtime: ChatRuntimeApi, chatI
 
 export function createChatRoutes(runtime: ChatRuntimeApi) {
   return new Hono()
+    .post("/api/chats/sidebar-previews", async (c, next) => {
+      c.header("Cache-Control", "no-store");
+      await next();
+    }, zValidator("json", schemas.sidebarChatPreviewRequestSchema), async (c) => {
+      return c.json(await runtime.getSidebarChatPreviews(c.req.valid("json")));
+    })
     .get("/api/chats/:chatId", async (c) => {
       return c.json(await runtime.getChatSnapshot(c.req.param("chatId")));
     })

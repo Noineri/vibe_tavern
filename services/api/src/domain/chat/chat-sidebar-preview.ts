@@ -1,0 +1,39 @@
+import type { SidebarChatPreviewRequest, SidebarChatPreviewResponse } from "@vibe-tavern/api-contracts";
+import type { StoreContainer } from "@vibe-tavern/db";
+
+/** A conservative plain-text projection: markup and unresolved render context are omitted. */
+function projectPlainText(candidate: string): string | null {
+  if (Array.from(candidate).length > 4096) return null;
+  if (/[<>\[\]{}*_`~\\|&\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(candidate)) return null;
+  if (/(?:https?:\/\/|www\.|^\s{0,3}(?:#{1,6}\s|[-+>]\s|\d+[.)]\s))/imu.test(candidate)) return null;
+  const normalized = candidate.replace(/\s+/gu, " ").trim();
+  if (!normalized) return null;
+  return Array.from(normalized).slice(0, 160).join("");
+}
+
+export async function getSidebarChatPreviews(
+  stores: Pick<StoreContainer, "chats" | "regex">,
+  request: SidebarChatPreviewRequest,
+): Promise<SidebarChatPreviewResponse> {
+  const candidates = await stores.chats.getSidebarPreviewCandidates(request.chatIds, request.characterId);
+  const scopeRules = new Map<string, Promise<boolean>>();
+  const previews: SidebarChatPreviewResponse["previews"] = [];
+  for (const candidate of candidates) {
+    const chat = await stores.chats.getById(candidate.chatId);
+    if (!chat || chat.characterId !== candidate.characterId) continue;
+    const scopeKey = JSON.stringify([chat.characterId, chat.promptPresetId ?? null]);
+    let hasDisplayRules = scopeRules.get(scopeKey);
+    if (!hasDisplayRules) {
+      hasDisplayRules = stores.regex.resolveActiveRegexPresets({
+        characterId: chat.characterId,
+        presetId: chat.promptPresetId ?? null,
+      }).then((rules) => rules.some((rule) => !rule.disabled && rule.markdownOnly));
+      scopeRules.set(scopeKey, hasDisplayRules);
+    }
+    if (await hasDisplayRules) continue;
+    const text = projectPlainText(candidate.text);
+    if (!text) continue;
+    previews.push({ chatId: candidate.chatId, branchId: candidate.branchId, messageId: candidate.messageId, text });
+  }
+  return { previews };
+}
