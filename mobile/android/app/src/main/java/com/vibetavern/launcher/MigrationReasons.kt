@@ -123,7 +123,7 @@ internal val MIGRATION_COULD_NOT_BACK_UP_NATIVE_DATA = LauncherText(
 internal val MIGRATION_COULD_NOT_ACTIVATE_IMPORTED_DATA = LauncherText(
     en = "Could not activate imported data",
     ru = "Не удалось активировать импортированные данные",
-    zh = "无法启用导入的数据",
+    zh = "无法激活导入的数据",
 )
 
 internal val MIGRATION_COULD_NOT_RESTORE_NATIVE_DATA = LauncherText(

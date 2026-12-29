@@ -38,7 +38,7 @@ internal val PAYLOAD_REASON_INCOMPLETE = LauncherText(
 internal val PAYLOAD_REASON_NOT_ACTIVATED = LauncherText(
     en = "Could not activate extracted payload",
     ru = "Не удалось активировать извлечённую серверную часть",
-    zh = "无法启用已解压的服务器文件",
+    zh = "无法激活已解压的服务器文件",
 )
 
 /**
