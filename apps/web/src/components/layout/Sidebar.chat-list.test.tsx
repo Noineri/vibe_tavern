@@ -593,3 +593,45 @@ it("opens the library from compact, wide and tile controls without selecting unt
     useSidebarDisplayStore.setState(original, true);
   }
 });
+
+it("opts into wide RP previews and clears them when the panel narrows", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const originalPreferences = useSidebarDisplayStore.getState();
+  const originalFetch = globalThis.fetch;
+  const requests: string[][] = [];
+  globalThis.fetch = async (_input, init) => {
+    const request = JSON.parse(String(init?.body)) as { chatIds: string[]; characterId: string };
+    requests.push(request.chatIds);
+    expect(request.characterId).toBe(ARIA);
+    return Response.json({ previews: [{ chatId: "chat-a1", branchId: "branch", messageId: "message", text: `Excerpt ${requests.length}` }] });
+  };
+  useSidebarDisplayStore.setState({ preferredWidth: 430, previewsVisible: false });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    expect(requests).toEqual([]);
+    const toggle = view.getByRole("button", { name: "sidebar_chat_previews" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(view.getByText("Excerpt 1")).toBeTruthy());
+    expect(requests).toEqual([["chat-a1", "chat-a2"]]);
+    act(() => useSnapshotStore.getState().invalidateChatPreview("chat-a1"));
+    await waitFor(() => expect(view.getByText("Excerpt 2")).toBeTruthy());
+    fireEvent.click(view.getByText("Excerpt 2"));
+    expect(CHAT_STUB.handleSwitchChat).toHaveBeenCalledWith("chat-a1");
+    act(() => useSidebarDisplayStore.setState({ preferredWidth: 300 }));
+    expect(view.queryByText("Excerpt 2")).toBeNull();
+    expect(view.queryByRole("button", { name: "sidebar_chat_previews" })).toBeNull();
+    expect(requests.length).toBe(2);
+    act(() => useSidebarDisplayStore.setState({ preferredWidth: 430 }));
+    await waitFor(() => expect(view.getByText("Excerpt 3")).toBeTruthy());
+    fireEvent.click(view.getByRole("button", { name: "sidebar_chat_previews" }));
+    expect(view.queryByText("Excerpt 3")).toBeNull();
+    expect(requests.length).toBe(3);
+  } finally {
+    view.unmount();
+    globalThis.fetch = originalFetch;
+    useSidebarDisplayStore.setState(originalPreferences, true);
+  }
+});

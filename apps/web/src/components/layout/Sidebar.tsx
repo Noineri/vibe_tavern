@@ -2,6 +2,7 @@ import { useSidebarDisplayStore } from "../../stores/sidebar-display-store.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useActivePersonaDisplay } from "./hooks/use-active-persona-display.js";
+import { useSidebarChatPreviews } from "./hooks/use-sidebar-chat-previews.js";
 import { useSidebarChats } from "./hooks/use-sidebar-chats.js";
 import { useSidebarCharacters } from "./hooks/use-sidebar-characters.js";
 import { SidebarHeader } from "./sections/SidebarHeader.js";
@@ -47,6 +48,8 @@ export function Sidebar() {
   const manualCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
   const layout = useDesktopSidebarLayout();
   const sidebarCollapsed = layout?.collapsed ?? manualCollapsed;
+  const previewsVisible = useSidebarDisplayStore((state) => state.previewsVisible);
+  const setPreviewsVisible = useSidebarDisplayStore((state) => state.setPreviewsVisible);
   const sidebarDensity = useSidebarDisplayStore((state) => state.density);
   const framedWide = layout ? layout.left.width >= SIDEBAR_WIDE_THRESHOLD : undefined;
   const mode = useNavigationStore((s) => s.mode);
@@ -105,6 +108,12 @@ export function Sidebar() {
     allChats,
     characterId: currentCharacterId ?? null,
     query: chatListQuery,
+  });
+
+  const previews = useSidebarChatPreviews({
+    enabled: mode === "play" && !sidebarCollapsed && framedWide === true && previewsVisible,
+    chatIds: sectionChats.filter((chatItem) => chatItem.mode !== "coauthor").map((chatItem) => chatItem.id),
+    characterId: currentCharacterId,
   });
 
   // --- Store actions ---
@@ -274,6 +283,9 @@ export function Sidebar() {
                   onCreate={() => { void character.handleCreateChat(currentCharacterId ?? undefined); }}
                 />
               }
+              displayControls={<button type="button" aria-pressed={previewsVisible}
+                className={cn("rounded px-2 py-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 hover:bg-s2 hover:text-t1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", previewsVisible && "text-accent-t")}
+                onClick={() => setPreviewsVisible(!previewsVisible)}>{t("sidebar_chat_previews")}</button>}
               chats={chats}
               sectionChats={sectionChats}
               activeChatId={activeChatId}
@@ -283,6 +295,7 @@ export function Sidebar() {
                 <RichChatRow
                   key={chatItem.id}
                   roomy={framedWide === true && sidebarDensity === "roomy"}
+                  preview={previews[chatItem.id]?.text}
                   chatItem={chatItem}
                   isActive={isActive}
                   branches={branches}

@@ -41,6 +41,7 @@ import { openDeleteBranchConfirm } from "../../../lib/branch-sidechat-confirm.js
 
 export interface RichChatRowProps {
   roomy?: boolean;
+  preview?: string;
   chatItem: ChatListItem;
   isActive: boolean;
   /** Branches of the ACTIVE chat (only consulted when `isActive`). */
@@ -54,6 +55,7 @@ export interface RichChatRowProps {
 export function RichChatRow({
   chatItem,
   roomy,
+  preview,
   isActive,
   branches,
   activeBranchId,
@@ -133,6 +135,7 @@ export function RichChatRow({
             </CustomTooltip>
           )}
         </div>
+        {preview && <OverflowTooltip text={preview} className="mt-1 text-[calc(var(--ui-fs)-3px)] text-t3" />}
       </div>
 
       {!renaming && (

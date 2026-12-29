@@ -33,6 +33,7 @@ export interface ChatListSectionProps {
 	readonly sectionClassName: string;
 	/** The `<ListSectionHeader/>` (caller renders it with its own title/sort/import/create props). */
 	readonly header: ReactNode;
+	readonly displayControls?: ReactNode;
 	/** Character-scoped chat list (drives the "no chats at all" branch). */
 	readonly chats: readonly ChatListItem[];
 	/** Filtered subset for the active mode — mapped into rows, and drives the "no match" branch. */
@@ -51,6 +52,7 @@ export function ChatListSection({
 	sectionClassName,
 	framedWide,
 	header,
+	displayControls,
 	chats,
 	sectionChats,
 	activeChatId,
@@ -69,7 +71,7 @@ export function ChatListSection({
 			)}</>
 	);
 	if (framedWide !== undefined) {
-		return <SidebarSectionFrame wide={framedWide} className={sectionClassName} header={header}>{rows}</SidebarSectionFrame>;
+		return <SidebarSectionFrame wide={framedWide} className={sectionClassName} header={header} displayControls={displayControls}>{rows}</SidebarSectionFrame>;
 	}
 	return <ScrollArea render={<section />} scrollbarSize="thin" className={sectionClassName} contentClassName="pb-1.5">{header}{rows}</ScrollArea>;
 }

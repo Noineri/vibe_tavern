@@ -4276,6 +4276,7 @@ export default interface Resources {
     "sidebar_chat_actions": "Chat actions",
     "sidebar_chat_actions_for": "Chat actions: {name}",
     "sidebar_chat_branches": "Chat branches",
+    "sidebar_chat_previews": "Chat previews",
     "sidebar_chats": "Chats",
     "sidebar_clear_chat": "Clear chat",
     "sidebar_clear_chat_confirm": "This is the last chat. Clear it to start fresh? All messages and memory will be removed.",
