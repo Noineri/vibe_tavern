@@ -7,23 +7,25 @@ interface SidebarSectionFrameProps {
   className: string;
   header: ReactNode;
   children: ReactNode;
+  displayControls?: ReactNode;
 }
 
-export function SidebarSectionFrame({ wide, className, header, children }: SidebarSectionFrameProps) {
+export function SidebarSectionFrame({ wide, className, header, children, displayControls }: SidebarSectionFrameProps) {
   return (
     <section data-sidebar-wide={wide} className={cn("grid min-h-0 overflow-hidden", className)}
       style={{
         minHeight: "min-content",
         gridTemplateColumns: "minmax(0, 1fr) auto",
-        gridTemplateRows: wide ? "auto minmax(44px, 1fr) auto auto" : "auto auto minmax(44px, 1fr)",
+        gridTemplateRows: wide ? "auto minmax(44px, 1fr) auto auto auto" : "auto auto minmax(44px, 1fr)",
         gridTemplateAreas: wide
-          ? '"title title" "list list" "search search" "tools tools"'
+          ? '"title title" "list list" "search search" "tools tools" "display display"'
           : '"title tools" "search search" "list list"',
       }}>
       {header}
       <ScrollArea scrollbarSize="thin" className="min-h-0" style={{ gridArea: "list" }} contentClassName="pb-1.5">
         {children}
       </ScrollArea>
+      {wide && displayControls && <div style={{ gridArea: "display" }} className="px-2.5 pb-1">{displayControls}</div>}
     </section>
   );
 }

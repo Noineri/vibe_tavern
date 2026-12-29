@@ -1,4 +1,7 @@
 {
+  "sidebar_character_view": "Вид персонажей",
+  "sidebar_view_list": "Список",
+  "sidebar_view_tiles": "Плитки",
   "sidebar_resize_label": "Изменить ширину боковой панели",
   "resize_pane_label": "Изменить ширину панели",
   "sidebar_expand_unavailable": "Расширьте окно, чтобы открыть боковую панель",

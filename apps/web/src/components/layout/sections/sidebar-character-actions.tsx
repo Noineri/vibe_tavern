@@ -5,7 +5,7 @@ import type { CharacterControllerActions } from "../../../hooks/use-character-co
 import type { ConfirmDestroyDialog } from "../../../stores/character-store.js";
 import type { TFn } from "./section-types.js";
 
-export function SidebarCharacterActions({ t, characterId, characterName, character, setConfirmDestroy, menuOpen, setCharMenuId, onCloseOtherMenus }: {
+export function SidebarCharacterActions({ t, characterId, characterName, character, setConfirmDestroy, menuOpen, setCharMenuId, onCloseOtherMenus, tile = false }: {
   t: TFn;
   characterId: string;
   characterName: string;
@@ -14,6 +14,7 @@ export function SidebarCharacterActions({ t, characterId, characterName, charact
   menuOpen: boolean;
   setCharMenuId: (id: string | null) => void;
   onCloseOtherMenus?: () => void;
+  tile?: boolean;
 }) {
   return (
     <DropdownMenu.Root
@@ -24,11 +25,11 @@ export function SidebarCharacterActions({ t, characterId, characterName, charact
         else setCharMenuId(null);
       }}
     >
-      <div className="absolute right-1 top-1/2 flex -translate-y-1/2 gap-0.5 rounded pl-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+      <div className={tile ? "pointer-events-auto absolute bottom-1.5 right-1.5 z-20 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" : "absolute right-1 top-1/2 flex -translate-y-1/2 gap-0.5 rounded pl-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"}>
         <CustomTooltip content={t("sidebar_character_actions")}>
           <DropdownMenu.Trigger asChild>
             <button type="button"
-              className="flex h-[22px] w-[22px] scale-90 items-center justify-center rounded text-t3 transition-colors duration-100 hover:text-t1 data-[state=open]:text-t1"
+              className={tile ? "flex h-8 w-8 items-center justify-center rounded-md bg-black/55 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 text-white backdrop-blur-sm hover:bg-accent hover:text-on-accent" : "flex h-[22px] w-[22px] scale-90 items-center justify-center rounded text-t3 transition-colors duration-100 hover:text-t1 data-[state=open]:text-t1"}
               aria-label={t("sidebar_character_actions")}
               onClick={(event) => event.stopPropagation()}
             >

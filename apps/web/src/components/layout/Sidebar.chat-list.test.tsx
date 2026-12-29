@@ -238,7 +238,7 @@ describe("Sidebar — chats section without an active chat", () => {
 			useChatRunActivityStore.getState().setRunning("chat-a2", true);
 			useChatRunActivityStore.getState().setRunning("chat-b1", true);
 		});
-		const characterRows = view.getByText("Bram").parentElement!;
+		const characterRows = view.getByText("Bram").closest(".group")!;
 		const characterBadge = within(characterRows).getByRole("status");
 		expect(characterBadge.getAttribute("aria-label")).toBe("chat_writing_badge");
 		expect(characterBadge.parentElement?.classList.contains("h-8")).toBe(true);
@@ -391,7 +391,7 @@ it("keeps an open character action menu when the section changes width", async (
 	try {
 		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={300} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
 		const characterSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_characters"))!;
-		const ariaRow = within(characterSection).getByText("Aria").parentElement!;
+		const ariaRow = within(characterSection).getByText("Aria").closest(".group")!;
 		const trigger = within(ariaRow).getByRole("button", { name: "sidebar_character_actions" });
 		await act(async () => { fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }); });
 		expect(trigger.getAttribute("data-state")).toBe("open");
@@ -411,8 +411,8 @@ it("updates wide character summaries from mode-scoped live chats and selects a c
 	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
 	const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
 	const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
-	const originalWidth = useSidebarDisplayStore.getState().preferredWidth;
-	useSidebarDisplayStore.setState({ preferredWidth: 430 });
+	const originalPreferences = useSidebarDisplayStore.getState();
+	useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "list" });
 	try {
 		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
 		const ariaRow = view.getByText("Aria").parentElement!;
@@ -426,7 +426,7 @@ it("updates wide character summaries from mode-scoped live chats and selects a c
 		expect(useChatStore.getState().selectedCharacterId).toBe(CORA);
 		view.unmount();
 	} finally {
-		useSidebarDisplayStore.setState({ preferredWidth: originalWidth });
+		useSidebarDisplayStore.setState(originalPreferences, true);
 	}
 });
 
@@ -434,7 +434,7 @@ it("targets the character whose menu opened for export, duplicate and delete", a
 	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
 	for (const label of ["sidebar_export", "duplicate", "delete"]) {
 		const view = render(<Sidebar />);
-		const row = view.getByText("Bram").parentElement!;
+		const row = view.getByText("Bram").closest(".group")!;
 		const trigger = within(row).getByRole("button", { name: "sidebar_character_actions" });
 		await act(async () => fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }));
 		await act(async () => fireEvent.click(within(document.body).getByRole("menuitem", { name: label })));
@@ -448,4 +448,75 @@ it("targets the character whose menu opened for export, duplicate and delete", a
 	expect(CHARACTER_STUB.handleDeleteCharacter).toHaveBeenCalledWith(BRAM);
 	expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
 	act(() => useCharacterStore.getState().setConfirmDestroy(null));
+});
+
+it("switches wide character views without changing their identities or selection", async () => {
+	seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+	const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+	const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+	const original = useSidebarDisplayStore.getState();
+	useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "tiles" });
+	try {
+		const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+		const section = [...view.container.querySelectorAll("section")].find((item) => item.textContent?.includes("sidebar_characters"))!;
+		expect(within(section).getByRole("radio", { name: "sidebar_view_tiles" }).getAttribute("aria-checked")).toBe("true");
+		expect(section.querySelector('[data-character-select="char-aria"]')?.getAttribute("aria-pressed")).toBe("true");
+		expect(within(section).getAllByText(/^(Aria|Bram|Cora)$/).map((item) => item.textContent)).toEqual(["Bram", "Aria", "Cora"]);
+		fireEvent.click(within(section).getByRole("radio", { name: "sidebar_view_list" }));
+		expect(section.querySelector('[data-character-select="char-aria"]')?.getAttribute("aria-pressed")).toBe("true");
+		expect(within(section).getAllByText(/^(Aria|Bram|Cora)$/).map((item) => item.textContent)).toEqual(["Bram", "Aria", "Cora"]);
+		expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+		view.unmount();
+	} finally {
+		useSidebarDisplayStore.setState(original, true);
+	}
+});
+
+
+it("retains character focus and the saved view across width and collapse changes", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { createSidebarDisplayStore, useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "tiles" });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    const tile = view.container.querySelector<HTMLElement>('[data-character-select="char-aria"]')!;
+    tile.focus();
+    await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: 300 }); });
+    expect(document.activeElement?.getAttribute("data-character-select")).toBe(ARIA);
+    expect(document.activeElement).not.toBe(tile);
+    await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: 430 }); });
+    expect(document.activeElement?.getAttribute("data-character-select")).toBe(ARIA);
+    const section = [...view.container.querySelectorAll("section")].find((item) => item.textContent?.includes("sidebar_characters"))!;
+    fireEvent.click(within(section).getByRole("radio", { name: "sidebar_view_list" }));
+    expect(createSidebarDisplayStore().getState().wideView).toBe("list");
+    await act(async () => { useNavigationStore.setState({ sidebarCollapsed: true }); });
+    await act(async () => { useNavigationStore.setState({ sidebarCollapsed: false }); });
+    expect(within(view.container).getByRole("radio", { name: "sidebar_view_list" }).getAttribute("aria-checked")).toBe("true");
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
+});
+
+
+it("opens a tile action without selecting the character", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "tiles" });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    const card = view.container.querySelector('[data-character-id="char-bram"]')!;
+    const trigger = within(card as HTMLElement).getByRole("button", { name: "sidebar_character_actions" });
+    await act(async () => fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false }));
+    await act(async () => fireEvent.click(within(document.body).getByRole("menuitem", { name: "sidebar_export" })));
+    expect(CHARACTER_STUB.handleExportCharacter).toHaveBeenCalledWith(BRAM);
+    expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
 });

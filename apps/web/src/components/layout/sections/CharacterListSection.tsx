@@ -13,6 +13,10 @@
  * identically. A future `useCharacterSectionState` hook could consolidate it;
  * for now the JSX extraction is the priority (it removes ~115 lines × 2).
  */
+import { useLayoutEffect, useRef } from "react";
+import { SegmentedControl } from "../../shared/SegmentedControl.js";
+import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
+import { SidebarCharacterTiles } from "./sidebar-character-tiles.js";
 import { initials } from "../app-shell-helpers.js";
 import { formatRelativeTime, tabAvatarSrc } from "../sidebar-utils.js";
 import type { SidebarCharacter } from "../hooks/use-sidebar-characters.js";
@@ -74,6 +78,20 @@ export function CharacterListSection({
   onCloseOtherMenus?: () => void;
   framedWide?: boolean;
 }) {
+  const wideView = useSidebarDisplayStore((state) => state.wideView);
+  const setWideView = useSidebarDisplayStore((state) => state.setWideView);
+  const renderer = framedWide && wideView === "tiles" ? "tiles" : "list";
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const focusedCharacterId = useRef<string | null>(null);
+  const previousRenderer = useRef(renderer);
+  useLayoutEffect(() => {
+    if (previousRenderer.current !== renderer && focusedCharacterId.current && document.activeElement === document.body) {
+      const target = Array.from(sectionRef.current?.querySelectorAll<HTMLElement>("[data-character-select]") ?? [])
+        .find((element) => element.dataset.characterSelect === focusedCharacterId.current);
+      target?.focus();
+    }
+    previousRenderer.current = renderer;
+  }, [renderer]);
   const header = (
       <ListSectionHeader
         framedWide={framedWide}
@@ -103,6 +121,10 @@ export function CharacterListSection({
         <div className="px-[14px] py-5 text-center text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">
           {t("search_no_results")}
         </div>
+      ) : renderer === "tiles" ? (
+        <SidebarCharacterTiles tabs={visibleCharacterTabs} isActive={isCharacterTabActive} onSelect={onSelectCharacter}
+          t={t} character={character} setConfirmDestroy={setConfirmDestroy} charMenuId={charMenuId}
+          setCharMenuId={setCharMenuId} onCloseOtherMenus={onCloseOtherMenus} />
       ) : (
         visibleCharacterTabs.map((tab) => {
           const isActive = isCharacterTabActive(tab);
@@ -110,13 +132,16 @@ export function CharacterListSection({
           return (
             <div
               key={tab.id}
+              data-character-id={tab.id}
               className={cn(
-                'group relative mx-1 flex cursor-pointer items-center gap-[9px] rounded px-2.5 py-1.5 text-[calc(var(--ui-fs)-1px)] transition-colors duration-100',
+                'group relative mx-1 rounded text-[calc(var(--ui-fs)-1px)] transition-colors duration-100',
                 isActive ? 'bg-accent-dim text-accent-t hover:bg-accent-dim hover:text-accent-t' : 'text-t2 hover:bg-s2 hover:text-t1'
               )}
               style={{ zIndex: menuOpen ? 100 : 1 }}
-              onClick={() => onSelectCharacter(tab)}
             >
+              <button type="button" data-character-select={tab.id} aria-pressed={isActive}
+                onClick={() => onSelectCharacter(tab)}
+                className="flex w-full cursor-pointer items-center gap-[9px] rounded px-2.5 py-1.5 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
               <span className="relative h-8 w-8 shrink-0">
                 <span className={cn(
                   'flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full font-ui text-[calc(var(--ui-fs)-2px)] not-italic avatar-fallback initials crop-framing',
@@ -136,6 +161,7 @@ export function CharacterListSection({
                 <span className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap">{tab.name}</span>
               )}
 
+              </button>
               <SidebarCharacterActions
                 t={t}
                 characterId={tab.id}
@@ -152,7 +178,12 @@ export function CharacterListSection({
       )}</>
   );
   if (framedWide !== undefined) {
-    return <SidebarSectionFrame wide={framedWide} className="flex-[2_1_0%] border-b border-border" header={header}>{rows}</SidebarSectionFrame>;
+    return <SidebarSectionFrame wide={framedWide} className="flex-[2_1_0%] border-b border-border" header={header}
+      displayControls={<SegmentedControl compact wrap ariaLabel={t("sidebar_character_view")} value={wideView}
+        options={[{ value: "list", label: t("sidebar_view_list") }, { value: "tiles", label: t("sidebar_view_tiles") }]} onChange={setWideView} />}>
+      <div ref={sectionRef} onFocusCapture={(event) => { focusedCharacterId.current = (event.target as HTMLElement).closest<HTMLElement>("[data-character-id]")?.dataset.characterId ?? null; }}
+        onBlurCapture={(event) => { if (event.relatedTarget) focusedCharacterId.current = null; }}>{rows}</div>
+    </SidebarSectionFrame>;
   }
   return <ScrollArea render={<section />} scrollbarSize="thin" className="max-h-[50%] border-b border-border" contentClassName="pb-1.5">{header}{rows}</ScrollArea>;
 }

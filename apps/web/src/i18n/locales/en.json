@@ -1,4 +1,7 @@
 {
+  "sidebar_character_view": "Character view",
+  "sidebar_view_list": "List",
+  "sidebar_view_tiles": "Tiles",
   "sidebar_resize_label": "Resize sidebar",
   "resize_pane_label": "Resize pane",
   "sidebar_expand_unavailable": "Expand the window to open the sidebar",
