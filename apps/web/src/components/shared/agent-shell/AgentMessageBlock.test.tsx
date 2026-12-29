@@ -1026,14 +1026,18 @@ describe("ExperienceCopilotMessageBlock — sent attachments (CA-4f)", () => {
     try {
       for (const isMobile of [false, true]) {
         mobileOverride = isMobile;
+        const user = userEvent.setup();
         const view = renderWithActions(<AgentMessageBlock messageMarkup="plain" message={userMsg({ attachments: [textFile] })} />);
         const trigger = view.getByRole("button", { name: "attachment_file_actions" });
         if (isMobile) {
-          fireEvent.click(trigger);
-          fireEvent.click(await view.findByText("attachment_view_file"));
+          await user.pointer([{ keys: "[TouchA>]", target: trigger }, { keys: "[/TouchA]" }]);
+          await user.pointer([{ keys: "[TouchA>]", target: await view.findByText("attachment_view_file") }, { keys: "[/TouchA]" }]);
         } else {
-          await userEvent.setup().click(trigger);
-          await userEvent.setup().click(await view.findByRole("menuitem", { name: "attachment_view_file" }));
+          trigger.focus();
+          await user.keyboard("{Enter}");
+          const menuItem = await view.findByRole("menuitem", { name: "attachment_view_file" });
+          menuItem.focus();
+          await user.keyboard("{Enter}");
         }
         await waitFor(() => expect(view.getByTestId("sent-file-summary-scroll").textContent).toBe("# Elara\n\nFROZEN-PROFILE-BODY"));
         fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
@@ -1206,6 +1210,8 @@ describe("AgentMessageBlock — confirmed prompt attachments", () => {
   for (const mobile of [false, true]) {
     it(`renders authored preset structure, raw tab, and exact copy on ${mobile ? "mobile" : "desktop"}`, async () => {
       mobileOverride = mobile;
+      const userEvent = (await import("@testing-library/user-event")).default;
+      const user = userEvent.setup();
       const origSecure = Object.getOwnPropertyDescriptor(window, "isSecureContext");
       const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
       const writeText = mock(async (_value: string) => {});
@@ -1218,7 +1224,13 @@ describe("AgentMessageBlock — confirmed prompt attachments", () => {
         });
         const view = render(<AgentMessageBlock messageMarkup="plain" message={message} />);
         expect(view.getByText("Stored name")).toBeDefined();
-        fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
+        const trigger = view.getByRole("button", { name: /prompt_attachment_view/ });
+        if (mobile) {
+          await user.pointer([{ keys: "[TouchA>]", target: trigger }, { keys: "[/TouchA]" }]);
+        } else {
+          trigger.focus();
+          await user.keyboard("{Enter}");
+        }
 
         await waitFor(() => expect(view.getByTestId("prompt-attachment-structured-scroll")).toBeDefined());
         const dialogText = view.getByTestId("prompt-attachment-structured-scroll").textContent ?? "";

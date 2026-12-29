@@ -7,7 +7,8 @@ import { resolveAgentProfileToolLabel } from "./agent-tool-labels.js";
 
 /** Filter JSON payloads, truncated envelopes, and JSON primitives out of card titles. */
 function isSerializedToolResult(trimmed: string): boolean {
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true;
+  if (trimmed.startsWith("{")) return true;
+  if (/^\[\s*(?:\{|\[|"|-?\d|true|false|null|\])/.test(trimmed)) return true;
   if (trimmed === "null" || trimmed === "undefined" || trimmed === "true" || trimmed === "false") return true;
   if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return true;
   if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {

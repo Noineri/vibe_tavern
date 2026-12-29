@@ -402,6 +402,28 @@ describe("AgentActivityCard — page translation (follow-up 2026-10-24)", () => 
 
 // ─── Step 6: Localized tool labels, filtering, and states (EN / RU) ───────
 describe("AgentActivityCard — localized tool names and fallbacks (Step 6)", () => {
+  it("preserves a parsed proposal summary while hiding raw structured results", () => {
+    const view = render(
+      <div>
+        <AgentActivityCard kind="experience" activity={activity({
+          toolName: "write_buffer", summary: "[NPC] Alice speaks", target: "rules", proposed: "New rules",
+        })} />
+        <AgentActivityCard kind="experience" activity={activity({
+          toolName: "write_buffer", summary: '[{"target":"rules","proposed":"secret"}]', target: "rules", proposed: "New rules",
+        })} />
+        <AgentActivityCard kind="experience" activity={activity({
+          toolName: "write_buffer", summary: '[{"target":"rules"', target: "rules", proposed: "New rules",
+        })} />
+        <AgentActivityCard kind="experience" activity={activity({
+          toolName: "write_buffer", summary: "write_buffer", target: "rules", proposed: "New rules",
+        })} />
+      </div>,
+    );
+    expect(view.getAllByTestId("copilot-activity-title").map((element) => element.textContent)).toEqual([
+      "[NPC] Alice speaks", "agent_rules", "agent_rules", "agent_rules",
+    ]);
+  });
+
   it("localizes sidechat, Director, read_skill_file, and unknown tools in English and Russian", async () => {
     const { i18next } = await import("../../../i18n/i18n.js");
     const cases: Array<{ locale: "en" | "ru"; expected: Record<string, string> }> = [

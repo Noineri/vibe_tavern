@@ -193,6 +193,7 @@ async function runTurn(
 		content?: string;
 		attachments?: Attachment[];
 		characterAttachments?: { characterId: string }[];
+		promptAttachments?: { presetId: string }[];
 		regenerate?: boolean;
 	},
 	signal?: AbortSignal,
@@ -204,6 +205,7 @@ async function runTurn(
 		...(input.content !== undefined ? { content: input.content } : {}),
 		...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
 		...(input.characterAttachments !== undefined ? { characterAttachments: input.characterAttachments } : {}),
+		...(input.promptAttachments !== undefined ? { promptAttachments: input.promptAttachments } : {}),
 		...(input.regenerate !== undefined ? { regenerate: input.regenerate } : {}),
 	};
 	for await (const event of streamSidechatTurn(request, deps, signal)) {
@@ -213,6 +215,46 @@ async function runTurn(
 }
 
 describe("sidechat character file snapshots (Step 5)", () => {
+	it("sends and reloads a character snapshot, ordinary file, and preset together once", async () => {
+		const { threadId } = await makeThread();
+		const character = await stores.characters.create({ name: "Mixed Character", description: "MIXED-CHARACTER-CONTENT" });
+		const preset = await stores.presets.create({ name: "Mixed Preset", systemPrompt: "MIXED-PRESET-CONTENT {{char}}" });
+		const uploadedFile = await assets.upload(new File(["MIXED-FILE-CONTENT"], "notes.md", { type: "text/markdown" }));
+		const file: Attachment = {
+			id: "mixed-file",
+			assetId: uploadedFile.assetId,
+			type: "file",
+			name: "notes.md",
+			mimeType: "text/markdown",
+			sizeBytes: "MIXED-FILE-CONTENT".length,
+			tokenCount: uploadedFile.tokenCount,
+		};
+
+		const events = await runTurn({
+			threadId,
+			content: "Compare these materials",
+			attachments: [file],
+			characterAttachments: [{ characterId: character.id }],
+			promptAttachments: [{ presetId: preset.id }],
+		});
+		expect(events.some((event) => event.event === "finish")).toBe(true);
+		const providerMessages = flattenMessages(capturedMessages);
+		for (const marker of ["MIXED-CHARACTER-CONTENT", "MIXED-FILE-CONTENT", "MIXED-PRESET-CONTENT"]) {
+			expect(occurrences(providerMessages, marker)).toBe(1);
+		}
+		expect(providerMessages).toContain("{{char}}");
+		expect(await stores.experienceCopilot.getContextLinks(threadId)).toEqual([]);
+
+		const reloaded = (await stores.experienceCopilot.listMessages(threadId)).map(toMessageWire);
+		const userRow = reloaded.find((row) => row.role === "user")!;
+		expect(userRow.attachments).toHaveLength(2);
+		expect(userRow.attachments!.find((attachment) => attachment.assetId === file.assetId)).toEqual(file);
+		const characterFile = userRow.attachments!.find((attachment) => attachment.name === "Mixed Character.md")!;
+		expect((await assets.loadBuffer(characterFile.assetId))!.toString("utf8")).toContain("MIXED-CHARACTER-CONTENT");
+		expect(userRow.promptAttachments).toHaveLength(1);
+		expect(userRow.promptAttachments![0]!.promptText).toContain("MIXED-PRESET-CONTENT {{char}}");
+	});
+
 	it("sanitizes snapshot filenames and accepts character-only wire requests", () => {
 		expect(characterSnapshotFileName("Elara")).toBe("Elara.md");
 		expect(characterSnapshotFileName("../../etc/passwd")).toBe("etc-passwd.md");
