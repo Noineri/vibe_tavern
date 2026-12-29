@@ -126,18 +126,22 @@ export function useChatEvents(activeChatId: string | null): void {
             preserveAttemptIds.add(buffered.attemptId);
           }
         }
-        const gapChatIds = useChatNotifications.getState().reconcileSnapshot(
+        useChatNotifications.getState().reconcileSnapshot(
           chatIds,
           summaries,
           preserveAttemptIds,
         );
+        // A panel can recover a run independently before this watch is installed.
+        // Its start and terminal may both be absent from the notification store,
+        // so every acknowledgement is also a quiet truth-refresh opportunity.
+        // Publish before replay so a newer buffered transition wins over the reads.
+        for (const chatId of chatIds) {
+          publishChatSummaryEvent({ chatId, kind: "summary.gap" });
+        }
         for (const buffered of bufferedSummaryEvents) {
           if (buffered.seq !== undefined && buffered.seq <= summaries.watermark) continue;
           if (!chatIds.includes(buffered.chatId)) continue;
           applyChatEvent(buffered, tRef.current);
-        }
-        for (const chatId of gapChatIds) {
-          publishChatSummaryEvent({ chatId, kind: "summary.gap" });
         }
         const previous = ackedChatsRef.current;
         const nextAcked = new Set(chatIds);

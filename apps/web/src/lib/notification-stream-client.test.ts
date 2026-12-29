@@ -18,12 +18,13 @@ afterAll(() => {
   revokedListeners.clear();
 });
 
-function makeClient(fetchImpl: typeof fetch) {
+function makeClient(fetchImpl: typeof fetch, scheduleRetry?: (callback: () => void, delay: number) => () => void) {
   return createNotificationStreamClient({
     createEventSource: (url) => new TestEventSource(url),
     getGateway: () => gateway,
     buildStreamUrl: (base) => `${base}/api/events`,
     fetchImpl,
+    scheduleRetry,
     isRevoked: () => revoked,
     subscribeRevoked: (listener) => {
       revokedListeners.add(listener);
@@ -104,6 +105,66 @@ describe("createNotificationStreamClient", () => {
     // Reconnect issues a new handle and automatically reapplies current desired watches.
     source.emit("ready", { v: 1, type: "ready", connectionId: "conn-2" });
     expect(sentBodies[2]).toEqual({ v: 1, connectionId: "conn-2", revision: 1, chatIds: ["chat-a", "chat-b"] });
+    off();
+  });
+
+  it("retries a transient watch failure without another UI update", async () => {
+    const sent: string[][] = [];
+    let acknowledged!: () => void;
+    const ack = new Promise<void>((resolve) => { acknowledged = resolve; });
+    const fetchMock = mock(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { connectionId: string; revision: number; chatIds: string[] };
+      sent.push(body.chatIds);
+      if (sent.length === 1) return new Response(null, { status: 503 });
+      return Response.json({ v: 1, ...body, summaries: { watermark: 5, active: [] } });
+    });
+    const client = makeClient(testFetch(fetchMock));
+    client.setChatWatches(Symbol(), ["chat"]);
+    const off = client.subscribe({ onWatchAcknowledged: acknowledged });
+    TestEventSource.instances[0]!.emit("ready", { v: 1, type: "ready", connectionId: "conn" });
+    await ack;
+    expect(sent).toEqual([["chat"], ["chat"]]);
+    expect(TestEventSource.instances).toHaveLength(1);
+    off();
+  });
+
+  it("backs off network failures and cancels obsolete retries on intent changes, reconnect and logout", async () => {
+    const timers: Array<{ callback: () => void; delay: number; cancelled: boolean }> = [];
+    const schedule = (callback: () => void, delay: number) => {
+      const timer = { callback, delay, cancelled: false };
+      timers.push(timer);
+      return () => { timer.cancelled = true; };
+    };
+    const sent: string[][] = [];
+    const fetchMock = mock(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body)) as { chatIds: string[] };
+      sent.push(body.chatIds);
+      throw new Error("offline");
+    });
+    const client = makeClient(testFetch(fetchMock), schedule);
+    const owner = Symbol();
+    client.setChatWatches(owner, ["a"]);
+    const off = client.subscribe({});
+    const source = TestEventSource.instances[0]!;
+    source.emit("ready", { v: 1, type: "ready", connectionId: "one" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(timers[0]?.delay).toBe(500);
+    timers[0]!.callback();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(timers[1]?.delay).toBe(1000);
+    client.setChatWatches(owner, ["b"]);
+    expect(timers[1]?.cancelled).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sent).toEqual([["a"], ["a"], ["b"]]);
+    expect(timers[2]?.delay).toBe(500);
+    source.emit("ready", { v: 1, type: "ready", connectionId: "two" });
+    expect(timers[2]?.cancelled).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sent[3]).toEqual(["b"]);
+    revoked = true;
+    for (const listener of revokedListeners) listener(true);
+    expect(timers[3]?.cancelled).toBe(true);
+    expect(source.closed).toBe(true);
     off();
   });
 

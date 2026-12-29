@@ -225,7 +225,9 @@ export function useSummaryTab({
     onLoaded: (rows, preferredId, options) => {
       setSummaries(rows);
       if (options?.preserveDraft && dirty) return;
-      const selected = rows.find((row) => row.id === preferredId) ?? rows[0];
+      const selected = rows.find((row) => row.id === preferredId)
+        ?? (options?.preserveDraft ? rows.find((row) => row.id === activeSummaryId) : undefined)
+        ?? rows[0];
       if (selected) selectSummary(selected); else startNewSummary();
     },
     onGenerated: (generated) => {

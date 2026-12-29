@@ -80,6 +80,9 @@ let postResponse: ReturnType<typeof parkedResponse>;
 let stateResponse: ReturnType<typeof parkedResponse> | null;
 let listResponse: ReturnType<typeof parkedResponse> | null;
 let stopStatus: number;
+let watchResponse: ReturnType<typeof parkedResponse> | null;
+let watchFailures: number;
+let watchActive: object[];
 let postSignal: AbortSignal | null | undefined;
 async function network(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = input instanceof Request ? input.url : String(input);
@@ -88,12 +91,14 @@ async function network(input: RequestInfo | URL, init?: RequestInit): Promise<Re
   requests.push(`${method} ${path}`);
   if (path === "/api/events/watches" && method === "PUT") {
     const body = JSON.parse(String(init?.body)) as { connectionId: string; revision: number; chatIds: string[] };
+    if (watchResponse) return watchResponse.promise;
+    if (watchFailures > 0) { watchFailures--; return new Response(null, { status: 503 }); }
     return Response.json({
       v: 1,
       connectionId: body.connectionId,
       revision: body.revision,
       chatIds: body.chatIds,
-      summaries: { watermark: 5, active: [] },
+      summaries: { watermark: 5, active: watchActive },
     });
   }
   if (path === "/api/chats/chat/queue" && method === "GET") {
@@ -136,6 +141,9 @@ beforeEach(() => {
   stateResponse = null;
   listResponse = null;
   stopStatus = 200;
+  watchResponse = null;
+  watchFailures = 0;
+  watchActive = [];
   globalThis.fetch = Object.assign(network, { preconnect: originalFetch.preconnect });
   globalThis.EventSource = NetworkEvents;
 });
@@ -398,6 +406,78 @@ test("a disconnected POST recovers the still-running job rather than pretending 
   expect(errorToast).toHaveBeenCalledWith("Connection lost");
   expect(view.getByRole("button", { name: "summary_stop_btn" })).toBeTruthy();
   expect(requests.filter((request) => request === "GET /api/chats/chat/summaries/generate")).toHaveLength(2);
+  view.unmount();
+});
+
+test("a watch acknowledgement heals a recovered run that finished before subscription", async () => {
+  const watch = parkedResponse();
+  watchResponse = watch;
+  running = { from: 1, to: 3, label: "Remote", startedAt: 123 };
+  const view = render(<Harness />);
+  await act(async () => { source().emit("ready", { v: 1, type: "ready", connectionId: "conn-late" }); });
+  await waitFor(() => expect(view.getByRole("button", { name: "summary_stop_btn" })).toBeTruthy());
+  const textarea = view.getByPlaceholderText("summary_placeholder_short") as HTMLTextAreaElement;
+  await act(async () => { fireEvent.change(textarea, { target: { value: "unsaved user edit" } }); });
+  running = null;
+  rows.chat = [summary(), summary("missed")];
+  watchResponse = null;
+  await act(async () => {
+    watch.resolve(Response.json({ v: 1, connectionId: "conn-late", revision: 1, chatIds: ["chat"], summaries: { watermark: 5, active: [] } }));
+  });
+  await waitFor(() => expect(view.queryByRole("button", { name: "summary_stop_btn" })).toBeNull());
+  expect(requests.filter((request) => request === "GET /api/chats/chat/summaries").length).toBeGreaterThan(1);
+  expect(textarea.value).toBe("unsaved user edit");
+  expect(successToast).not.toHaveBeenCalled();
+  expect(NetworkEvents.instances).toHaveLength(1);
+  view.unmount();
+});
+
+test("an acknowledgement recovery cannot clear a newer local start before its POST settles", async () => {
+  const watch = parkedResponse();
+  watchResponse = watch;
+  const view = await loaded();
+  await act(async () => { source().emit("ready", { v: 1, type: "ready", connectionId: "conn-start" }); });
+  await act(async () => { fireEvent.click(view.getByRole("button", { name: "summary_generate_range" })); });
+  watchResponse = null;
+  await act(async () => {
+    watch.resolve(Response.json({ v: 1, connectionId: "conn-start", revision: 1, chatIds: ["chat"], summaries: { watermark: 5, active: [] } }));
+  });
+  expect(view.getByRole("button", { name: "summary_stop_btn" })).toBeTruthy();
+  view.unmount();
+});
+
+test("a failed watch retries after a missed completion and quietly heals the open panel", async () => {
+  watchFailures = 1;
+  running = { from: 1, to: 3, label: "Remote", startedAt: 123 };
+  const view = render(<Harness />);
+  await act(async () => { source().emit("ready", { v: 1, type: "ready", connectionId: "conn-retry" }); });
+  await waitFor(() => expect(view.getByRole("button", { name: "summary_stop_btn" })).toBeTruthy());
+  running = null;
+  rows.chat = [summary(), summary("missed")];
+  await waitFor(() => expect(view.queryByRole("button", { name: "summary_stop_btn" })).toBeNull());
+  expect(requests.filter((request) => request === "PUT /api/events/watches")).toHaveLength(2);
+  expect(requests.filter((request) => request === "GET /api/chats/chat/summaries").length).toBeGreaterThan(1);
+  expect(successToast).not.toHaveBeenCalled();
+  expect(NetworkEvents.instances).toHaveLength(1);
+  view.unmount();
+});
+
+test("a failed watch retries while the run is active and receives its later terminal", async () => {
+  watchFailures = 1;
+  running = { from: 1, to: 3, label: "Remote", startedAt: 123 };
+  watchActive = [{ chatId: "chat", attemptId: "attempt", source: "manual", startedAt: 123, from: 1, to: 3, label: "Remote" }];
+  const view = render(<Harness />);
+  await act(async () => { source().emit("ready", { v: 1, type: "ready", connectionId: "conn-active" }); });
+  await waitFor(() => expect(requests.filter((request) => request === "PUT /api/events/watches")).toHaveLength(2));
+  await waitFor(() => expect(useChatNotifications.getState().byChat.chat?.attempts.attempt).toBeTruthy());
+  expect(view.getByRole("button", { name: "summary_stop_btn" })).toBeTruthy();
+  running = null;
+  rows.chat = [summary(), summary("new")];
+  await act(async () => { emitChat("chat", "summary.generated", { source: "manual", attemptId: "attempt", seq: 6, summaryId: "new", label: "new" }); });
+  await waitFor(() => expect(view.getByRole("heading").textContent).toBe("new"));
+  expect(view.queryByRole("button", { name: "summary_stop_btn" })).toBeNull();
+  expect(successToast).not.toHaveBeenCalled();
+  expect(NetworkEvents.instances).toHaveLength(1);
   view.unmount();
 });
 

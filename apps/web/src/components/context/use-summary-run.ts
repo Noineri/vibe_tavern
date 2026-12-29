@@ -14,6 +14,7 @@ interface SummaryRunView {
   listRevision: number;
   runRevision: number;
   generation?: symbol;
+  awaitingLifecycle?: boolean;
   lastCompletion?: string;
 }
 
@@ -58,7 +59,9 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
     const revision = ++target.runRevision;
     try {
       const running = await getManualSummaryRun(target.chatId);
-      if (target.runRevision === revision) patch(target, { generating: running !== null });
+      // A watch snapshot can predate a local POST that has not reached the
+      // server yet; a null read must not undo that newer start.
+      if (target.runRevision === revision) patch(target, { generating: running !== null || !!target.awaitingLifecycle });
     } catch (error) {
       if (current(target) && target.runRevision === revision) report(error, "summarization_failed");
     } finally {
@@ -79,6 +82,7 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
         return;
       }
       if ("source" in event && event.source === "manual") {
+        target.awaitingLifecycle = false;
         ++target.runRevision;
         patch(target, { generating: event.kind === "summary.started", checking: false });
       }
@@ -100,6 +104,7 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
     if (!target || target.scope !== scope || !isOpen) return;
     const generation = Symbol();
     target.generation = generation;
+    target.awaitingLifecycle = true;
     target.lastCompletion = undefined;
     ++target.runRevision;
     patch(target, { generating: true, checking: false });
@@ -117,6 +122,7 @@ export function useSummaryRun({ isOpen, chatId, branchId, onLoaded, onGenerated 
       if (!(error instanceof RpcError && error.status === 499)) report(error, "summarization_failed");
     } finally {
       if (current(target) && target.generation === generation) {
+        target.awaitingLifecycle = false;
         // Reconcile even a disconnected/409 POST: its server job may still be running.
         await recover(target);
       }

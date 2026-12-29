@@ -84,6 +84,7 @@ export interface NotificationStreamClientDeps {
   readonly fetchImpl?: typeof apiFetch;
   readonly isRevoked?: () => boolean;
   readonly subscribeRevoked?: (listener: (revoked: boolean) => void) => () => void;
+  readonly scheduleRetry?: (callback: () => void, delay: number) => () => void;
 }
 
 const STREAM_EVENT_TYPES = [
@@ -110,6 +111,9 @@ interface ActiveSession {
   watchRevision: number;
   watchInFlight: boolean;
   watchAbort: AbortController | null;
+  watchRetry: (() => void) | null;
+  retryCount: number;
+  epoch: number;
   afterReconnect: boolean;
   lastSentKey: string | null;
   bufferedSummaryEvents: NotificationSummaryEvent[];
@@ -124,6 +128,10 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
   const getGateway = deps.getGateway ?? getGatewayBaseUrl;
   const buildStreamUrl = deps.buildStreamUrl ?? ((gateway: string) => appendTokenQuery(`${gateway}/api/events`));
   const fetchImpl = deps.fetchImpl ?? apiFetch;
+  const scheduleRetry = deps.scheduleRetry ?? ((callback, delay) => {
+    const timer = setTimeout(callback, delay);
+    return () => clearTimeout(timer);
+  });
   const isRevoked = deps.isRevoked ?? (() => useSessionStore.getState().revoked);
   const subscribeRevoked = deps.subscribeRevoked ?? ((listener) =>
     useSessionStore.subscribe((state, previous) => {
@@ -152,10 +160,16 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
     return [...unique].sort();
   };
 
+  const clearRetry = (session: ActiveSession) => {
+    session.watchRetry?.();
+    session.watchRetry = null;
+  };
+
   const closeSession = () => {
     const closing = activeSession;
     if (!closing) return;
     activeSession = null;
+    clearRetry(closing);
     closing.watchAbort?.abort();
     closing.watchAbort = null;
     closing.bufferedSummaryEvents = [];
@@ -170,12 +184,24 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
     const key = chatIds.join("\0");
     if (!force && key === session.lastSentKey) return;
 
+    clearRetry(session);
     const wasInFlight = session.watchInFlight;
     session.watchAbort?.abort();
     const controller = new AbortController();
     session.watchAbort = controller;
     const revision = ++session.watchRevision;
     const afterReconnect = session.afterReconnect;
+    const epoch = session.epoch;
+    const current = () => activeSession === session && !isRevoked() && revision === session.watchRevision && epoch === session.epoch;
+    const retry = () => {
+      if (!current()) return;
+      session.lastSentKey = null;
+      const delay = Math.min(30_000, 500 * 2 ** Math.min(session.retryCount++, 6));
+      session.watchRetry = scheduleRetry(() => {
+        session.watchRetry = null;
+        if (current()) void sendWatchUpdate(session, true);
+      }, delay);
+    };
     session.watchInFlight = true;
     session.lastSentKey = key;
     if (!wasInFlight) session.bufferedSummaryEvents = [];
@@ -192,15 +218,16 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
         }),
         signal: controller.signal,
       });
-      if (activeSession !== session || isRevoked() || revision !== session.watchRevision) return;
+      if (!current()) return;
       if (!response.ok) {
-        // Allow retry on next reconnect/update without blocking navigation.
-        if (response.status !== 409) session.lastSentKey = null;
+        if (response.status === 408 || response.status === 429 || response.status >= 500) retry();
+        else if (response.status !== 409) session.lastSentKey = null;
         return;
       }
       const parsed = notificationWatchResponseSchema.safeParse(await response.json());
-      if (!parsed.success) return;
-      if (activeSession !== session || isRevoked() || revision !== session.watchRevision) return;
+      if (!parsed.success || parsed.data.connectionId !== session.connectionId || parsed.data.revision !== revision) { retry(); return; }
+      if (!current()) return;
+      session.retryCount = 0;
       const buffered = session.bufferedSummaryEvents;
       session.bufferedSummaryEvents = [];
       session.watchInFlight = false;
@@ -213,11 +240,9 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
         });
       }
     } catch {
-      if (activeSession === session && revision === session.watchRevision && !controller.signal.aborted) {
-        session.lastSentKey = null;
-      }
+      if (!controller.signal.aborted) retry();
     } finally {
-      if (activeSession === session && revision === session.watchRevision) {
+      if (current()) {
         session.watchInFlight = false;
         session.watchAbort = null;
       }
@@ -239,6 +264,9 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
     if (activeSession !== session || isRevoked()) return;
     switch (event.type) {
       case "ready":
+        clearRetry(session);
+        session.retryCount = 0;
+        session.epoch++;
         session.connectionId = event.connectionId;
         session.watchRevision = 0;
         session.lastSentKey = null;
@@ -302,6 +330,9 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
       watchRevision: 0,
       watchInFlight: false,
       watchAbort: null,
+      watchRetry: null,
+      retryCount: 0,
+      epoch: 0,
       afterReconnect: false,
       lastSentKey: null,
       bufferedSummaryEvents: [],
@@ -314,6 +345,9 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
     };
     const onError = () => {
       if (activeSession !== session || isRevoked()) return;
+      clearRetry(session);
+      session.retryCount = 0;
+      session.epoch++;
       session.connectionId = null;
       session.watchAbort?.abort();
       session.watchAbort = null;
@@ -370,12 +404,17 @@ export function createNotificationStreamClient(deps: NotificationStreamClientDep
       };
     },
     setChatWatches(owner: symbol, chatIds: readonly string[]): void {
+      const previous = computeDesiredChatIds().join("\0");
       if (chatIds.length === 0) watchesByOwner.delete(owner);
       else watchesByOwner.set(owner, [...new Set(chatIds)]);
+      if (previous === computeDesiredChatIds().join("\0")) return;
+      if (activeSession) { clearRetry(activeSession); activeSession.retryCount = 0; }
       scheduleWatchFlush();
     },
     clearChatWatches(owner: symbol): void {
-      if (!watchesByOwner.delete(owner)) return;
+      const previous = computeDesiredChatIds().join("\0");
+      if (!watchesByOwner.delete(owner) || previous === computeDesiredChatIds().join("\0")) return;
+      if (activeSession) { clearRetry(activeSession); activeSession.retryCount = 0; }
       scheduleWatchFlush();
     },
     getState: () => state,
