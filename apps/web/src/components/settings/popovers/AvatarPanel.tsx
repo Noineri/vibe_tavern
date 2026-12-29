@@ -7,6 +7,8 @@ import { CustomTooltip } from '../../shared/Tooltip.js';
 import { useIsMobile } from '../../../hooks/use-mobile.js';
 import {
   useImageZoomPan,
+  useMediaAnchorBounds,
+  type MediaAnchorBounds,
   clamp,
   MIN_ZOOM,
   TOPBAR_HEIGHT,
@@ -19,9 +21,9 @@ interface AvatarPanelProps {
   onClose: () => void;
 }
 
-function getFitZoom(naturalWidth: number, naturalHeight: number): number {
-  const maxVisualWidth = Math.min(380, Math.max(260, window.innerWidth - getSidebarWidth() - 56));
-  const maxVisualHeight = Math.min(560, Math.max(260, window.innerHeight - TOPBAR_HEIGHT - 44));
+function getFitZoom(naturalWidth: number, naturalHeight: number, bounds: MediaAnchorBounds | null): number {
+  const maxVisualWidth = Math.min(380, Math.max(260, (bounds ? bounds.right - bounds.left : window.innerWidth - getSidebarWidth()) - 56));
+  const maxVisualHeight = Math.min(560, Math.max(260, (bounds ? bounds.bottom - bounds.top : window.innerHeight - TOPBAR_HEIGHT) - 44));
   return Math.min(1, maxVisualWidth / naturalWidth, maxVisualHeight / naturalHeight);
 }
 
@@ -48,6 +50,7 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
   const wheelRef = useRef<HTMLDivElement>(null);
   const dragStart = useRef({ x: 0, y: 0 });
   const frameRef = useRef<HTMLDivElement>(null);
+  const bounds = useMediaAnchorBounds(frameRef);
   const zoomRef = useRef(1);
   const targetZoomRef = useRef(1);
   const fitZoomRef = useRef(1);
@@ -99,12 +102,16 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
   const recomputeAttached = useCallback(() => {
     const size = naturalSizeRef.current;
     if (size) {
-      const fitZoom = getFitZoom(size.width, size.height);
+      const fitZoom = getFitZoom(size.width, size.height, bounds);
       fitZoomRef.current = fitZoom;
       setZoomInstant(fitZoom);
     }
-    setPos(clampFramePos(getAttachedPosition()));
-  }, [clampFramePos, setZoomInstant]);
+    setPos(clampFramePos(bounds ? { x: bounds.left + 22, y: bounds.top + 16 } : getAttachedPosition()));
+  }, [bounds, clampFramePos, setZoomInstant]);
+
+  useEffect(() => {
+    if (attachedRef.current) recomputeAttached();
+  }, [recomputeAttached]);
 
   useKeyDown("Escape", onClose);
 

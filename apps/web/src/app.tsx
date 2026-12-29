@@ -4,7 +4,6 @@ import { useT } from "./i18n/context.js";
 import { retryRecovery, type RecoveryRestoreRefusalFacts } from "./api/recovery-api.js";
 import { runDataDirectoryRecoveryAction } from "./api/data-directory-recovery-api.js";
 import { AppShell } from "./components/layout/AppShell.js";
-import { FloatingGalleryViewers } from "./components/build/editors/FloatingGalleryViewers.js";
 import { RecoveryRestoreDialog } from "./components/layout/RecoveryRestoreDialog.js";
 import { RecoveryStartAnywayDialog } from "./components/layout/RecoveryStartAnywayDialog.js";
 import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
@@ -147,10 +146,6 @@ export function App() {
   return (
     <TooltipProvider delayDuration={200}>
       <AppShell />
-      {/* One host for every floating gallery viewer (chat menu + Build
-          grid open into the shared store) — mounted here so open windows
-          survive mode and character switches; the user closes each one. */}
-      <FloatingGalleryViewers />
     </TooltipProvider>
   );
 }

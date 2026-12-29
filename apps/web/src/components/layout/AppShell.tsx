@@ -37,6 +37,7 @@ import { CoauthorProviderModal } from "../modals/CoauthorProviderModal.js";
 import { SetupWizard } from "../layout/SetupWizard.js";
 import { LavaBackground, useLavaBackgroundActive } from "./LavaBackground.js";
 import { RpSidebarLayout } from "./rp-sidebar-layout.js";
+import { FloatingGalleryViewers } from "../build/editors/FloatingGalleryViewers.js";
 import { useUserThemesStore } from "../../stores/user-themes-store.js";
 import { ShellDestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";
 import { TweaksPanel } from "../settings/popovers/TweaksPanel.js";
@@ -360,6 +361,8 @@ export function AppShell() {
         onClose={() => setTweaksOpen(false)}
       />}
       {avatarOpen && avatarSrc && <AvatarPanel src={avatarSrc} onClose={() => setAvatarOpen(false)} />}
+      {/* Keep the shared gallery host mounted across mode and character switches. */}
+      <FloatingGalleryViewers />
 
       <ContextMemoryModal
         isOpen={isContextMemoryOpen} onClose={() => setContextMemoryOpen(false)}
