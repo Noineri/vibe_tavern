@@ -38,6 +38,7 @@ const EMPTY: AgentToolActivity[] = [];
 const EMPTY_FEED: AgentFeedEntry[] = [];
 const EMPTY_ATTACHMENTS: readonly Attachment[] = [];
 const EMPTY_PENDING_PROMPT_PRESETS: readonly { presetId: string; displayName: string }[] = [];
+const EMPTY_PENDING_CHARACTER_FILES: readonly { characterId: string; fileName: string }[] = [];
 const EMPTY_MESSAGES: ExperienceCopilotMessageWire[] = [];
 const EMPTY_HIDDEN_IDS: ReadonlySet<string> = new Set();
 // Virtuoso requires a positive inverse index. This is coordinate headroom,
@@ -73,6 +74,7 @@ export interface AgentMessageListProps {
   pendingUserContent: string;
   pendingUserAttachments?: readonly Attachment[];
   pendingUserPromptPresets?: readonly { presetId: string; displayName: string }[];
+  pendingUserCharacterFiles?: readonly { characterId: string; fileName: string }[];
   isSending?: boolean;
   isRegenerating?: boolean;
   hiddenRegeneratedIds?: readonly string[] | null;
@@ -97,6 +99,7 @@ export function AgentMessageList({
   kind, threadId, messages: legacyMessages = EMPTY_MESSAGES, pageWindows, renderEventSummary, searchNavigation,
   pendingUserContent, pendingUserAttachments = EMPTY_ATTACHMENTS,
   pendingUserPromptPresets = EMPTY_PENDING_PROMPT_PRESETS,
+  pendingUserCharacterFiles = EMPTY_PENDING_CHARACTER_FILES,
   isSending = false, isRegenerating = false, hiddenRegeneratedIds = null,
   onAnswer, pendingAskAnswer = null, pendingPermissionAnswer = null,
   turnRow, onEditLast, onEditAssistant, turnFailure = null, onRetryTurn,
@@ -170,7 +173,8 @@ export function AgentMessageList({
   const hasPendingUserContent =
     pendingUserContent.trim().length > 0
     || pendingUserAttachments.length > 0
-    || pendingUserPromptPresets.length > 0;
+    || pendingUserPromptPresets.length > 0
+    || pendingUserCharacterFiles.length > 0;
   const hasLiveReasoning = liveReasoning.trim().length > 0;
   const liveTurnHasVisibleText = useMemo(() => {
     if (hasPendingUserContent) return false;
@@ -344,6 +348,7 @@ export function AgentMessageList({
     let node: ReactNode;
     if (unit.kind === "pending-user") node = <AgentMessageBlock messageMarkup={messageMarkup}
       pendingPromptPresets={pendingUserPromptPresets}
+      pendingCharacterFiles={pendingUserCharacterFiles}
       message={syntheticAgentMessage({
         id: PENDING_USER_MESSAGE_ID, threadId, role: "user", content: pendingUserContent,
         ...(pendingUserAttachments.length ? { attachments: pendingUserAttachments } : {}),
@@ -369,7 +374,7 @@ export function AgentMessageList({
       }
     } else return null;
     return <div className="px-4 pt-3">{node}</div>;
-  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, pendingUserPromptPresets, hostTitle,
+  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, pendingUserPromptPresets, pendingUserCharacterFiles, hostTitle,
     hasLiveReasoning, liveReasoning, fallbackReasoning.open, fallbackReasoning.toggle, liveText, turnFailure,
     visibleMessages, isSending, onRetryTurn, activityById, liveToolActivities, kind, anchorCtx, feedById]);
 

@@ -302,6 +302,7 @@ registerAgentHost({
   // SC-0g: the sidechat's profile choice is chat-owned (the modal's "use
   // here" writes the (chat, kind) row, "use by default" the kind default).
   profileAssignment: { target: "chat" },
+  characterAttachmentMode: "file",
   // Chat-only host: no editor pane (absent = the shell's chat pane, the
   // mini-app assistant's chat pane) and no buffers to edit.
   bufferSpecs: [],

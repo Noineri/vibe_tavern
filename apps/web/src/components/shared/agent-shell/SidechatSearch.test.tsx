@@ -223,7 +223,7 @@ function message(n: number): ExperienceCopilotMessageWire {
     toolCallId: null, reasoning: null, reasoningDurationMs: null, createdAt: date };
 }
 function controller(): AgentController {
-  return { isSending: false, pendingUserContent: "", pendingUserAttachments: [], pendingUserPromptPresetIds: [], pendingAskAnswer: null,
+  return { isSending: false, pendingUserContent: "", pendingUserAttachments: [], pendingUserPromptPresetIds: [], pendingUserCharacterIds: [], pendingAskAnswer: null,
     pendingPermissionAnswer: null, handleSend: mock(async () => {}), handleAnswer: mock(async () => {}),
     handleCancel: () => {}, handleRegenerate: mock(async () => {}), handleDeleteTurn: mock(async () => {}),
     handleEditAssistant: mock(async () => false), handleEditLast: mock(async () => {}), isRegenerating: false,

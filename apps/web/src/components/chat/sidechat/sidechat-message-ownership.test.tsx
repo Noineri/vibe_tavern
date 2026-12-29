@@ -126,6 +126,8 @@ interface RouterState {
 	streamBodies: Array<{ threadId: string; body: Record<string, unknown> }>;
 	streamResponder: ((threadId: string, body: Record<string, unknown>, signal?: AbortSignal | null) => Promise<Response>) | null;
 	feedRequests: Array<{ threadId: string; before: string | null }>;
+	contextLinkPatches: Array<{ threadId: string; links: ExperienceCopilotContextLink[] }>;
+	assetTexts: Record<string, string>;
 }
 
 const router: RouterState = {
@@ -138,6 +140,8 @@ const router: RouterState = {
 	streamBodies: [],
 	streamResponder: null,
 	feedRequests: [],
+	contextLinkPatches: [],
+	assetTexts: {},
 };
 
 function threadMessages(threadId: string): ExperienceCopilotMessageWire[] {
@@ -184,6 +188,11 @@ const baseShellRouter = shellRouter({
 		if (method === "POST" && path.endsWith("/api/assets/upload")) {
 			return jsonResponse({ assetId: "asset-note-1", url: "/api/assets/asset-note-1", tokenCount: 12 });
 		}
+		const assetMatch = /\/api\/assets\/([^/]+)$/.exec(path);
+		if (method === "GET" && assetMatch) {
+			const text = router.assetTexts[decodeURIComponent(assetMatch[1]!)];
+			return text !== undefined ? new Response(text, { status: 200, headers: { "Content-Type": "text/markdown" } }) : new Response("not found", { status: 404 });
+		}
 		const feedMatch = /\/api\/agent\/threads\/([^/]+)\/feed$/.exec(path);
 		if (method === "GET" && feedMatch) {
 			const threadId = feedMatch[1]!;
@@ -212,6 +221,7 @@ const baseShellRouter = shellRouter({
 		if (method === "PATCH" && linksMatch) {
 			const body = JSON.parse(String(init?.body ?? "{}")) as { links?: ExperienceCopilotContextLink[] };
 			router.contextLinksByThread[linksMatch[1]!] = body.links ?? [];
+			router.contextLinkPatches.push({ threadId: linksMatch[1]!, links: body.links ?? [] });
 			return jsonResponse(router.contextLinksByThread[linksMatch[1]!]);
 		}
 		const activateMatch = /\/api\/experience-copilot\/([^/]+)\/activate$/.exec(path);
@@ -405,6 +415,8 @@ beforeEach(() => {
 	router.streamBodies = [];
 	router.streamResponder = null;
 	router.feedRequests = [];
+	router.contextLinkPatches = [];
+	router.assetTexts = {};
 	fetchRouter.mockClear();
 });
 
@@ -434,7 +446,9 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		openMention(view.getByTestId, "@Alice");
 		await waitFor(() => expect(mentionOptions()).toHaveLength(1));
 		fireEvent.keyDown(ta, { key: "Enter" });
-		await waitFor(() => expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy());
+		await waitFor(() => expect(view.getByTestId("agent-attached-row").textContent).toContain("Alice.md"));
+		expect(view.queryByTestId("copilot-context-pill-character-ch1")).toBeNull();
+		expect(router.contextLinksByThread["thread-a"]).toEqual([{ targetType: "prompt_preset", targetId: "pp1" }]);
 
 		await attachFile("notes.md", "LOCAL-NOTE");
 		await waitFor(() => expect(view.getByTestId("agent-attached-row").textContent).toContain("notes.md"));
@@ -444,28 +458,30 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		await waitFor(() => expect(router.streamBodies).toHaveLength(1));
 		await sse.handle.started;
 
-		// Outgoing body carries promptAttachments + normal file attachments, NOT character.
+		// Outgoing body carries promptAttachments + normal file attachments + characterAttachments.
 		const body = router.streamBodies[0]!.body;
 		expect(body.promptAttachments).toEqual([{ presetId: "pp1" }]);
 		expect((body.attachments as Attachment[]).map((a) => a.name)).toEqual(["notes.md"]);
+		expect(body.characterAttachments).toEqual([{ characterId: "ch1" }]);
 
-		// BEFORE user-message-saved: plain sidechat send (no quote drafts) clears
-		// the draft file chip immediately on Send, moves the submitted preset chip
-		// onto the pending user row (not duplicated in the composer), and keeps the
-		// character pin above the composer.
+		// BEFORE user-message-saved: plain sidechat send clears draft file chip,
+		// moves preset and character snapshot chips onto the pending user row.
 		expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull();
-		expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy();
+		expect(view.queryByTestId("copilot-context-pill-character-ch1")).toBeNull();
 		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("notes.md");
+		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("Alice.md");
 
-		// Pending row shows text + file chip + non-interactive pending preset chip.
+		// Pending row shows text + file chip + pending character snapshot + pending preset chip.
 		const pendingList = view.getByTestId("copilot-message-list");
 		expect(pendingList.textContent).toContain("Inspect all three.");
 		expect(pendingList.textContent).toContain("notes.md");
+		expect(pendingList.textContent).toContain("Alice.md");
 		expect(pendingList.textContent).toContain("Deep RP");
 		expect(pendingList.textContent).toContain("prompt_attachment_sending");
 		expect(view.queryByRole("button", { name: /prompt_attachment_view/ })).toBeNull();
 
-		// Emit user-message-saved (server saved row; preset link still unconsumed until finish).
+		// Emit user-message-saved: server saved row with notes.md + Alice.md; preset link stays unconsumed until finish.
+		router.assetTexts["asset-char-1"] = "# PERSONALITY\nALICE-SNAPSHOT-TEXT";
 		router.messagesByThread["thread-a"] = [
 			{
 				id: "u1",
@@ -477,7 +493,10 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 				reasoning: null,
 				reasoningDurationMs: null,
 				createdAt: "2026-01-01T00:00:00Z",
-				attachments: [fileFixture()],
+				attachments: [
+					fileFixture(),
+					fileFixture({ id: "att-char-1", assetId: "asset-char-1", name: "Alice.md", sizeBytes: 34, tokenCount: 9 }),
+				],
 				promptAttachments: [{ presetId: "pp1", displayName: "Deep RP", promptText: "<rp_prompt>RAW-SNAPSHOT</rp_prompt>" }],
 			},
 		];
@@ -485,29 +504,38 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 			sse.handle.enqueue('event: user-message-saved\ndata: {"messageId":"u1"}\n\n');
 		});
 
-		// AFTER user-message-saved (before finish): draft file stays cleared, preset
-		// stays on the pending row (no duplicate composer pill), character pill remains.
+		// AFTER user-message-saved (before finish): submitted character stays consumed,
+		// draft file stays cleared, preset stays on the pending row.
 		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("notes.md");
+		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("Alice.md");
 		expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull();
-		expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy();
 
-		// Finish turn: server consumes preset link, keeps character pin.
-		router.contextLinksByThread["thread-a"] = [{ targetType: "character", targetId: "ch1" }];
+		// Finish turn: server consumes preset link; no permanent character link exists.
+		router.contextLinksByThread["thread-a"] = [];
 		await act(async () => {
 			sse.handle.enqueue('event: finish\ndata: {"finishReason":"stop"}\n\n');
 			sse.handle.close();
 		});
 
 		await waitFor(() => expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp1")).toBeNull());
-		expect(view.getByTestId("copilot-context-pill-character-ch1")).toBeTruthy();
+		expect(router.contextLinksByThread["thread-a"]).toEqual([]);
 		await waitFor(() => expect(view.getByTestId("copilot-message-list").textContent).toContain("Deep RP"));
 		const confirmedList = view.getByTestId("copilot-message-list");
 		expect(confirmedList.textContent).toContain("notes.md");
+		expect(confirmedList.textContent).toContain("Alice.md");
 
-		// Prompt viewer shows raw fallback for malformed snapshot; unsummarized file renders chip.
+		// Prompt viewer shows raw fallback for malformed snapshot; sent character file opens full content.
 		fireEvent.click(view.getByRole("button", { name: /prompt_attachment_view/ }));
 		await waitFor(() => expect(view.getByTestId("prompt-attachment-raw-scroll").textContent).toBe("<rp_prompt>RAW-SNAPSHOT</rp_prompt>"));
 		expect(view.getByText("prompt_attachment_fallback_notice")).toBeTruthy();
+		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+		await waitFor(() => expect(view.queryByTestId("prompt-attachment-raw-scroll")).toBeNull());
+
+		const userEvent = (await import("@testing-library/user-event")).default;
+		const fileMenus = view.getAllByRole("button", { name: "attachment_file_actions" });
+		await userEvent.setup().click(fileMenus[1]!);
+		await userEvent.setup().click(await view.findByRole("menuitem", { name: "attachment_view_file" }));
+		await waitFor(() => expect(view.getByTestId("sent-file-summary-scroll").textContent).toBe("# PERSONALITY\nALICE-SNAPSHOT-TEXT"));
 	});
 
 	it("pins missing targets, duplicate names, session switch, paged history, and reload", async () => {
@@ -762,5 +790,89 @@ describe("sidechat UI message ownership baseline (Step 1)", () => {
 		await waitFor(() => expect(view.queryByTestId("copilot-context-pill-prompt_preset-pp-missing")).toBeNull());
 		expect(view.queryByRole("button", { name: /prompt_attachment_view/ })).toBeNull();
 		expect(view.getByTestId("copilot-message-list").textContent).not.toContain("pp-missing");
+	});
+
+	it("preserves unsent and pre-save-failed @character picks, consumes saved ones before Stop/Retry, and supports character-only sends", async () => {
+		useSnapshotStore.setState({
+			allCharacters: [
+				characterSummary("ch1", "Alice"),
+				characterSummary("ch2", "Bob"),
+			],
+		});
+		let sse!: ReturnType<typeof createDeferredSse>;
+		router.streamResponder = async (_tid, _body, signal) => {
+			sse = createDeferredSse(signal);
+			activeSse = sse;
+			return sse.response;
+		};
+
+		const view = render(withIsolatedI18n(<AgentShell kind={SIDECHAT_AGENT_KIND} owner={CHAT_OWNER} isMobile={false} />));
+		await flushSessionLoad();
+
+		// 1. Character-only send (no text) enables Send and never PATCHes contextLinks.
+		const ta = openMention(view.getByTestId, "@Alice");
+		await waitFor(() => expect(mentionOptions()).toHaveLength(1));
+		fireEvent.keyDown(ta, { key: "Enter" });
+		await waitFor(() => expect(view.getByTestId("agent-attached-row").textContent).toContain("Alice.md"));
+		expect(router.contextLinkPatches).toEqual([]);
+		expect((view.getByTestId("copilot-send-btn") as HTMLButtonElement).disabled).toBe(false);
+
+		// Pre-save Stop preserves Alice.md in the composer for retry.
+		fireEvent.click(view.getByTestId("copilot-send-btn"));
+		await waitFor(() => expect(router.streamBodies).toHaveLength(1));
+		expect(router.streamBodies[0]!.body.content).toBeUndefined();
+		expect(router.streamBodies[0]!.body.characterAttachments).toEqual([{ characterId: "ch1" }]);
+		await sse.handle.started;
+		fireEvent.click(view.getByTestId("copilot-cancel-btn"));
+		await waitFor(() => expect(view.getByTestId("copilot-send-btn")).toBeTruthy());
+		await waitFor(() => expect(view.getByTestId("agent-attached-row").textContent).toContain("Alice.md"));
+
+		// 2. Resend Alice.md, pick Bob.md while Alice is streaming, emit user-message-saved + error:
+		// Alice is consumed (no duplicate in composer on Retry), Bob stays untouched in composer.
+		fireEvent.click(view.getByTestId("copilot-send-btn"));
+		await waitFor(() => expect(router.streamBodies).toHaveLength(2));
+		await sse.handle.started;
+		openMention(view.getByTestId, "@Bob");
+		await waitFor(() => expect(mentionOptions()).toHaveLength(1));
+		fireEvent.keyDown(ta, { key: "Enter" });
+		await waitFor(() => expect(view.getByTestId("agent-attached-row").textContent).toContain("Bob.md"));
+
+		router.messagesByThread["thread-a"] = [
+			{
+				id: "u-char-saved",
+				threadId: "thread-a",
+				role: "user",
+				content: "",
+				toolCallsJson: null,
+				toolCallId: null,
+				reasoning: null,
+				reasoningDurationMs: null,
+				createdAt: "2026-01-01T00:00:00Z",
+				attachments: [fileFixture({ id: "att-alice", assetId: "asset-alice", name: "Alice.md" })],
+			},
+		];
+		await act(async () => {
+			sse.handle.enqueue('event: user-message-saved\ndata: {"messageId":"u-char-saved"}\n\n');
+			sse.handle.enqueue('event: error\ndata: {"message":"boom","category":"server_error"}\n\n');
+			sse.handle.close();
+		});
+
+		await waitFor(() => expect(view.getByTestId("copilot-error-card-retry")).toBeTruthy());
+		expect(view.getByTestId("agent-attached-row").textContent).not.toContain("Alice.md");
+		expect(view.getByTestId("agent-attached-row").textContent).toContain("Bob.md");
+		expect(view.getByTestId("copilot-message-list").textContent).toContain("Alice.md");
+		expect(router.contextLinkPatches).toEqual([]);
+
+		// Retry uses regenerate without duplicating the saved user row or Alice.md.
+		router.streamResponder = async () =>
+			new Response('event: finish\ndata: {"finishReason":"stop"}\n\n', {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		fireEvent.click(view.getByTestId("copilot-error-card-retry"));
+		await waitFor(() => expect(router.streamBodies).toHaveLength(3));
+		expect(router.streamBodies[2]!.body.regenerate).toBe(true);
+		expect(router.streamBodies[2]!.body.characterAttachments).toBeUndefined();
+		expect(router.messagesByThread["thread-a"]).toHaveLength(1);
+		expect(view.getByTestId("agent-attached-row").textContent).toContain("Bob.md");
 	});
 });

@@ -40,6 +40,7 @@ import {
   streamSidechatTurn,
   type SidechatStreamDeps,
 } from "../../domain/sidechat/sidechat-stream.js";
+import type { SidechatTextAttachmentUploader } from "../../domain/sidechat/sidechat-character-attachments.js";
 import { createSessionTrackerDelegate } from "../../runtime/session/session-runtime-tracker-delegate.js";
 import { createTrackerDelegate } from "../../domain/coauthor/tracker/tracker-delegate.js";
 import type { AgentTurnDeleteTurn } from "../../domain/agent/agent-regenerate.js";
@@ -176,6 +177,8 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     /** CA-4g1 test seam — the describe call the attachment actions' regenerate
      *  routes through (production runs vision-gate's real `describeAttachments`). */
     private readonly attachmentDescribeExecutor?: AttachmentDescribeExecutor,
+    /** Step 5: uploads sidechat `@` character snapshots into the shared asset store. */
+    private readonly uploadTextAttachment?: SidechatTextAttachmentUploader,
   ) {
     super(
       stores.experienceCopilot,
@@ -434,6 +437,9 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
         experienceCopilot: this.stores.experienceCopilot,
       },
       ...this.providerDeps,
+      getCharacterById: (id) => this.stores.characters.getById(id),
+      ...(this.uploadTextAttachment !== undefined ? { uploadTextAttachment: this.uploadTextAttachment } : {}),
+      ...(this.attachmentAssetCleanup !== undefined ? { cleanupAsset: this.attachmentAssetCleanup } : {}),
       resolveProfileForChat: (thread) =>
         this.profileResolver.resolveForChat(thread.chatId, thread.agentKind),
       ...(contextItemsResolver !== undefined ? { resolveContextItems: contextItemsResolver } : {}),

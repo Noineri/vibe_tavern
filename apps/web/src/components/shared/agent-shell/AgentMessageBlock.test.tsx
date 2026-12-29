@@ -5,6 +5,7 @@
  * covered by the message-list test; this file isolates the role-dispatch.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import type { ReactNode } from "react";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installAgentMessageMarkdownSeam } from "../../../../test/agent-message-markdown-seam.js";
@@ -1016,6 +1017,41 @@ describe("ExperienceCopilotMessageBlock — sent attachments (CA-4f)", () => {
     expect(view.getByText("notes.md")).toBeDefined();
     // The menu trigger mounts (desktop — the mobile override is false here).
     expect(view.getByRole("button", { name: "attachment_file_actions" })).toBeDefined();
+  });
+
+  it("opens full file contents from the agent file menu on desktop and mobile, and surfaces read failures", async () => {
+    const userEvent = (await import("@testing-library/user-event")).default;
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = testFetch(async () => new Response("# Elara\n\nFROZEN-PROFILE-BODY", { status: 200 }));
+    try {
+      for (const isMobile of [false, true]) {
+        mobileOverride = isMobile;
+        const view = renderWithActions(<AgentMessageBlock messageMarkup="plain" message={userMsg({ attachments: [textFile] })} />);
+        const trigger = view.getByRole("button", { name: "attachment_file_actions" });
+        if (isMobile) {
+          fireEvent.click(trigger);
+          fireEvent.click(await view.findByText("attachment_view_file"));
+        } else {
+          await userEvent.setup().click(trigger);
+          await userEvent.setup().click(await view.findByRole("menuitem", { name: "attachment_view_file" }));
+        }
+        await waitFor(() => expect(view.getByTestId("sent-file-summary-scroll").textContent).toBe("# Elara\n\nFROZEN-PROFILE-BODY"));
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+        await waitFor(() => expect(view.queryByTestId("sent-file-summary-scroll")).toBeNull());
+        view.unmount();
+      }
+      mobileOverride = false;
+
+      globalThis.fetch = testFetch(async () => new Response("missing", { status: 404 }));
+      const failing = renderWithActions(<AgentMessageBlock messageMarkup="plain" message={userMsg({ attachments: [textFile] })} />);
+      await userEvent.setup().click(failing.getByRole("button", { name: "attachment_file_actions" }));
+      await userEvent.setup().click(await failing.findByRole("menuitem", { name: "attachment_view_file" }));
+      await waitFor(() => expect(failing.queryByTestId("sent-file-summary-scroll")).toBeNull());
+      expect(failing.getByRole("button", { name: "attachment_file_actions" }).hasAttribute("disabled")).toBe(false);
+    } finally {
+      mobileOverride = false;
+      globalThis.fetch = savedFetch;
+    }
   });
 
   it("an attachment-only user message renders (empty content no longer hides it)", () => {

@@ -22,6 +22,17 @@ function hasMessageId(value: unknown): value is { id: string } {
   return value !== null && typeof value === 'object' && 'id' in value && typeof value.id === 'string';
 }
 
+/** Combine client-supplied attachments with kind-resolved immutable file
+ *  attachments (for example, Sidechat character profile snapshots). */
+export function resolveAgentTurnAttachments(
+  requestAttachments: readonly Attachment[] | undefined,
+  kindAttachments: readonly Attachment[] | undefined,
+): Attachment[] {
+  const base = requestAttachments ?? [];
+  const extra = kindAttachments ?? [];
+  return extra.length > 0 ? [...base, ...extra] : [...base];
+}
+
 export async function prepareAgentModelMessages(messages: readonly AgentPromptMessage[], input: {
   profile: AttachmentMediaInput['profile'];
   model: string;

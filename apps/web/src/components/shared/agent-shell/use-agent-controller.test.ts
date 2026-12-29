@@ -626,6 +626,67 @@ describe("useExperienceCopilotController — attachments (CA-4e3)", () => {
     }
   });
 
+  test("pendingUserCharacterIds handles character-only sends and reconciles on user-message-saved or successful finish", async () => {
+    const onCharacterAttachmentsSaved = mock(() => {});
+    const savedFetch = globalThis.fetch;
+    const queue: Array<() => Promise<Response>> = [];
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = testFetch(async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      const next = queue.shift();
+      if (!next) throw new Error("Unexpected fetch");
+      return next();
+    });
+
+    try {
+      // 1. Saved event consumes character once even when the turn later ends cancelled.
+      queue.push(() => Promise.resolve(sseResponse([
+        'event: user-message-saved\ndata: {"messageId":"u1"}\n\n',
+        'event: finish\ndata: {"finishReason":"cancelled"}\n\n',
+      ])));
+      // 2. Cancelled finish without save keeps character unconsumed.
+      queue.push(() => Promise.resolve(sseResponse([
+        'event: finish\ndata: {"finishReason":"cancelled"}\n\n',
+      ])));
+      // 3. Successful finish without save consumes character once.
+      queue.push(() => Promise.resolve(sseResponse([
+        'event: finish\ndata: {"finishReason":"stop"}\n\n',
+      ])));
+
+      const { result } = renderHook(() =>
+        useAgentController({
+          transport: testTransport,
+          kind: "experience",
+          threadId: THREAD,
+          providerProfileId: PROVIDER,
+          onCharacterAttachmentsSaved,
+        }),
+      );
+
+      await act(async () => {
+        await result.current.handleSend("", { characterAttachments: [{ characterId: "char_1" }] });
+      });
+      expect(bodies[0]!.content).toBeUndefined();
+      expect(bodies[0]!.characterAttachments).toEqual([{ characterId: "char_1" }]);
+      expect(result.current.pendingUserCharacterIds).toEqual([]);
+      expect(onCharacterAttachmentsSaved).toHaveBeenCalledTimes(1);
+      expect(onCharacterAttachmentsSaved).toHaveBeenCalledWith(["char_1"]);
+
+      await act(async () => {
+        await result.current.handleSend("", { characterAttachments: [{ characterId: "char_2" }] });
+      });
+      expect(onCharacterAttachmentsSaved).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await result.current.handleSend("", { characterAttachments: [{ characterId: "char_2" }] });
+      });
+      expect(onCharacterAttachmentsSaved).toHaveBeenCalledTimes(2);
+      expect(onCharacterAttachmentsSaved).toHaveBeenLastCalledWith(["char_2"]);
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
   test("an answer never carries attachments even when the options hold them", async () => {
     answerCopilotAsk.mockResolvedValue({ finishReason: "stop" });
     const { result } = renderHook(() =>

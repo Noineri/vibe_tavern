@@ -290,6 +290,20 @@ export function textMimeForFileName(fileName: string): string | null {
   return dot < 0 ? null : textMimeForExtension(fileName.slice(dot + 1));
 }
 
+/** Build a safe, deterministic markdown filename for a character profile
+ *  snapshot so composer chips, pending rows, persisted attachments, and
+ *  uploaded asset metadata derive one name. */
+export function characterSnapshotFileName(name: string): string {
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/-+/g, "-")
+    .replace(/^[.\s-]+|[.\s-]+$/g, "")
+    .slice(0, 120)
+    .replace(/[.\s-]+$/g, "");
+  return `${cleaned || "character"}.md`;
+}
+
 /** Shared browser/server upload rule: OS text MIME guesses yield to a known
  *  text extension, but a reported media type always keeps its meaning. */
 export function resolveAttachmentUploadMime(reportedMime: string, fileName: string): string {

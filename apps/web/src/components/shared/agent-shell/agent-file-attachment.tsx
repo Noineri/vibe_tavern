@@ -16,9 +16,18 @@ import {
   setAgentAttachmentIncluded,
   summarizeAgentAttachment,
 } from "../../../api/agent-attachment-actions-api.js";
-import { FileAttachmentChip } from "../../chat/file-attachment-chip.js";
+import { readAssetText } from "../../../api/asset-api.js";
+import { useT } from "../../../i18n/context.js";
+import { FileAttachmentChip, FileAttachmentPresentation } from "../../chat/file-attachment-chip.js";
 import { SentFileAttachment } from "../../chat/sent-file-attachment.js";
 import { useAgentAttachmentActions } from "./agent-attachment-actions-context.js";
+
+/** Non-interactive chip for an in-flight character profile snapshot on the
+ *  optimistic user row before the persisted attachment arrives. */
+export function PendingFileAttachmentChip({ name }: { name: string }) {
+  const { t } = useT();
+  return <FileAttachmentPresentation name={name} status={t("prompt_attachment_sending")} />;
+}
 
 export function AgentFileAttachment({ attachment, messageId }: { attachment: Attachment; messageId: string }) {
   const ctx = useAgentAttachmentActions();
@@ -29,6 +38,7 @@ export function AgentFileAttachment({ attachment, messageId }: { attachment: Att
     ...(model !== undefined ? { model } : {}),
   };
   return <SentFileAttachment attachment={attachment} actions={{
+    loadText: (signal) => readAssetText(attachment.assetId, signal),
     summarize: (signal) => summarizeAgentAttachment(threadId, messageId, attachment.id, options, signal),
     clearSummary: () => clearAgentAttachmentSummary(threadId, messageId, attachment.id),
     setIncluded: async (included) => { await setAgentAttachmentIncluded(threadId, messageId, attachment.id, included); },

@@ -38,6 +38,7 @@ import { AgentComposerAttachedRow, AgentInputArea } from "./AgentInputArea.js";
 import { AgentMobileInputArea } from "./AgentMobileInputArea.js";
 import { AgentPendingStrip } from "./AgentPendingStrip.js";
 import type { AgentContextPillItem } from "./AgentContextPills.js";
+import type { AgentCharacterAttachmentsController } from "./use-agent-character-attachments.js";
 import { AgentAttachmentActionsContext } from "./agent-attachment-actions-context.js";
 
 /**
@@ -134,6 +135,7 @@ export interface AgentChatPaneProps {
   pinnedContext: AgentContextPillItem[];
   handlePinContext: (item: MentionAutocompleteItem) => void;
   handleUnpinContext: (targetType: string, targetId: string) => void;
+  characterAttachments?: AgentCharacterAttachmentsController;
   composerTopSlot?: ReactNode;
   /** AP-18: starter-prompt pick from the empty session — the shell turns the
    *  text into a composer prefill (never sent); the pane focuses the composer. */
@@ -196,6 +198,7 @@ export function AgentChatPane({
   pinnedContext,
   handlePinContext,
   handleUnpinContext,
+  characterAttachments,
   composerTopSlot: composerTopSlotOverride,
   onStarterPick,
   emptyPresentation,
@@ -290,6 +293,8 @@ export function AgentChatPane({
   // interactive rule reads the same source, so the answerable card and the
   // answering send can never disagree.
   const handleComposerSend = (content: string, attachments: Attachment[], dispatch?: AgentComposerDispatch) => {
+    if (ctrl.isSending) { dispatch?.refuse(); return; }
+    const characterBatch = characterAttachments?.beginSubmit() ?? null;
     sendWithOptions((options) => {
       // Preparation and host option building may synchronously publish an ask.
       // Reuse the pane's canonical selector immediately before dispatch.
@@ -301,13 +306,28 @@ export function AgentChatPane({
         messages, pendingAskAnswer: ctrl.pendingAskAnswer, isSending: ctrl.isSending,
       }) : null;
       if (liveAsk !== null) {
+        if (characterBatch !== null) characterAttachments?.releaseSubmit(characterBatch);
         // A normal quoted send may be refused, NEVER retargeted into an answer.
         if (dispatch !== undefined) { dispatch.refuse(); return; }
         void ctrl.handleAnswer(liveAsk.toolCallId, { text: content }, options);
       } else {
-        const sendOptions = attachments.length > 0 ? { ...options, attachments } : options;
-        if (dispatch !== undefined) void ctrl.handleSend(content, sendOptions, dispatch);
-        else void ctrl.handleSend(content, sendOptions);
+        const sendOptions = {
+          ...options,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(characterBatch !== null
+            ? { characterAttachments: characterBatch.items.map((item) => ({ characterId: item.characterId })) }
+            : {}),
+        };
+        const sendPromise = dispatch !== undefined
+          ? ctrl.handleSend(content, sendOptions, dispatch)
+          : ctrl.handleSend(content, sendOptions);
+        if (characterBatch !== null) {
+          void sendPromise.finally(() => {
+            characterAttachments?.releaseSubmit(characterBatch);
+          });
+        } else {
+          void sendPromise;
+        }
       }
     });
   };
@@ -326,6 +346,14 @@ export function AgentChatPane({
         displayName: catalog.find((item) => item.targetType === "prompt_preset" && item.id === presetId)?.label ?? presetId,
       })),
     [ctrl.pendingUserPromptPresetIds, catalog],
+  );
+  const pendingUserCharacterFiles = useMemo(
+    () =>
+      ctrl.pendingUserCharacterIds.map((characterId) => ({
+        characterId,
+        fileName: characterAttachments?.resolveFileName(characterId) ?? `${characterId}.md`,
+      })),
+    [ctrl.pendingUserCharacterIds, characterAttachments],
   );
   // Move in-flight submitted presets onto the pending user row instead of
   // showing the same chip in both the composer and the pending row; the link
@@ -449,6 +477,7 @@ export function AgentChatPane({
               pendingUserContent={ctrl.pendingUserContent}
               pendingUserAttachments={ctrl.pendingUserAttachments}
               pendingUserPromptPresets={pendingUserPromptPresets}
+              pendingUserCharacterFiles={pendingUserCharacterFiles}
               isSending={ctrl.isSending}
               // AP-29 follow-up 2: a regenerate in flight hides the replaced
               // turn (the server already deleted it) and streams the new turn
@@ -507,6 +536,8 @@ export function AgentChatPane({
               modelCaption={modelCaption}
               mentionCatalog={catalog}
               pinnedContext={composerPinnedContext}
+              pendingCharacterAttachments={characterAttachments?.pendingCharacters}
+              onRemovePendingCharacter={characterAttachments?.removeCharacter}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}
@@ -527,6 +558,8 @@ export function AgentChatPane({
               modelCaption={modelCaption}
               mentionCatalog={catalog}
               pinnedContext={composerPinnedContext}
+              pendingCharacterAttachments={characterAttachments?.pendingCharacters}
+              onRemovePendingCharacter={characterAttachments?.removeCharacter}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}

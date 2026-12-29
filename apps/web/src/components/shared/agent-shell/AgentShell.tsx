@@ -39,6 +39,7 @@ import { useAgentCallDirector } from "./use-agent-call-director.js";
 import { AgentShellTabButton } from "./AgentShellTabButton.js";
 import { AgentShellDesktopTwoPane } from "./desktop-two-pane.js";
 import { useAgentContextLinks } from "./use-agent-context-links.js";
+import { useAgentCharacterAttachments } from "./use-agent-character-attachments.js";
 
 /**
  * AgentShell (AGENT_SHELL_PLAN AS-6b2) — the GENERIC two-pane agent surface
@@ -248,6 +249,17 @@ function AgentShellSession({
 
   const { contextLinks, setContextLinks, pinnedContext, handlePinContext, handleUnpinContext, clearSubmittedPresets } =
     useAgentContextLinks(threadId, transport, catalog);
+  const characterAttachments = useAgentCharacterAttachments(ownerKey, threadId, catalog);
+  const handleSelectMention = useCallback(
+    (item: MentionAutocompleteItem) => {
+      if (host.characterAttachmentMode === "file" && item.targetType === "character") {
+        characterAttachments.addCharacter(item);
+        return;
+      }
+      handlePinContext(item);
+    },
+    [host.characterAttachmentMode, characterAttachments.addCharacter, handlePinContext],
+  );
 
   // ── Toolbar modal open state (AP-27: the gear opens the settings summary,
   //  the profile modal is its child now) ───────────────────────────────────
@@ -445,6 +457,7 @@ function AgentShellSession({
     model,
     onTurnSettled: handleTurnSettled,
     onPromptAttachmentsSent: clearSubmittedPresets,
+    onCharacterAttachmentsSaved: characterAttachments.consumeActiveSubmit,
     onMetrics: copilotContext.applyMetrics,
     applyPlanToolResult: agentPlan.applyToolResult, // PM-6: `plan` tool results → the plan cache
     threadTodo, // TAG-7 (restored PM-7): seeds the session-scoped todo panel state (mount/switch)
@@ -628,8 +641,9 @@ function AgentShellSession({
       modelCaption={ownModelCaption}
       catalog={catalog}
       pinnedContext={pinnedContext}
-      handlePinContext={handlePinContext}
+      handlePinContext={handleSelectMention}
       handleUnpinContext={handleUnpinContext}
+      characterAttachments={host.characterAttachmentMode === "file" ? characterAttachments : undefined}
       onStarterPick={handleStarterPick}
       emptyPresentation={emptyPresentation}
       starterKeysOverride={starterKeys}
