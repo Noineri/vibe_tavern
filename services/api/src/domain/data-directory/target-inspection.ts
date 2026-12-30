@@ -218,10 +218,10 @@ async function realIfExists(path: string): Promise<string> {
 
 /** The lstat-walk's answer over the target's spelled path: the existing
  *  chain (root-first), the deepest existing node's index, whether any
- *  existing component is a symbolic link, and the tail-below facts. `null`
- *  for the lstat that itself failed with an absence code (ENOENT, or
- *  ENOTDIR on POSIX — a path that runs through a plain file); `unreadable`
- *  for the lstat that failed any other way (an unreadable component). */
+ *  existing component is a symbolic link, and the tail-below facts. Each
+ *  lstat answers `null` for an absence code (ENOENT, or ENOTDIR on POSIX —
+ *  a path that runs through a plain file) and `unreadable` for EPERM, EACCES,
+ *  and EIO (a component that cannot be read); any other code propagates. */
 interface WalkedTarget {
 	readonly chain: readonly string[];
 	/** -1 when even the filesystem root of the path does not stat. */
