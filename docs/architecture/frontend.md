@@ -545,7 +545,8 @@ When space is tight, Sidechat yields first toward its minimum, then the sidebar 
 Manual collapse keeps the icon strip and flyouts, while RP build retains its editor navigation at the selected width.
 Co-Author keeps its separate sidebar and sizing.
 
-In RP play, compact width renders the familiar character list; wide width provides independent character and chat section controls and a List / Tiles choice with tile size and row density preferences.
+In RP play, character actions stay beside the section heading at compact and wide widths, with search and tags directly below.
+Wide width adds a List / Tiles choice and tile size and row density controls beneath the character list; chat section controls remain independent.
 Compact rendering does not replace the preferred wide view.
 The character library has its own search and filters, opens as a desktop dialog or a separate touch sheet, and selects a character only through an explicit pick.
 The touch Rail retains its character-to-chat drill-in.

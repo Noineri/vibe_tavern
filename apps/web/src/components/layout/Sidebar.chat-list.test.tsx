@@ -360,9 +360,14 @@ it("preserves the focused character search and scroll viewport across sidebar wi
 		const chatSection = [...view.container.querySelectorAll("section")].find((section) => section.textContent?.includes("sidebar_chats"))!;
 		const chatViewport = chatSection.querySelector<HTMLElement>("[data-scroll-viewport]")!;
 		chatViewport.scrollTop = 17;
+		const libraryButton = characterSection.querySelector<HTMLButtonElement>("[data-library-launcher]")!;
 		for (const width of [430, 300]) {
 			await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: width }); });
 			expect(characterSection.getAttribute("data-sidebar-wide")).toBe(width === 430 ? "true" : "false");
+			expect(characterSection.style.gridTemplateAreas).toContain('"title tools" "search search" "list list"');
+			expect(characterSection.querySelectorAll("[data-library-launcher]")).toHaveLength(1);
+			expect(characterSection.querySelector("[data-library-launcher]")).toBe(libraryButton);
+			expect(libraryButton.parentElement?.style.gridArea).toBe("tools");
 			expect(characterSection.querySelector("[data-scroll-viewport]")).toBe(viewport);
 			expect(viewport.scrollTop).toBe(42);
 			expect(chatSection.querySelector("[data-scroll-viewport]")).toBe(chatViewport);

@@ -8,17 +8,22 @@ interface SidebarSectionFrameProps {
   header: ReactNode;
   children: ReactNode;
   displayControls?: ReactNode;
+  toolsInHeader?: boolean;
 }
 
-export function SidebarSectionFrame({ wide, className, header, children, displayControls }: SidebarSectionFrameProps) {
+export function SidebarSectionFrame({ wide, className, header, children, displayControls, toolsInHeader = false }: SidebarSectionFrameProps) {
   return (
     <section data-sidebar-wide={wide} className={cn("grid min-h-0 overflow-hidden", className)}
       style={{
         minHeight: "min-content",
         gridTemplateColumns: "minmax(0, 1fr) auto",
-        gridTemplateRows: wide ? "auto minmax(44px, 1fr) auto auto auto" : "auto auto minmax(44px, 1fr)",
+        gridTemplateRows: wide
+          ? toolsInHeader ? "auto auto minmax(44px, 1fr) auto" : "auto minmax(44px, 1fr) auto auto auto"
+          : "auto auto minmax(44px, 1fr)",
         gridTemplateAreas: wide
-          ? '"title title" "list list" "search search" "tools tools" "display display"'
+          ? toolsInHeader
+            ? '"title tools" "search search" "list list" "display display"'
+            : '"title title" "list list" "search search" "tools tools" "display display"'
           : '"title tools" "search search" "list list"',
       }}>
       {header}

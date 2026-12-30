@@ -232,7 +232,7 @@ export function CharacterListSection({
       )}</>
   );
   if (framedWide !== undefined) {
-    return <SidebarSectionFrame wide={framedWide} className="flex-[2_1_0%] border-b border-border" header={header}
+    return <SidebarSectionFrame wide={framedWide} toolsInHeader className="flex-[2_1_0%] border-b border-border" header={header}
       displayControls={<div className="flex flex-wrap items-center gap-1"><SegmentedControl compact wrap ariaLabel={t("sidebar_character_view")} value={wideView}
         options={[{ value: "list", label: t("sidebar_view_list") }, { value: "tiles", label: t("sidebar_view_tiles") }]} onChange={setWideView} /><SidebarCharacterDisplayControls t={t} /></div>}>
       <div ref={sectionRef} onFocusCapture={(event) => { focusedCharacterId.current = (event.target as HTMLElement).closest<HTMLElement>("[data-character-id]")?.dataset.characterId ?? null; }}
