@@ -18,7 +18,7 @@
 // comparison data for a pure function (C:\… spellings and their folded
 // variants); no file is ever read or written at them.
 import { describe, expect, it } from "bun:test";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	decideTargetSafety,
 	isSanctionedAdjacentDataRoot,
@@ -72,7 +72,15 @@ describe("decideTargetSafety", () => {
 		const inside = decideTargetSafety(facts({ target: join(ACTIVE, "child") }));
 		expect(inside.safe).toBe(false);
 		if (!inside.safe) expect(inside.direction).toBe("target-inside-root");
-		const outside = decideTargetSafety(facts({ target: "C:\\library" }));
+		// The parent that CONTAINS the active root — the active root's own
+		// real ancestor under the RUNNING platform's resolve, because the
+		// pure table normalizes every input through resolve() and a Windows
+		// literal is an ancestor of nothing on POSIX. The nesting family
+		// answers before the application family (which fires only for a
+		// target at or inside the program directory) — on POSIX the derived
+		// parent even contains the program dir's spelling too, and nesting
+		// still wins.
+		const outside = decideTargetSafety(facts({ target: dirname(resolve(ACTIVE)) }));
 		expect(outside.safe).toBe(false);
 		if (!outside.safe) {
 			expect(outside.reason).toBe("nested");

@@ -219,8 +219,9 @@ async function realIfExists(path: string): Promise<string> {
 /** The lstat-walk's answer over the target's spelled path: the existing
  *  chain (root-first), the deepest existing node's index, whether any
  *  existing component is a symbolic link, and the tail-below facts. `null`
- *  for the lstat that itself failed without ENOENT (an unreadable
- *  component). */
+ *  for the lstat that itself failed with an absence code (ENOENT, or
+ *  ENOTDIR on POSIX — a path that runs through a plain file); `unreadable`
+ *  for the lstat that failed any other way (an unreadable component). */
 interface WalkedTarget {
 	readonly chain: readonly string[];
 	/** -1 when even the filesystem root of the path does not stat. */
@@ -245,6 +246,13 @@ async function walkTarget(resolved: string): Promise<WalkedTarget> {
 		const entryStat: Stats | null | "unreadable" = await lstat(chain[index]).catch(
 			(error: NodeJS.ErrnoException): Stats | null | "unreadable" => {
 				if (error.code === "ENOENT") return null;
+				// POSIX names a path component below a plain FILE ENOTDIR (the
+				// entry under it cannot exist — a file has no children);
+				// Windows answers the same walk ENOENT. Both mean the walk's
+				// tail is absent: the file ancestor stays the nearest existing
+				// node and the plain-file verdict answers from it, exactly as
+				// on Windows — never a raw throw.
+				if (error.code === "ENOTDIR") return null;
 				if (error.code === "EPERM" || error.code === "EACCES" || error.code === "EIO") return "unreadable";
 				throw error;
 			},

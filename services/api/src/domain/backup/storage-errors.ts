@@ -112,10 +112,13 @@ export type StatFreeBytes = (path: string) => Promise<number>;
  * surfaces later as the copy's own error; the probe's only job is the
  * volume's bytes. The walk uses the running platform's `dirname` (on
  * Windows the drive letter and UNC shares terminate it). Only a MISSING
- * path walks: every other refusal (a denied permission, an I/O error) is
- * the probe's answer and keeps the caller's "cannot answer" handling. A
- * blank path and a path whose every ancestor is missing (an unmounted
- * volume's root) stay refusals — there is no volume to ask.
+ * path walks: ENOENT, and POSIX's ENOTDIR for a path that runs through a
+ * plain file (Windows answers that same walk ENOENT — both mean "nothing
+ * answers here; ask the parent"); every other refusal (a denied
+ * permission, an I/O error) is the probe's answer and keeps the caller's
+ * "cannot answer" handling. A blank path and a path whose every ancestor
+ * is missing (an unmounted volume's root) stay refusals — there is no
+ * volume to ask.
  */
 export const statFreeBytes: StatFreeBytes = async (path) => {
 	if (path === "") throw new Error("the free-space probe needs a path to ask");
@@ -125,7 +128,12 @@ export const statFreeBytes: StatFreeBytes = async (path) => {
 			const stats = await statfs(candidate);
 			return Number(stats.bavail) * Number(stats.bsize);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException | null | undefined)?.code !== "ENOENT") throw error;
+			const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+			// ENOENT — the path is missing; ENOTDIR (POSIX) — the path runs
+			// through a plain file, so no volume answers for it either. Both
+			// walk up to the nearest existing ancestor (possibly the file
+			// itself); anything else is the probe's answer.
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
 		}
 		const parent = dirname(candidate);
 		if (parent === candidate) {
