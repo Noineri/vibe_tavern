@@ -25,6 +25,7 @@
  *
  * Runner: bun:test with scoped happy-dom.
  */
+import { dragPaneWidth } from "../../../test/drag-pane-width.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { CoauthorEditorPanel } from "./CoauthorEditorPanel.js";
@@ -104,22 +105,16 @@ describe("coauthor-editor-panel — drag line + breakpoint (SC-16c)", () => {
     expect(pane.style.width).toBe("460px");
 
     // Left-edge drag: moving the line left widens the editor.
-    fireEvent.mouseDown(strip, { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 550 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, 600, 550);
     expect(pane.style.width).toBe("510px");
     expect(localStorage.getItem(COAUTHOR_EDITOR_WIDTH_KEY)).toBe("510");
 
     // Clamp at half the window (1024 → 512).
-    fireEvent.mouseDown(strip, { button: 0, clientX: 550 });
-    fireEvent.mouseMove(window, { clientX: -5000 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, 550, -5000);
     expect(pane.style.width).toBe("512px");
 
     // Clamp at the 320 min.
-    fireEvent.mouseDown(strip, { button: 0, clientX: -5000 });
-    fireEvent.mouseMove(window, { clientX: 5500 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, -5000, 5500);
     expect(pane.style.width).toBe("320px");
 
     // Double-click resets to the 460 default through the clamp/write path.

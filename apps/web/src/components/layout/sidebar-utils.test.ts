@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { brandId, type ChatBranchId, type CharacterId } from "@vibe-tavern/domain";
-import { canDeleteActiveBranch, summarizeCharacterChats, summarizeChatsByCharacter } from "./sidebar-utils.js";
+import { formatRelativeTime, formatShortDate, canDeleteActiveBranch, summarizeCharacterChats, summarizeChatsByCharacter } from "./sidebar-utils.js";
 
 const ROOT = brandId<ChatBranchId>("br-root");
 const SIDE_A = brandId<ChatBranchId>("br-side-a");
@@ -94,4 +94,16 @@ describe("summarizeChatsByCharacter", () => {
 		expect(summaries.has(bram)).toBe(false);
 		expect(summarizeChatsByCharacter([]).size).toBe(0);
 	});
+});
+
+it("uses the chosen UI language for both recent messages and older branches", () => {
+	const recent = new Date(Date.now() - 120_000).toISOString();
+	const older = "2021-08-13T12:00:00Z";
+	for (const locale of ["en", "ru"]) {
+		const expected = new Intl.RelativeTimeFormat(locale, { style: "short", numeric: "auto" }).format(-2, "minute");
+		expect(formatRelativeTime(recent, locale)).toBe(expected);
+		const shortDate = new Date(older).toLocaleDateString(locale, { day: "numeric", month: "short" });
+		expect(formatShortDate(older, locale)).toBe(shortDate);
+		expect(formatRelativeTime(older, locale)).toBe(shortDate);
+	}
 });

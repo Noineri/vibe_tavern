@@ -32,6 +32,7 @@
  *
  * Runner: bun:test with scoped happy-dom.
  */
+import { dragPaneWidth } from "../../../../test/drag-pane-width.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { useState, type ReactNode } from "react";
 import { useDomEnv } from "../../../../test/dom-env.js";
@@ -258,23 +259,17 @@ describe("desktop-two-pane — width drag/clamp/reset (SC-16c)", () => {
     expect(pane.style.width).toBe("440px");
 
     // Right-edge drag: moving the line right widens the pane.
-    fireEvent.mouseDown(strip, { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 650 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, 600, 650);
     expect(pane.style.width).toBe("490px");
     expect(localStorage.getItem("vt.agent-assistant.width.script")).toBe("490");
 
     // Clamp at half the window (1024 → 512).
-    fireEvent.mouseDown(strip, { button: 0, clientX: 650 });
-    fireEvent.mouseMove(window, { clientX: 5000 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, 650, 5000);
     expect(pane.style.width).toBe("512px");
     expect(localStorage.getItem("vt.agent-assistant.width.script")).toBe("512");
 
     // Clamp at the 320 min.
-    fireEvent.mouseDown(strip, { button: 0, clientX: 5000 });
-    fireEvent.mouseMove(window, { clientX: -5000 });
-    fireEvent.mouseUp(window);
+    dragPaneWidth(fireEvent, strip, 5000, -5000);
     expect(pane.style.width).toBe("320px");
 
     // Double-click resets to the 440 default through the clamp/write path.

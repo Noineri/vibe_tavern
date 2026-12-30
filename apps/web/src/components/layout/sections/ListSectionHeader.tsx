@@ -73,7 +73,7 @@ export function ListSectionHeader({
   return (
     <div className={framedWide === undefined ? "sticky top-0 z-[110] glass-blur bg-surface" : "contents"}>
       <div className={framedWide === undefined ? "flex items-center pr-2.5" : "contents"}>
-        <div style={framedWide === undefined ? undefined : { gridArea: "title" }} className="flex-1 px-[13px] pt-1 pb-[5px] text-[calc(var(--ui-fs)-3px)] font-medium uppercase tracking-[0.08em] text-t3">{t(titleKey)}{framedWide && total !== undefined && <span className="ml-2">{total}</span>}</div>
+        <div style={framedWide === undefined ? undefined : { gridArea: "title" }} className="min-w-0 flex-1 [overflow-wrap:anywhere] px-[13px] pt-1 pb-[5px] text-[calc(var(--ui-fs)-3px)] font-medium uppercase tracking-[0.08em] text-t3">{t(titleKey)}{framedWide && total !== undefined && <span className="ml-2">{total}</span>}</div>
         <div style={framedWide === undefined ? undefined : { gridArea: "tools" }} className={framedWide === undefined ? "flex items-center" : "flex flex-wrap items-center justify-end px-2.5"}>
         <ListSortToggle mode={sortMode} onChange={onSortChange} />
         {onOpenLibrary && <CustomTooltip content={t("character_library")}>

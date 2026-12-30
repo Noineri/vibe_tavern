@@ -63,7 +63,7 @@ export function RichChatRow({
   character,
   setConfirmDestroy,
 }: RichChatRowProps) {
-  const { t } = useT();
+  const { t, locale } = useT();
   const [renaming, setRenaming] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [branchPopOpen, setBranchPopOpen] = useState(false);
@@ -247,7 +247,7 @@ export function RichChatRow({
                     <SidebarBranchRename branchId={branch.id} initialLabel={branch.label || ""} onRename={(label) => void chat.handleRenameBranch(branch.id, label)} />
                   </div>
                   <div className="overflow-hidden text-ellipsis whitespace-nowrap text-[calc(var(--ui-fs)-3px)] text-t3">
-                    {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt)}
+                    {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt, locale)}
                   </div>
                 </div>
               );

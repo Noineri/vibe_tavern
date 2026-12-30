@@ -42,10 +42,12 @@ export function SidebarCharacterTiles({ tabs, isActive, onSelect, t, character, 
             {active && <span className="absolute right-1.5 top-1.5 rounded-full bg-accent p-1 text-on-accent"><Icons.check className="h-3 w-3" /></span>}
             <CharacterActivityBadge characterId={tab.id} />
           </span>
-          <span className="block truncate px-2 py-1.5 text-[calc(var(--ui-fs)-2px)]" title={tab.name}>{tab.name}</span>
+          <CustomTooltip content={tab.name}>
+            <span className="block truncate px-2 py-1.5 text-[calc(var(--ui-fs)-2px)]">{tab.name}</span>
+          </CustomTooltip>
         </button>
         <div className="pointer-events-none absolute inset-x-0 top-0 aspect-square"><SidebarCharacterActions tile t={t} characterId={tab.id} characterName={tab.name} character={character} setConfirmDestroy={setConfirmDestroy} menuOpen={charMenuId === tab.id} setCharMenuId={setCharMenuId} onCloseOtherMenus={onCloseOtherMenus} />
-        {onOpenLibrary && <div className="pointer-events-auto absolute bottom-1.5 left-1.5 z-20 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+        {onOpenLibrary && <div className="pointer-events-auto absolute bottom-1.5 left-1.5 z-20 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 motion-reduce:transition-none">
           <CustomTooltip content={t("character_library")}>
             <button type="button" aria-label={t("character_library")} onClick={(event) => onOpenLibrary(event.currentTarget, tab.id)} className="flex h-8 w-8 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm hover:bg-accent hover:text-on-accent [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"><Ic.book /></button>
           </CustomTooltip>

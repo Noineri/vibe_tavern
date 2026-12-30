@@ -83,7 +83,7 @@ export function SidebarFlyout({
   flyoutAvatarPos: { top: number; bottom: number } | null;
   t: TFn;
 }) {
-  const { tDynamic } = useT();
+  const { tDynamic, locale } = useT();
   const [expandedBranchChatId, setExpandedBranchChatId] = useState<string | null>(null);
   useEffect(() => {
     if (!flyoutCharId) setExpandedBranchChatId(null);
@@ -213,7 +213,7 @@ export function SidebarFlyout({
                         className={cn("text-[calc(var(--ui-fs)-1px)]", isActive ? "font-medium text-accent-t" : "text-t1")}
                       />
                       <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[calc(var(--ui-fs)-3px)] text-t3">
-                        <span className="shrink-0 whitespace-nowrap tabular-nums">{formatRelativeTime(chatItem.updatedAt)}</span>
+                        <span className="shrink-0 whitespace-nowrap tabular-nums">{formatRelativeTime(chatItem.updatedAt, locale)}</span>
                         <span className="shrink-0 text-t4">·</span>
                         <span className="shrink-0 whitespace-nowrap tabular-nums">{chatItem.messageCount} {t("msgs_short")}</span>
                         {showBranchBadge && (
@@ -265,7 +265,7 @@ export function SidebarFlyout({
                                   <SidebarBranchRename branchId={branch.id} initialLabel={branch.label || ""} onRename={(label) => void chat.handleRenameBranch(branch.id, label)} />
                                 </div>
                                 <div className="overflow-hidden text-ellipsis whitespace-nowrap text-[calc(var(--ui-fs)-3px)] text-t3">
-                                  {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt)}
+                                  {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt, locale)}
                                 </div>
                               </div>
                             );

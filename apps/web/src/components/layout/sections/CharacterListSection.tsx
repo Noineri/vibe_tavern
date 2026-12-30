@@ -1,3 +1,4 @@
+import { useT } from "../../../i18n/context.js";
 /**
  * CharacterListSection — the expanded character list (title + sort/search/
  * import/create toolbar + tag-search panel + the character rows with their
@@ -13,7 +14,7 @@
  * identically. A future `useCharacterSectionState` hook could consolidate it;
  * for now the JSX extraction is the priority (it removes ~115 lines × 2).
  */
-import { useLayoutEffect, useRef } from "react";
+import { Component, createRef, useLayoutEffect, useRef, type ReactNode } from "react";
 import { SidebarCharacterDisplayControls } from "./sidebar-character-display-controls.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
@@ -33,6 +34,51 @@ import type { TFn } from "./section-types.js";
 import { CharacterActivityBadge } from "./character-activity-badge.js";
 import { ScrollArea } from "../../shared/scroll-area.js";
 import { SidebarSectionFrame } from "./sidebar-section-frame.js";
+
+interface CharacterRowsProps {
+  layout: string;
+  children: ReactNode;
+}
+
+interface CharacterAnchor {
+  id: string;
+  offset: number;
+}
+
+// Read the old geometry before React replaces the grid. A layout effect alone
+// sees only the new rows, and by then the browser may have clamped scrollTop.
+class CharacterRows extends Component<CharacterRowsProps> {
+  private readonly root = createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate(previous: CharacterRowsProps): CharacterAnchor | null {
+    if (previous.layout === this.props.layout) return null;
+    const root = this.root.current;
+    const viewport = root?.closest<HTMLElement>("[data-scroll-viewport]");
+    if (!root || !viewport || !viewport.scrollTop) return null;
+    const bounds = viewport.getBoundingClientRect();
+    for (const card of root.querySelectorAll<HTMLElement>("[data-character-id]")) {
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom > bounds.top && rect.top < bounds.bottom && card.dataset.characterId) {
+        return { id: card.dataset.characterId, offset: rect.top - bounds.top };
+      }
+    }
+    return null;
+  }
+
+  componentDidUpdate(_previous: CharacterRowsProps, _state: unknown, anchor: CharacterAnchor | null): void {
+    if (!anchor) return;
+    const root = this.root.current;
+    const viewport = root?.closest<HTMLElement>("[data-scroll-viewport]");
+    const row = Array.from(root?.querySelectorAll<HTMLElement>("[data-character-id]") ?? [])
+      .find((element) => element.dataset.characterId === anchor.id);
+    if (!row || !viewport) return;
+    viewport.scrollTop += row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
+  }
+
+  render(): ReactNode {
+    return <div ref={this.root}>{this.props.children}</div>;
+  }
+}
 
 export function CharacterListSection({
   t,
@@ -81,9 +127,11 @@ export function CharacterListSection({
   framedWide?: boolean;
   onOpenLibrary?: (trigger: HTMLButtonElement, characterId?: string) => void;
 }) {
+  const { locale } = useT();
   const wideView = useSidebarDisplayStore((state) => state.wideView);
   const density = useSidebarDisplayStore((state) => state.density);
   const setWideView = useSidebarDisplayStore((state) => state.setWideView);
+  const tileSize = useSidebarDisplayStore((state) => state.tileSize);
   const renderer = framedWide && wideView === "tiles" ? "tiles" : "list";
   const sectionRef = useRef<HTMLDivElement>(null);
   const focusedCharacterId = useRef<string | null>(null);
@@ -133,6 +181,7 @@ export function CharacterListSection({
       ) : (
         visibleCharacterTabs.map((tab) => {
           const isActive = isCharacterTabActive(tab);
+          const when = framedWide ? formatRelativeTime(tab.chatSummary.newestUpdatedAt, locale) : "";
           const menuOpen = charMenuId === tab.id;
           return (
             <div
@@ -146,7 +195,7 @@ export function CharacterListSection({
             >
               <button type="button" data-character-select={tab.id} aria-pressed={isActive}
                 onClick={() => onSelectCharacter(tab)}
-                className={cn("flex w-full cursor-pointer items-center gap-[9px] rounded px-2.5 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", framedWide && density === "roomy" ? "py-3" : "py-1.5")}>
+                className={cn("flex w-full cursor-pointer items-center gap-[9px] rounded px-2.5 [@media(pointer:coarse)]:pr-14 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", framedWide && density === "roomy" ? "py-3" : "py-1.5")}>
               <span className="relative h-8 w-8 shrink-0">
                 <span className={cn(
                   'flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full font-ui text-[calc(var(--ui-fs)-2px)] not-italic avatar-fallback initials crop-framing',
@@ -159,7 +208,7 @@ export function CharacterListSection({
                   <span className="block overflow-hidden text-ellipsis whitespace-nowrap">{tab.name}</span>
                   <span className="block text-[calc(var(--ui-fs)-3px)] text-t3">
                     {tab.chatSummary.count === 0 ? t("rail_no_chats") : t("chat_count", { count: tab.chatSummary.count })}
-                    {formatRelativeTime(tab.chatSummary.newestUpdatedAt) && ` · ${formatRelativeTime(tab.chatSummary.newestUpdatedAt)}`}
+                    {when && ` · ${when}`}
                   </span>
                 </span>
               ) : (
@@ -187,7 +236,9 @@ export function CharacterListSection({
       displayControls={<div className="flex flex-wrap items-center gap-1"><SegmentedControl compact wrap ariaLabel={t("sidebar_character_view")} value={wideView}
         options={[{ value: "list", label: t("sidebar_view_list") }, { value: "tiles", label: t("sidebar_view_tiles") }]} onChange={setWideView} /><SidebarCharacterDisplayControls t={t} /></div>}>
       <div ref={sectionRef} onFocusCapture={(event) => { focusedCharacterId.current = (event.target as HTMLElement).closest<HTMLElement>("[data-character-id]")?.dataset.characterId ?? null; }}
-        onBlurCapture={(event) => { if (event.relatedTarget) focusedCharacterId.current = null; }}>{rows}</div>
+        onBlurCapture={(event) => { if (event.relatedTarget) focusedCharacterId.current = null; }}>
+        <CharacterRows layout={renderer === "tiles" ? tileSize : framedWide ? density : "compact"}>{rows}</CharacterRows>
+      </div>
     </SidebarSectionFrame>;
   }
   return <ScrollArea render={<section />} scrollbarSize="thin" className="max-h-[50%] border-b border-border" contentClassName="pb-1.5">{header}{rows}</ScrollArea>;

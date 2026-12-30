@@ -1,3 +1,4 @@
+import { testFetch } from "@vibe-tavern/test-fetch";
 /**
  * Desktop Sidebar — the chat list does not depend on an active chat
  * (RAIL_DRILL_IN RD-4).
@@ -473,6 +474,40 @@ it("switches wide character views without changing their identities or selection
 });
 
 
+it("keeps the first visible character at the same offset when tiles become rows", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430, wideView: "tiles" });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  const originalRect = HTMLElement.prototype.getBoundingClientRect;
+  try {
+    const section = view.container.querySelector<HTMLElement>("[data-sidebar-wide]")!;
+    const viewport = section.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+    const cards = Array.from(section.querySelectorAll<HTMLElement>("[data-character-id]"));
+    expect(cards.length).toBeGreaterThan(1);
+    const anchorId = cards[1]!.dataset.characterId;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this === viewport) return new DOMRect(0, 0, 280, 100);
+      if (!this.dataset.characterId) return originalRect.call(this);
+      const height = section.dataset.sidebarWide === "true" ? 140 : 44;
+      const index = cards.findIndex((card) => card.dataset.characterId === this.dataset.characterId);
+      return new DOMRect(0, index * height - viewport.scrollTop, 120, height);
+    };
+    viewport.scrollTop = 144;
+    fireEvent.scroll(viewport);
+    await act(async () => { useSidebarDisplayStore.setState({ preferredWidth: 300 }); });
+    const row = section.querySelector<HTMLElement>('[data-character-id="' + anchorId + '"]')!;
+    expect(row.getBoundingClientRect().top).toBe(-4);
+    expect(useChatStore.getState().selectedCharacterId).toBe(ARIA);
+  } finally {
+    HTMLElement.prototype.getBoundingClientRect = originalRect;
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
+});
+
 it("retains character focus and the saved view across width and collapse changes", async () => {
   seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
   const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
@@ -601,12 +636,12 @@ it("opts into wide RP previews and clears them when the panel narrows", async ()
   const originalPreferences = useSidebarDisplayStore.getState();
   const originalFetch = globalThis.fetch;
   const requests: string[][] = [];
-  globalThis.fetch = async (_input, init) => {
+  globalThis.fetch = testFetch(async (_input, init) => {
     const request = JSON.parse(String(init?.body)) as { chatIds: string[]; characterId: string };
     requests.push(request.chatIds);
     expect(request.characterId).toBe(ARIA);
     return Response.json({ previews: [{ chatId: "chat-a1", branchId: "branch", messageId: "message", text: `Excerpt ${requests.length}` }] });
-  };
+  });
   useSidebarDisplayStore.setState({ preferredWidth: 430, previewsVisible: false });
   const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
   try {

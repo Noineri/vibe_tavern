@@ -116,6 +116,7 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 	if (open !== wasOpen) {
 		setWasOpen(open);
 		if (open) setScreenCharacterId(activeCharacterId);
+		else setLibraryOpen(false);
 	}
 
 	// A character that vanished (deleted from its own ⋮ menu) falls back to screen 1.
@@ -161,7 +162,7 @@ function CharactersScreen({
 	visibleCharacters, chats, selectedCharacterId, filters,
 	onClose, onCreateCharacter, onImportCharacter, onOpenCharacter, libraryCharacters, onOpenLibrary,
 }: CharactersScreenProps) {
-	const { t } = useT();
+	const { t, locale } = useT();
 	const characterSortMode = useNavigationStore((s) => s.characterSortMode);
 	const setCharacterSortMode = useNavigationStore((s) => s.setCharacterSortMode);
 
@@ -171,12 +172,12 @@ function CharactersScreen({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col">
-			{/* Header — the drawer's 48px row: hamburger, title, «+» and import */}
-			<div className="flex h-[48px] shrink-0 items-center border-b border-border px-3">
+			{/* Header actions wrap together when large type needs another row. */}
+			<div className="flex min-h-[48px] shrink-0 flex-wrap items-center justify-between gap-y-1 border-b border-border px-3">
 				<div className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3" onClick={onClose}>
 					<Ic.menu />
 				</div>
-				<Drawer.Title className="ml-2 min-w-0 flex-1 whitespace-nowrap font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
+				<Drawer.Title className="ml-2 min-w-0 grow [overflow-wrap:anywhere] font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
 					{t("characters")}
 				</Drawer.Title>
 				<div className="flex shrink-0 gap-1.5">
@@ -187,9 +188,9 @@ function CharactersScreen({
 
 			{/* Search + sort + tag-filter row. No section header on mobile — just the
 			    controls, compact. Tags open a bottom sheet (the host's TagFilterSheet). */}
-			<div className="flex shrink-0 items-center gap-1.5 px-3 py-2">
+			<div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 px-3 py-2">
 				<SearchInput
-					className="min-w-0 flex-1"
+					className="min-w-0 grow basis-[min(100%,calc(8*var(--ui-fs)+44px))]"
 					value={filters.query}
 					onChange={(e) => filters.onQueryChange(e.target.value)}
 					placeholder={t("search_name_placeholder")}
@@ -251,7 +252,7 @@ function CharactersScreen({
 							{/* Name = user data (ellipsizes); line 2 = authored copy (wraps, never cut). */}
 							<span className="flex min-w-0 flex-1 flex-col">
 								<span className="truncate font-ui text-[calc(var(--ui-fs)-1px)] text-t1">{c.name}</span>
-								<span className="font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t3">{summaryLine(t, summaries.get(c.id) ?? NO_CHATS)}</span>
+								<span className="font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t3">{summaryLine(t, summaries.get(c.id) ?? NO_CHATS, locale)}</span>
 							</span>
 							<span aria-hidden className="flex w-5 shrink-0 items-center justify-center text-t4">{Ic.caret("r")}</span>
 						</button>
@@ -263,10 +264,10 @@ function CharactersScreen({
 }
 
 /** «N chats · when», or «No chats» (no time) for a character without any. */
-function summaryLine(t: TFunc, summary: CharacterChatsSummary): string {
+function summaryLine(t: TFunc, summary: CharacterChatsSummary, locale: string): string {
 	if (summary.count === 0) return t("rail_no_chats");
 	const count = t("chat_count", { count: summary.count });
-	const when = formatRelativeTime(summary.newestUpdatedAt);
+	const when = formatRelativeTime(summary.newestUpdatedAt, locale);
 	return when ? `${count} · ${when}` : count;
 }
 

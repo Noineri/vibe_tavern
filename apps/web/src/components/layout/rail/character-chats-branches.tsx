@@ -58,7 +58,7 @@ export function ChatBranchesBlock({
 	renamingBranchId, renameDraft, onRenameDraftChange, onRenameCommit, onRenameCancel,
 	onActivate, onOpenMenu, chat, setConfirmDestroy,
 }: ChatBranchesBlockProps) {
-	const { t } = useT();
+	const { t, locale } = useT();
 	const canDelete = canDeleteActiveBranch(branches, activeBranchId);
 
 	// The root branch of a chat usually carries the chat's own title as its
@@ -110,7 +110,7 @@ export function ChatBranchesBlock({
 									</span>
 								)}
 								<span className="min-w-0 truncate text-[calc(var(--ui-fs)-3px)] text-t3">
-									{b.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(b.createdAt)}
+									{b.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(b.createdAt, locale)}
 								</span>
 							</div>
 							<button

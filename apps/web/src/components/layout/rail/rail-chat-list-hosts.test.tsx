@@ -1,3 +1,4 @@
+import { testFetch } from "@vibe-tavern/test-fetch";
 /**
  * Rail chat-list tests (RAIL_DRILL_IN RD-3-fix) — two defects found in review.
  *
@@ -243,8 +244,8 @@ describe("Rail drawer — chats listed without an active chat", () => {
 	it("every character row shows its real count and newest time (Cora has none)", () => {
 		const view = openRail();
 		expect(useChatStore.getState().activeChatId).toBeNull();
-		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(CHATS[0].updatedAt)}`);
-		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(CHATS[2].updatedAt)}`);
+		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(CHATS[0].updatedAt, "en")}`);
+		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(CHATS[2].updatedAt, "en")}`);
 		expect(rowSummary(view, "Cora")).toBe("rail_no_chats");
 	});
 
@@ -340,10 +341,10 @@ describe("Touch chat previews", () => {
 		const originalFetch = globalThis.fetch;
 		const requests: Array<{ characterId: string; chatIds: string[] }> = [];
 		const resolvers: Array<(response: Response) => void> = [];
-		globalThis.fetch = (_input, init) => {
+		globalThis.fetch = testFetch((_input, init) => {
 			requests.push(JSON.parse(String(init?.body)));
 			return new Promise<Response>((resolve) => resolvers.push(resolve));
-		};
+		});
 		try {
 			const view = openRail();
 			fireEvent.click(characterRow(view, "Aria"));

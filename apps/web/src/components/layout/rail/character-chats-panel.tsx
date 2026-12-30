@@ -1,3 +1,4 @@
+import { CustomTooltip } from "../../shared/Tooltip.js";
 /**
  * CharacterChatsPanel — everything a character's chats screen shows below its
  * header: chat search, the chat list (with its no-chats / no-results states),
@@ -120,7 +121,7 @@ export function CharacterChatsPanel({
 	character, chat, setConfirmDestroy, openChatImport,
 	onSwitchChat, onCreateChat, listSizing = "sheet",
 }: CharacterChatsPanelProps) {
-	const { t, tDynamic } = useT();
+	const { t, tDynamic, locale } = useT();
 	const previewsVisible = useSidebarDisplayStore((state) => state.previewsVisible);
 	const setPreviewsVisible = useSidebarDisplayStore((state) => state.setPreviewsVisible);
 
@@ -260,7 +261,7 @@ export function CharacterChatsPanel({
 										{/* Line 2 — the flyout's «when · N msgs», plus the branch badge on the active RP chat */}
 										{/* Wraps instead of overflowing: with Russian strings the 260px rail leaves ~190px for «relative time · N msgs [badge]». */}
 										<div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[calc(var(--ui-fs)-3px)] text-t3">
-											<span className="shrink-0 whitespace-nowrap tabular-nums">{formatRelativeTime(ch.updatedAt)}</span>
+											<span className="shrink-0 whitespace-nowrap tabular-nums">{formatRelativeTime(ch.updatedAt, locale)}</span>
 											<span className="shrink-0 text-t4">·</span>
 											<span className="shrink-0 whitespace-nowrap tabular-nums">{ch.messageCount} {t("msgs_short")}</span>
 											{showBranches && (
@@ -276,7 +277,9 @@ export function CharacterChatsPanel({
 											)}
 										</div>
 										{previews[ch.id]?.text && (
-											<span className="mt-1 truncate text-[calc(var(--ui-fs)-3px)] text-t3" title={previews[ch.id].text}>{previews[ch.id].text}</span>
+											<CustomTooltip content={previews[ch.id].text}>
+												<span className="mt-1 truncate text-[calc(var(--ui-fs)-3px)] text-t3">{previews[ch.id].text}</span>
+											</CustomTooltip>
 										)}
 										{/* For inactive chats — show the active-branch label */}
 										{!isActive && ch.activeBranchLabel && (

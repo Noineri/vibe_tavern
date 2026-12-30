@@ -330,7 +330,7 @@ describe("SCN-13 — delete cancels an in-flight Scene job first", () => {
     useSceneGenerationStore.getState().markGenerating("v1");
     const { container } = await mountBlock("m1");
     // Open the destructive-confirm modal via the trash affordance.
-    fireEvent.click(container.querySelector("span.absolute")!);
+    fireEvent.click(container.querySelector('[data-testid="message-delete"]')!);
     // Confirm whole-message delete (1 variant → confirm label is "delete").
     fireEvent.click(Array.from(container.ownerDocument.body.querySelectorAll("button")).find((b) => b.textContent === "delete")!);
     await waitFor(() => expect(mocks.cancelScene).toHaveBeenCalledTimes(1));
@@ -344,7 +344,7 @@ describe("SCN-13 — delete cancels an in-flight Scene job first", () => {
     seed([twoVariantMessage("m1", "vA", "vB")]);
     useSceneGenerationStore.getState().markGenerating("vA"); // selected variant generating
     const { container } = await mountBlock("m1");
-    fireEvent.click(container.querySelector("span.absolute")!);
+    fireEvent.click(container.querySelector('[data-testid="message-delete"]')!);
     // 2 variants → secondary button "delete_swipe_btn" deletes only the variant.
     fireEvent.click(Array.from(container.ownerDocument.body.querySelectorAll("button")).find((b) => b.textContent === "delete_swipe_btn")!);
     await waitFor(() => expect(mocks.cancelScene).toHaveBeenCalledTimes(1));
@@ -355,7 +355,7 @@ describe("SCN-13 — delete cancels an in-flight Scene job first", () => {
   it("deleting a non-generating message issues NO cancel", async () => {
     seed([sceneMessage("m1", "v1")]);
     const { container } = await mountBlock("m1");
-    fireEvent.click(container.querySelector("span.absolute")!);
+    fireEvent.click(container.querySelector('[data-testid="message-delete"]')!);
     fireEvent.click(Array.from(container.ownerDocument.body.querySelectorAll("button")).find((b) => b.textContent === "delete")!);
     await waitFor(() => expect(mocks.deleteMessage).toHaveBeenCalledTimes(1));
     expect(mocks.cancelScene).not.toHaveBeenCalled();

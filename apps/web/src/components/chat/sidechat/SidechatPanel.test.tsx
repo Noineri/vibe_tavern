@@ -28,6 +28,7 @@
  *
  * Runner: bun:test with scoped happy-dom.
  */
+import { dragPaneWidth } from "../../../../test/drag-pane-width.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import type { ReactNode } from "react";
@@ -446,14 +447,6 @@ describe("sidechat-panel — width restore + clamp (SC-14)", () => {
 // ── Drag ────────────────────────────────────────────────────────────────────
 
 describe("sidechat-panel — left-border drag (SC-14)", () => {
-  function startDrag(handle: HTMLElement): void {
-    let captured = false;
-    handle.setPointerCapture = () => { captured = true; };
-    handle.hasPointerCapture = () => captured;
-    handle.releasePointerCapture = () => { captured = false; };
-    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 600 });
-  }
-
   it("drags the width and persists it", async () => {
     localStorage.setItem("vt.sidechat.open.chat-a", "true");
     const { getByTestId } = render(withIsolatedI18n(<SidechatPanel />));
@@ -463,10 +456,8 @@ describe("sidechat-panel — left-border drag (SC-14)", () => {
 
     // Drag left: clientX 600 → 500 grows the panel by 100.
     const handle = getByTestId("sidechat-resize");
-    startDrag(handle);
-    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 500 });
+    dragPaneWidth(fireEvent, handle, 600, 500);
     expect(panel.style.width).toBe("500px");
-    fireEvent.pointerUp(handle, { pointerId: 1 });
     expect(localStorage.getItem(SIDECHAT_WIDTH_KEY)).toBe("500");
   });
 
@@ -478,9 +469,7 @@ describe("sidechat-panel — left-border drag (SC-14)", () => {
     const panel = getByTestId("sidechat-panel");
 
     const handle = getByTestId("sidechat-resize");
-    startDrag(handle);
-    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 0 });
-    fireEvent.pointerUp(handle, { pointerId: 1 });
+    dragPaneWidth(fireEvent, handle, 600, 0);
     expect(panel.style.width).toBe("512px");
     expect(localStorage.getItem(SIDECHAT_WIDTH_KEY)).toBe("512");
   });

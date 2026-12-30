@@ -761,9 +761,9 @@ describe("Rail drawer — «N chats · when» on the character rows", () => {
 		const view = openRailOnList();
 		const chats = chatRows();
 		const newest = (id: string) => chats.filter((c) => c.characterId === id && c.mode === "rp").map((c) => c.updatedAt).sort().reverse()[0];
-		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(newest(ARIA))}`);
-		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(newest(BRAM))}`);
-		expect(formatRelativeTime(newest(ARIA))).not.toBe("");
+		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(newest(ARIA), "en")}`);
+		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(newest(BRAM), "en")}`);
+		expect(formatRelativeTime(newest(ARIA), "en")).not.toBe("");
 	});
 
 	it("a character without play-mode chats says so and shows no time (its co-author chat is not counted)", () => {
@@ -843,6 +843,19 @@ describe("chat_count plural keys", () => {
 
 
 describe("Rail character library", () => {
+	it("dismisses the library when its parent drawer closes between openings", () => {
+		const view = openRailOnList({ activeChatId: null });
+		fireEvent.click(view.getByRole("button", { name: "character_library" }));
+		const openSheet = () => view.baseElement.querySelector('[data-sheet-appearance="sheet"][data-open]');
+		expect(openSheet()).not.toBeNull();
+		fireEvent.click(hamburger(view));
+		expect(drawerIsOpen(view)).toBe(false);
+		openDrawer();
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(openSheet()).toBeNull();
+	});
+
+
 	it("keeps the drawer filters while dismissing the nested sheet and drills into a character without chats", () => {
 		const view = openRailOnList({ activeChatId: null });
 		fireEvent.change(searchBox(view), { target: { value: "Aria" } });
