@@ -100,6 +100,11 @@ const NON_TEXT_ALLOWLIST: readonly { file: string; tags: readonly string[]; reas
     tags: ["div"],
     reason: "Chat scroll rail (role=scrollbar): Enter jumps to the focused rail position — the rail is not a text element.",
   },
+  {
+    file: "components/shared/pane-width-handle.tsx",
+    tags: ["div"],
+    reason: "Pane width handle (role=separator): Enter resets the pane's width and the arrows resize it — the handle is not a text element.",
+  },
 ];
 
 function isTextTag(tag: string): boolean {

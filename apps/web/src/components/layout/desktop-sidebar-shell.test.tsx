@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { memo, useState } from "react";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { ResizableSidePane } from "../shared/resizable-side-pane.js";
@@ -9,6 +9,13 @@ import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { LocaleProvider } from "../../i18n/context.js";
 import { i18next, initI18n } from "../../i18n/i18n.js";
 import russian from "../../i18n/locales/ru.json";
+
+// The separator-name test switches the real i18n to Russian; the language is
+// restored in afterAll so the worker's next file inherits no translation (R13).
+const originalLanguage = i18next.language;
+afterAll(async () => {
+  if (i18next.isInitialized) await i18next.changeLanguage(originalLanguage || "en");
+});
 
 useDomEnv();
 let render: typeof import("@testing-library/react").render;
@@ -150,16 +157,16 @@ describe("desktop sidebar shell", () => {
     }
   });
 
-  it("localizes the default separator name", () => {
+  it("localizes the default separator name", async () => {
     initI18n("ru");
-    void i18next.changeLanguage("ru");
+    await i18next.changeLanguage("ru");
     try {
       const view = render(<LocaleProvider initialLocale="ru">
         <ResizableSidePane open storageKey="test.localized.pane" defaultWidth={400} minWidth={320} resizeEdge="left">content</ResizableSidePane>
       </LocaleProvider>);
       expect(view.getByRole("separator", { name: russian.resize_pane_label })).toBeDefined();
     } finally {
-      void i18next.changeLanguage("en");
+      await i18next.changeLanguage("en");
     }
   });
 
