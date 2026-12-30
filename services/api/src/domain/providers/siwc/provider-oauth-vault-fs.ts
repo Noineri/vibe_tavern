@@ -107,21 +107,23 @@ async function readPosixFile<T>(path: string, allowHostIdLink: boolean, read: (f
   }
 }
 
-async function windowsFileOperation(root: string, path: string, operation: "read" | "verify" | "stage", limit: number, content?: string) {
-  const result = await runWindowsVaultOperation(root, path, operation, limit, content);
+export type WindowsVaultOperationRunner = typeof runWindowsVaultOperation;
+
+async function windowsFileOperation(root: string, path: string, operation: "read" | "verify" | "stage", limit: number, content?: string, runner: WindowsVaultOperationRunner = runWindowsVaultOperation) {
+  const result = await runner(root, path, operation, limit, content);
   if (result.kind === "ok") return result.bytes;
   if (result.kind === "missing") return null;
   if (result.kind === "oversized") throw new VaultFileSizeError();
   throw new VaultPrivacyError();
 }
 
-export async function verifyPrivateVaultFile(root: string, path: string, hostFile: boolean): Promise<boolean> {
-  if (process.platform === "win32") return (await windowsFileOperation(root, path, "verify", 0)) !== null;
+export async function verifyPrivateVaultFile(root: string, path: string, hostFile: boolean, runner?: WindowsVaultOperationRunner): Promise<boolean> {
+  if (process.platform === "win32") return (await windowsFileOperation(root, path, "verify", 0, undefined, runner)) !== null;
   return (await readPosixFile(path, hostFile, async () => true)) === true;
 }
 
-export async function readPrivateVaultFile(root: string, path: string, maxBytes: number, hostFile: boolean): Promise<Uint8Array | null> {
-  if (process.platform === "win32") return windowsFileOperation(root, path, "read", maxBytes);
+export async function readPrivateVaultFile(root: string, path: string, maxBytes: number, hostFile: boolean, runner?: WindowsVaultOperationRunner): Promise<Uint8Array | null> {
+  if (process.platform === "win32") return windowsFileOperation(root, path, "read", maxBytes, undefined, runner);
   return readPosixFile(path, hostFile, async (fd, s) => {
     if (s.size > maxBytes) throw new VaultFileSizeError();
     const buffer = Buffer.alloc(maxBytes + 1);
@@ -136,9 +138,9 @@ export async function readPrivateVaultFile(root: string, path: string, maxBytes:
   });
 }
 
-export async function stagePrivateVaultFile(root: string, path: string, content: string): Promise<void> {
+export async function stagePrivateVaultFile(root: string, path: string, content: string, runner?: WindowsVaultOperationRunner): Promise<void> {
   if (process.platform === "win32") {
-    if ((await windowsFileOperation(root, path, "stage", 0, content)) === null) throw new VaultPrivacyError();
+    if ((await windowsFileOperation(root, path, "stage", 0, content, runner)) === null) throw new VaultPrivacyError();
     return;
   }
   const fd = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, OWNER_FILE_MODE);

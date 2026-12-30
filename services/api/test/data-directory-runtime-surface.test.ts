@@ -16,7 +16,7 @@
  * empty folders, so the snapshot and the journal reader never run.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -131,9 +131,15 @@ describe("the data-directory runtime surface (DS-12's composition tail)", () => 
 		await stagePendingChoice(world.settingsFile, { location: world.pendingDir, operationId });
 
 		// The staged target is one of the install's in-use roots: the in-use
-		// family answers before any content is read.
+		// family answers before any content is read, with the folder's REAL
+		// path as the fact (derived from the filesystem, never the spelled
+		// form the request carried).
 		const whilePending = await surface.inspectDataDirectory({ action: "connect", path: world.pendingDir });
-		expect(whilePending).toEqual({ status: "refused", action: "connect", refusal: { code: "folder_in_use", path: world.pendingDir } });
+		expect(whilePending).toEqual({
+			status: "refused",
+			action: "connect",
+			refusal: { code: "folder_in_use", path: await realpath(world.pendingDir) },
+		});
 
 		// The staged switch cancels through the SAME surface — the real
 		// store transition — and the NEXT inspect no longer sees the root as

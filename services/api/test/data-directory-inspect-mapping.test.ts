@@ -18,7 +18,7 @@
  */
 import { beforeEach, describe, expect, afterAll, it } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { writeFileSync } from "node:fs";
@@ -184,12 +184,16 @@ describe("the move arm", () => {
 		const target = join(world.root, "destination");
 		const answer = await inspect(world, "move", target);
 		if (answer.status !== "inspected" || answer.action !== "move") throw new Error(`expected an inspected move; got ${answer.status}`);
+		// The REAL path is the fact, derived from the filesystem: the
+		// destination does not exist yet, so its real path is the real path
+		// of the nearest existing ancestor plus the missing tail.
 		const resolved = resolve(target);
+		const realTarget = join(await realpath(world.root), "destination");
 		expect(answer.source).toBe(world.activeRoot);
 		expect(answer.kind).toBe("empty");
 		expect(answer.subfolder).toBeNull();
 		expect(answer.library).toBeNull();
-		expect(answer.target).toEqual({ spelled: resolved, real: resolved, exists: false, topLevelEntryCount: 0 });
+		expect(answer.target).toEqual({ spelled: resolved, real: realTarget, exists: false, topLevelEntryCount: 0 });
 		// The same-PC copy rides the content; the db trio rides as the
 		// snapshot's workspace, never as raw files.
 		expect(answer.sourceBytes).toBe(70);
@@ -200,7 +204,7 @@ describe("the move arm", () => {
 		const consumed = consumePreviewBinding(answer.previewId);
 		if (consumed.status !== "consumed") throw new Error("the minted preview id bound nothing");
 		expect(consumed.binding.action).toBe("move");
-		expect(consumed.binding.facts).toEqual({ spelled: resolved, real: resolved, exists: false, topLevelEntryCount: 0, dbStamp: null });
+		expect(consumed.binding.facts).toEqual({ spelled: resolved, real: realTarget, exists: false, topLevelEntryCount: 0, dbStamp: null });
 		expect(consumePreviewBinding(answer.previewId).status).toBe("unknown");
 	});
 
@@ -211,9 +215,12 @@ describe("the move arm", () => {
 		await Bun.write(join(target, "unrelated.txt"), "u");
 		const answer = await inspect(world, "move", target);
 		if (answer.status !== "inspected" || answer.action !== "move") throw new Error(`expected an inspected move; got ${answer.status}`);
+		// The subfolder's path is the destination's REAL path plus the tail —
+		// the copy's actual destination, derived from the filesystem.
+		const realDestination = await realpath(target);
 		expect(answer.kind).toBe("unrelated-contents");
-		expect(answer.subfolder).toEqual({ name: "VibeTavern", path: join(resolve(target), "VibeTavern") });
-		expect(world.probePaths).toContain(join(resolve(target), "VibeTavern"));
+		expect(answer.subfolder).toEqual({ name: "VibeTavern", path: join(realDestination, "VibeTavern") });
+		expect(world.probePaths).toContain(join(realDestination, "VibeTavern"));
 	});
 
 	it("maps the copy inventory's refusals: unmappable_path and the capacity refusal's disk_full facts", async () => {
@@ -344,11 +351,18 @@ describe("the portable arm", () => {
 describe("the refusal families", () => {
 	it("maps every unsafe family to its own code, the real path as the fact", async () => {
 		const world = await freshWorld();
-		expect(refusalOf(await inspect(world, "move", world.activeRoot))).toEqual({ code: "current_folder", path: resolve(world.activeRoot) });
-		expect(refusalOf(await inspect(world, "move", join(world.activeRoot, "inside")))).toEqual({ code: "nested_folder", path: resolve(join(world.activeRoot, "inside")) });
-		expect(refusalOf(await inspect(world, "move", world.stagedRoot))).toEqual({ code: "folder_in_use", path: resolve(world.stagedRoot) });
-		expect(refusalOf(await inspect(world, "move", join(world.programDir, "somedir")))).toEqual({ code: "application_directory", path: resolve(join(world.programDir, "somedir")) });
-		expect(refusalOf(await inspect(world, "move", join(world.programDir, ".old-123")))).toEqual({ code: "application_rollback_directory", path: resolve(join(world.programDir, ".old-123")) });
+		// The refusal's path is the folder's REAL path, derived from the
+		// filesystem (the spelled roots above it may carry an alias): existing
+		// folders through realpath, the not-yet-existing tails as the real
+		// parent plus the missing tail.
+		const realActive = await realpath(world.activeRoot);
+		const realStaged = await realpath(world.stagedRoot);
+		const realProgram = await realpath(world.programDir);
+		expect(refusalOf(await inspect(world, "move", world.activeRoot))).toEqual({ code: "current_folder", path: realActive });
+		expect(refusalOf(await inspect(world, "move", join(world.activeRoot, "inside")))).toEqual({ code: "nested_folder", path: join(realActive, "inside") });
+		expect(refusalOf(await inspect(world, "move", world.stagedRoot))).toEqual({ code: "folder_in_use", path: realStaged });
+		expect(refusalOf(await inspect(world, "move", join(world.programDir, "somedir")))).toEqual({ code: "application_directory", path: join(realProgram, "somedir") });
+		expect(refusalOf(await inspect(world, "move", join(world.programDir, ".old-123")))).toEqual({ code: "application_rollback_directory", path: join(realProgram, ".old-123") });
 		// The residual family: a link-mediated target whose real end is
 		// otherwise safe is refused however safe that end looks — the real
 		// location is the fact the sentence names.
@@ -356,7 +370,7 @@ describe("the refusal families", () => {
 		await mkdir(plain);
 		const link = join(world.root, "linked-destination");
 		await symlink(plain, link, process.platform === "win32" ? "junction" : "dir");
-		expect(refusalOf(await inspect(world, "move", link))).toEqual({ code: "link_escape", path: resolve(plain) });
+		expect(refusalOf(await inspect(world, "move", link))).toEqual({ code: "link_escape", path: await realpath(plain) });
 	});
 
 	it("maps the unavailable family to folder_unavailable with the resolved spelling", async () => {
@@ -372,24 +386,27 @@ describe("the refusal families", () => {
 		const damaged = join(world.root, "damaged");
 		await mkdir(damaged);
 		await Bun.write(join(damaged, DB_FILE), "this is not a database");
-		expect(refusalOf(await inspect(world, "connect", damaged))).toEqual({ code: "damaged_data", path: resolve(damaged) });
+		// The refusal's path is the folder's REAL path (derived from the
+		// filesystem, never the spelled form).
+		expect(refusalOf(await inspect(world, "connect", damaged))).toEqual({ code: "damaged_data", path: await realpath(damaged) });
 
 		const foreign = join(world.root, "foreign-db");
 		await mkdir(foreign);
 		await plantForeignDb(foreign);
-		expect(refusalOf(await inspect(world, "connect", foreign))).toEqual({ code: "damaged_data", path: resolve(foreign) });
+		expect(refusalOf(await inspect(world, "connect", foreign))).toEqual({ code: "damaged_data", path: await realpath(foreign) });
 
 		const newer = join(world.root, "newer-library");
 		await mkdir(newer);
 		const { db, journalMax } = await plantLibrary(newer);
 		world.journalLastCreatedAt = journalMax - 1;
+		const realNewer = await realpath(newer);
 		// No stamp, or a stamp that predates the field: the {version} fact
 		// stays null.
-		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: resolve(newer), version: null });
+		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: realNewer, version: null });
 		// A stamp naming its writer's version: the refusal's {version} is the
 		// sentence's fact — a newer Vibe Tavern names itself.
 		await writeLibraryStamp(newer, STAMP_TOKEN, "9.9.9-newer");
-		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: resolve(newer), version: "9.9.9-newer" });
+		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: realNewer, version: "9.9.9-newer" });
 		await db.$client.close();
 	});
 

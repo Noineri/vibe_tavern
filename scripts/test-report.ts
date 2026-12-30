@@ -1,4 +1,4 @@
-import type { QuarantineEntry } from "./test-quarantine.js";
+import type { BlockingFailure, FileLevelFailure, QuarantineEntry } from "./test-quarantine.js";
 
 export interface TestSuiteResult {
 	readonly name: string;
@@ -11,6 +11,9 @@ export interface TestSuiteResult {
 	 *  passed — that is the point of the list — so the report lists the debt
 	 *  instead of silently swallowing it. */
 	readonly quarantined?: readonly QuarantineEntry[];
+	/** The JUnit verdict survives Bun's diagnostic section cap. */
+	readonly blocking?: readonly BlockingFailure[];
+	readonly fileLevel?: readonly FileLevelFailure[];
 }
 
 const BUN_FAILURE_PATTERN = /^\(fail\)/;
@@ -234,7 +237,13 @@ function formatFailure(result: TestSuiteResult): string {
 	const stdoutActionable = extractBunFailure(stdout);
 	const stderrActionable = extractBunFailure(stderr);
 	const runnerSummary = extractRunnerSummary(stdout, stderr);
+	const verdictLines = [
+		...(result.blocking ?? []).map((failure) => `${failure.file} · ${failure.name} — ${failure.message}`),
+		...(result.fileLevel ?? []).map((failure) => `${failure.file} · (file-level) — ${failure.message}`),
+	].map(stripTerminalControls);
+	const verdictSummary = verdictLines.length === 0 ? null : `JUnit blocking failures (${verdictLines.length}):\n${verdictLines.join("\n")}`;
 	const actionable = [
+		verdictSummary,
 		runnerSummary,
 		stdoutActionable,
 		stderrActionable,

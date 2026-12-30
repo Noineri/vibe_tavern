@@ -23,7 +23,7 @@
  * payload composition (the DS-9 inventory test's synthetic distribution).
  */
 import { afterEach, beforeEach, describe, expect, afterAll, it } from "bun:test";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -316,7 +316,9 @@ describe("the confirm's binding discipline", () => {
 		await mkdir(target);
 		await Bun.write(join(target, "late.txt"), "arrived after the preview");
 		const answer = await confirm(world, inspected.previewId);
-		expect(answer).toEqual({ status: "refused", refusal: { code: "folder_changed", path: resolve(target) } });
+		// The path is the REAL one — the recheck's own answer, derived from
+		// the filesystem (the folder now exists).
+		expect(answer).toEqual({ status: "refused", refusal: { code: "folder_changed", path: await realpath(target) } });
 	});
 });
 
@@ -333,13 +335,16 @@ describe("the move lifecycle", () => {
 
 		const status = await waitForTerminal(accepted.operationId);
 		if (status.status !== "completed" || status.action !== "move") throw new Error(`expected a completed move; got ${JSON.stringify(status)}`);
+		// The location is the copy's REAL target, derived from the filesystem
+		// — the copy published it, so the folder now answers realpath.
+		const realTarget = await realpath(target);
 		expect(status.filesCopied).toBe(2);
 		expect(status.bytesCopied).toBe(70);
 		expect(status.activeLocation).toBe(world.activeRoot);
-		expect(status.pendingLocation).toBe(resolve(target));
+		expect(status.pendingLocation).toBe(realTarget);
 		// The copy published the library's new folder — the done screen's
 		// open-copy fact (DS-12.5's always-sent wire field).
-		expect(status.publishedLocation).toBe(resolve(target));
+		expect(status.publishedLocation).toBe(realTarget);
 		expect(status.pendingChoiceRefusal).toBeNull();
 		expect(status.leftBehindBackups).toEqual([]);
 		expect(status.restartRequired).toBe(true);
@@ -348,7 +353,7 @@ describe("the move lifecycle", () => {
 		// operation's tail wrote it through the settings file.
 		const read = await readLocationSelection(world.settingsFile);
 		if (read.status !== "ok") throw new Error(`expected a readable record; got ${read.status}`);
-		expect(read.record.pendingChoice?.location).toBe(resolve(target));
+		expect(read.record.pendingChoice?.location).toBe(realTarget);
 		expect(read.record.pendingChoice?.operationId).toBe(accepted.operationId);
 
 		// The id is terminal: a cancel past it refuses by name.
@@ -465,6 +470,9 @@ describe("the connect lifecycle", () => {
 		if (accepted.status !== "accepted" || accepted.action !== "connect") throw new Error(`expected an accepted connect; got ${JSON.stringify(accepted)}`);
 		expect(accepted.restartRequired).toBe(true);
 
+		// The staged choice names the library's REAL path — derived from the
+		// filesystem (the folder exists), never the spelled form.
+		const realTarget = await realpath(target);
 		const status = await readOperationStatus({ operationId: accepted.operationId });
 		expect(status).toEqual({
 			status: "completed",
@@ -472,7 +480,7 @@ describe("the connect lifecycle", () => {
 			filesCopied: 0,
 			bytesCopied: 0,
 			activeLocation: world.activeRoot,
-			pendingLocation: resolve(target),
+			pendingLocation: realTarget,
 			// A staged choice publishes nothing — the library already stands there.
 			publishedLocation: null,
 			pendingChoiceRefusal: null,
@@ -482,7 +490,7 @@ describe("the connect lifecycle", () => {
 		// The choice stands in the record; a copy-cancel is past it.
 		const read = await readLocationSelection(world.settingsFile);
 		if (read.status !== "ok") throw new Error(`expected a readable record; got ${read.status}`);
-		expect(read.record.pendingChoice?.location).toBe(resolve(target));
+		expect(read.record.pendingChoice?.location).toBe(realTarget);
 		expect(await cancelOperation({ operationId: accepted.operationId })).toEqual({
 			status: "refused",
 			refusal: { code: "operation_not_cancellable" },
@@ -585,8 +593,10 @@ describe("the portable composition", () => {
 		expect(completed.leftBehindBackups).toEqual([{ path: "backups/broken.vtbackup", reason: "unverifiable_backup_archive" }]);
 		expect(completed.pendingLocation).toBeNull();
 		// The completed portable names the package folder it published — the
-		// done screen's open-copy fact, the published answer's own target.
-		expect(completed.publishedLocation).toBe(resolve(target));
+		// done screen's open-copy fact, the published answer's own target
+		// (its REAL path, derived from the filesystem — the package now
+		// exists).
+		expect(completed.publishedLocation).toBe(await realpath(target));
 		expect(completed.pendingChoiceRefusal).toBeNull();
 		expect(completed.restartRequired).toBe(false);
 	});

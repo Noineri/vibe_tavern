@@ -112,7 +112,7 @@ import {
 	type CopyJournal,
 	type CopyJournalRead,
 } from "./copy-journal.js";
-import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail } from "./target-occupancy.js";
+import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail, TARGET_NOT_DIRECTORY_DETAIL } from "./target-occupancy.js";
 import {
 	verifyWindowsPayloadInventory,
 	WINDOWS_EXECUTABLE_NAME,
@@ -348,6 +348,9 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 		// the publication's own, through the ONE read (target-occupancy.ts);
 		// the publication keeps its check as the last guard.
 		const occupancyAtEntry = await readTargetOccupancy(target);
+		if (occupancyAtEntry.kind === "not_directory") {
+			return refused("target_occupied", TARGET_NOT_DIRECTORY_DETAIL);
+		}
 		if (occupancyAtEntry.kind === "occupied") {
 			return refused("target_occupied", targetOccupiedDetail(occupancyAtEntry.entryCount));
 		}
@@ -663,6 +666,9 @@ export async function publishPortablePackage(input: PortablePublicationInput): P
 		// that lands in the window after this check answers the rename's own
 		// EEXIST/ENOTEMPTY below: the same typed refusal, nothing replaced.
 		const occupancyAtPublish = await readTargetOccupancy(target);
+		if (occupancyAtPublish.kind === "not_directory") {
+			return refusedPublication("target_occupied", TARGET_NOT_DIRECTORY_DETAIL);
+		}
 		if (occupancyAtPublish.kind === "occupied") {
 			return refusedPublication("target_occupied", targetOccupiedDetail(occupancyAtPublish.entryCount));
 		}

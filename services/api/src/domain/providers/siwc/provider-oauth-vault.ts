@@ -6,7 +6,7 @@ import { isProviderPlanBindingId } from "@vibe-tavern/domain";
 import { z } from "zod";
 import {
   hasVaultFsCode, prepareVaultRoot, readPrivateVaultFile, stagePrivateVaultFile, syncVaultDirectory,
-  verifyPrivateVaultFile, VaultFileSizeError, VaultPrivacyError,
+  verifyPrivateVaultFile, VaultFileSizeError, VaultPrivacyError, type WindowsVaultOperationRunner,
 } from "./provider-oauth-vault-fs.js";
 
 /** Install-local. Never put this directory in a data export or restore. */
@@ -86,10 +86,10 @@ async function unlinkIfPresent(path: string): Promise<void> {
   }
 }
 
-async function publish(root: string, destination: string, content: string, createOnly: boolean): Promise<boolean> {
+async function publish(root: string, destination: string, content: string, createOnly: boolean, windowsOperation?: WindowsVaultOperationRunner): Promise<boolean> {
   const staged = join(root, `.stage-${crypto.randomUUID()}`);
   try {
-    await stagePrivateVaultFile(root, staged, content);
+    await stagePrivateVaultFile(root, staged, content, windowsOperation);
     if (createOnly) {
       // A hard link publishes the complete host ID without replacing a winner
       // from another process. It is used only for this non-secret identifier.
@@ -111,8 +111,10 @@ async function publish(root: string, destination: string, content: string, creat
 
 /** The caller has already verified identity and owns this local data directory.
  * The vault checks privacy on every use; no credential is materialized into an
- * app profile, backup, log, secondary store, or failed-operation diagnostic. */
-export function createProviderOAuthVault(dataDir: string): ProviderOAuthVault {
+ * app profile, backup, log, secondary store, or failed-operation diagnostic.
+ * `windowsOperation` is an OS-boundary seam for synthetic test fixtures only;
+ * production callers must use the default native owner-only implementation. */
+export function createProviderOAuthVault(dataDir: string, options: { windowsOperation?: WindowsVaultOperationRunner } = {}): ProviderOAuthVault {
   async function withPrivateRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
     try {
       return await run(await prepareVaultRoot(dataDir, PROVIDER_OAUTH_VAULT_DIRECTORY));
@@ -127,18 +129,18 @@ export function createProviderOAuthVault(dataDir: string): ProviderOAuthVault {
   return {
     getHostId: () => withPrivateRoot(async (root) => {
       const path = join(root, HOST_ID_FILE);
-      const existing = await readPrivateVaultFile(root, path, HOST_ID_MAX_BYTES, true);
+      const existing = await readPrivateVaultFile(root, path, HOST_ID_MAX_BYTES, true, options.windowsOperation);
       if (existing !== null) return readHostId(existing);
       const generated = `urn:uuid:${crypto.randomUUID()}`;
-      if (await publish(root, path, generated, true)) return generated;
-      const winner = await readPrivateVaultFile(root, path, HOST_ID_MAX_BYTES, true);
+      if (await publish(root, path, generated, true, options.windowsOperation)) return generated;
+      const winner = await readPrivateVaultFile(root, path, HOST_ID_MAX_BYTES, true, options.windowsOperation);
       if (winner === null) throw new ProviderOAuthVaultError("storage_unavailable");
       return readHostId(winner);
     }),
     read: async (registrationId) => {
       const fileName = credentialFileName(registrationId);
       return withPrivateRoot(async (root) => {
-        const bytes = await readPrivateVaultFile(root, join(root, fileName), CREDENTIAL_FILE_MAX_BYTES, false);
+        const bytes = await readPrivateVaultFile(root, join(root, fileName), CREDENTIAL_FILE_MAX_BYTES, false, options.windowsOperation);
         return bytes === null ? null : readCredential(bytes, registrationId);
       });
     },
@@ -150,15 +152,15 @@ export function createProviderOAuthVault(dataDir: string): ProviderOAuthVault {
       if (Buffer.byteLength(content) > CREDENTIAL_FILE_MAX_BYTES) throw new ProviderOAuthVaultError("invalid_record");
       return withPrivateRoot(async (root) => {
         const path = join(root, fileName);
-        await verifyPrivateVaultFile(root, path, false);
-        await publish(root, path, content, false);
+        await verifyPrivateVaultFile(root, path, false, options.windowsOperation);
+        await publish(root, path, content, false, options.windowsOperation);
       });
     },
     remove: async (registrationId) => {
       const fileName = credentialFileName(registrationId);
       return withPrivateRoot(async (root) => {
         const path = join(root, fileName);
-        if (!(await verifyPrivateVaultFile(root, path, false))) return;
+        if (!(await verifyPrivateVaultFile(root, path, false, options.windowsOperation))) return;
         await unlinkIfPresent(path);
         await syncVaultDirectory(root);
       });

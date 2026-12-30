@@ -27,7 +27,7 @@
  * derivation.
  */
 import { describe, expect, it } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createDb, type AppDb } from "@vibe-tavern/db";
@@ -460,7 +460,9 @@ describe("inspectTarget — unsafe targets", () => {
 			const answer = await inspectTarget(inputFor(world, cased));
 			const refusal = unsafeOf(answer);
 			expect(refusal.reason).toBe("self_copy");
-			if (answer.kind === "unsafe") expect(answer.real).toBe(world.activeRoot);
+			// The REAL path is the fact, derived from the filesystem: the
+			// alias's own spelling may not be the folder's real one.
+			if (answer.kind === "unsafe") expect(answer.real).toBe(await realpath(world.activeRoot));
 		}
 		// On a case-sensitive host the upper-cased spelling is a different
 		// (nonexistent) path — the empty answer there; the fold semantics
@@ -491,10 +493,13 @@ describe("inspectTarget — unsafe targets", () => {
 
 	it("refuses a link that escapes to a safe folder, and reports the real path it lands on", async () => {
 		const world = await freshWorld();
-		const realStore = join(world.root, "real-store");
-		await mkdir(realStore);
+		const store = join(world.root, "real-store");
+		await mkdir(store);
 		const link = join(world.root, "link-store");
-		await makeLink(realStore, link);
+		await makeLink(store, link);
+		// The real end of the link, derived from the filesystem — the fact
+		// the answer's real path must land inside.
+		const realStore = await realpath(store);
 		const answer = await inspectTarget(inputFor(world, join(link, "deeper")));
 		const refusal = unsafeOf(answer);
 		expect(refusal.reason).toBe("link_escape");

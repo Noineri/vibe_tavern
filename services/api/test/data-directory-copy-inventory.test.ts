@@ -632,8 +632,10 @@ describe("buildCopyInventory — the inventory never writes", () => {
 		await put(world.dataDir, "themes/alpha.css", "b");
 		await put(world.dataDir, "characters/char-2/x.png", "c");
 		await put(world.dataDir, "characters/char-1/y.png", "d");
-		const first = await buildCopyInventory(inputFor(world, "portable"));
-		const second = await buildCopyInventory(inputFor(world, "portable"));
+		// Free space belongs to the live volume, not the unchanged tree.
+		const statFree: StatFreeBytes = async () => 1_000_000_000;
+		const first = await buildCopyInventory(inputFor(world, "portable", { statFree }));
+		const second = await buildCopyInventory(inputFor(world, "portable", { statFree }));
 		expect(second).toEqual(first);
 	});
 

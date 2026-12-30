@@ -26,6 +26,18 @@ describe("final test report", () => {
 		},
 	] as const satisfies readonly TestSuiteResult[];
 
+	test("prints every JUnit blocking failure even when Bun diagnostics are truncated", () => {
+		const blocking = Array.from({ length: 39 }, (_, i) => ({
+			file: `test/case-${i}.test.ts`, name: `suite > case ${i}`, message: `failure ${i}`,
+		}));
+		const report = formatTestReport([{
+			name: "api", exitCode: 1, durationMs: 1, stdout: "(fail) one\n", stderr: "", blocking,
+		}]);
+		for (const failure of blocking) {
+			expect(report).toContain(`${failure.file} · ${failure.name} — ${failure.message}`);
+		}
+	});
+
 	test("shows failed output without successful runner noise", () => {
 		// Given
 		const successfulNoise = ["passing noise", "later passing noise"];

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { providerOAuthLaunchPath } from "@vibe-tavern/api-contracts";
 import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE, SIWC_SCOPES } from "@vibe-tavern/domain";
 import { testFetch } from "./test-fetch-seam.js";
+import { createFixtureVault } from "./provider-oauth-vault-io-fixture.js";
 import {
   createOpenAiPlanOAuthFlowManager, FLOW_TTL_MS,
 } from "../src/domain/providers/siwc/openai-plan-oauth.js";
@@ -151,7 +152,7 @@ async function createHarness(options: { keys?: SigningKey[]; discovery?: unknown
   const keys = options.keys ?? [EC_KEY];
   const dataDir = await mkdtemp(join(tmpdir(), "vt-siwc-flow-"));
   const vaultRoot = join(dataDir, PROVIDER_OAUTH_VAULT_DIRECTORY);
-  const vault = createProviderOAuthVault(dataDir);
+  const vault = createFixtureVault(dataDir).vault;
   const hostId = await vault.getHostId();
   const provider = createProviderDouble({
     discovery: options.discovery,

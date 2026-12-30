@@ -17,6 +17,7 @@ import { join } from "node:path";
 import type { ProviderOAuthAccountSummary } from "@vibe-tavern/api-contracts";
 import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE, SIWC_SCOPES } from "@vibe-tavern/domain";
 import { testFetch } from "./test-fetch-seam.js";
+import { createFixtureVault } from "./provider-oauth-vault-io-fixture.js";
 import {
   createOpenAiPlanTokenManager, REVOCATION_ATTEMPTS, REVOCATION_BACKOFF_MS, TOKEN_REFRESH_MARGIN_MS,
 } from "../src/domain/providers/siwc/openai-plan-tokens.js";
@@ -25,7 +26,7 @@ import {
   type ProviderOAuthRegistrationFact,
 } from "../src/domain/providers/siwc/provider-oauth-account-service.js";
 import {
-  createProviderOAuthVault, ProviderOAuthVaultError,
+  ProviderOAuthVaultError,
   type ProviderOAuthCredentialRecord, type ProviderOAuthVault,
 } from "../src/domain/providers/siwc/provider-oauth-vault.js";
 
@@ -192,7 +193,7 @@ async function createHarness(options: {
   authorizeCredential?: (record: ProviderOAuthCredentialRecord) => Promise<boolean>;
 } = {}): Promise<Harness> {
   const vault = options.vault ?? (options.realVault === true
-    ? createProviderOAuthVault(await mkdtemp(join(tmpdir(), "vt-siwc-tokens-")))
+    ? createFixtureVault(await mkdtemp(join(tmpdir(), "vt-siwc-tokens-"))).vault
     : createMemoryVault());
   const provider = createProviderDouble();
   const delays: number[] = [];
@@ -243,7 +244,7 @@ describe("OpenAI ChatGPT-plan token lifecycle", () => {
   });
 
   test("refreshes an expiring token with the documented form-encoded request and rotates the credential", async () => {
-    // Real protected vault: prove the rotation actually persists end to end.
+    // Real vault and disk publication; native Windows ACLs are pinned in provider-oauth-vault.test.
     const h = await createHarness({ realVault: true });
     await h.vault.save(credential({ expiresAt: new Date(NOW + 30_000).toISOString() }));
     const outcome = await h.tokens.getAccessToken(ACCOUNT);

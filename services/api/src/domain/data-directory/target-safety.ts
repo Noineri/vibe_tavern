@@ -117,8 +117,12 @@ function folded(path: string, caseInsensitive: boolean): string {
 
 /** One location as the comparisons see it: resolve-normalized, case-folded
  *  for the comparison itself (the fold is the INPUT's verdict, exactly as
- *  the location policy takes its platform). */
-function sameLocation(left: string, right: string, caseInsensitive: boolean): boolean {
+ *  the location policy takes its platform). Exported for the copy
+ *  operation's admission guard — the SAME comparison decides whether the
+ *  operation's target and its inspection's spelled target are one folder's
+ *  two spellings (copy-operation.ts); a second comparison there would be a
+ *  copy of this knowledge, free to drift from it. */
+export function sameLocation(left: string, right: string, caseInsensitive: boolean): boolean {
 	return folded(resolve(left), caseInsensitive) === folded(resolve(right), caseInsensitive);
 }
 

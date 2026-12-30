@@ -27,7 +27,7 @@
  * reset between tests and the opened databases in afterAll.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Hono } from "hono";
@@ -618,15 +618,18 @@ describe("runRecoveryAction — the first-use choices", () => {
 		// The SAME lifecycle: the id answers on readOperationStatus.
 		const settled = await settledStatus(parsed.operationId);
 		if (settled.status !== "completed") throw new Error(`the copy did not complete: ${JSON.stringify(settled)}`);
+		// The locations are the copy's REAL target, derived from the
+		// filesystem (the copy published it, so the folder answers realpath).
+		const realPortable = await realpath(world.portableDir);
 		expect(settled.action).toBe("move");
-		expect(settled.pendingLocation).toBe(resolve(world.portableDir));
+		expect(settled.pendingLocation).toBe(realPortable);
 		// The first-use copy published the library's new folder — the same
 		// open-copy fact as the move lifecycle's completed arm (DS-12.5).
-		expect(settled.publishedLocation).toBe(resolve(world.portableDir));
+		expect(settled.publishedLocation).toBe(realPortable);
 		expect(settled.restartRequired).toBe(true);
 		// The copy stands at the destination and the first-use completion
 		// named it — the next boot opens the copy.
-		expect((await readRecord(world)).activeLocation).toBe(resolve(world.portableDir));
+		expect((await readRecord(world)).activeLocation).toBe(realPortable);
 	});
 });
 
