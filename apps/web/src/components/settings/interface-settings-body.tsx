@@ -67,7 +67,12 @@ function SettingRow({ mobile, label, icon, stacked = false, spaced = false, chil
   const title = (
     <>
       {icon && <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-s2 text-t2">{icon}</div>}
-      <span className="font-body text-[length:var(--ui-fs)] text-t1">{label}</span>
+      {/* break-keep: a CJK label may break between any two characters, so a row
+          that runs out of width shrinks it to one character per line (主题 in
+          two lines beside the six-theme control on a 375 px phone). keep-all
+          makes the label's minimum its whole self and the control yields — the
+          same arithmetic the unbreakable Russian label always had. */}
+      <span className="break-keep font-body text-[length:var(--ui-fs)] text-t1">{label}</span>
     </>
   );
   return (

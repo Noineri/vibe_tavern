@@ -93,6 +93,14 @@ describe("interface section entry", () => {
     });
   }
 
+  test("the phone preview names the user's side through i18n, never an English literal", () => {
+    // The mock chat above the phone settings named the user "You" in every
+    // locale — an English leftover in the middle of translated copy.
+    const view = render(<Host mobile />);
+    expect(view.getByText("coauthor_author_you")).toBeTruthy();
+    expect(view.queryByText("You")).toBeNull();
+  });
+
   for (const entry of ["desktop-proxy", "desktop-mobile-access", "phone-proxy"] as const) {
     test(`${entry} navigates atomically to Network without obsolete opener props`, () => {
       const mobile = entry === "phone-proxy";
