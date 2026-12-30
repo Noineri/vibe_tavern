@@ -88,6 +88,8 @@ export function CharacterChatsSheet({
 
 				{/* ── Everything below the header: search, chats, branches, ⋮ menus ── */}
 				<CharacterChatsPanel
+					open={true}
+					characterId={characterId}
 					chats={chats}
 					activeChatId={activeChatId}
 					branches={branches}

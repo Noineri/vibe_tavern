@@ -53,6 +53,9 @@ import { cn } from "../../../lib/cn.js";
 import { Ic, Icons } from "../../shared/icons.js";
 import { InlineRenameInput } from "../../shared/InlineRenameInput.js";
 import { SearchInput } from "../../shared/SearchInput.js";
+import { Toggle } from "../../shared/Toggle.js";
+import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
+import { useSidebarChatPreviews } from "../hooks/use-sidebar-chat-previews.js";
 import { ActionSheet, type ActionSheetItem } from "../../shared/ActionSheet.js";
 import { activateBranchAction, renameBranchAction } from "../../../stores/api-actions/chat-actions.js";
 import { useRowActions } from "../hooks/use-row-actions.js";
@@ -79,6 +82,9 @@ const LIST_SIZING = {
 export type CharacterChatsListSizing = keyof typeof LIST_SIZING;
 
 export interface CharacterChatsPanelProps {
+	/** Whether the host is open, including during drawer exit transitions. */
+	open: boolean;
+	characterId: string;
 	/** Mode-filtered chat list for this character. */
 	chats: readonly ChatListItem[];
 	activeChatId: ChatId | null;
@@ -109,12 +115,14 @@ export interface CharacterChatsPanelProps {
 }
 
 export function CharacterChatsPanel({
-	chats, activeChatId, branches, activeBranchId,
+	open, characterId, chats, activeChatId, branches, activeBranchId,
 	withBranches, emptyTitleKey, mode,
 	character, chat, setConfirmDestroy, openChatImport,
 	onSwitchChat, onCreateChat, listSizing = "sheet",
 }: CharacterChatsPanelProps) {
 	const { t, tDynamic } = useT();
+	const previewsVisible = useSidebarDisplayStore((state) => state.previewsVisible);
+	const setPreviewsVisible = useSidebarDisplayStore((state) => state.setPreviewsVisible);
 
 	// ── UI state ──
 	const [chatQuery, setChatQuery] = useState("");
@@ -149,6 +157,11 @@ export function CharacterChatsPanel({
 
 	const q = chatQuery.trim().toLowerCase();
 	const filtered = q ? chats.filter((c) => c.title.toLowerCase().includes(q)) : chats;
+	const previews = useSidebarChatPreviews({
+		enabled: open && mode === "rp" && previewsVisible,
+		characterId,
+		chatIds: filtered.map((chatItem) => chatItem.id),
+	});
 
 	const commitRename = () => {
 		const next = renameDraft.trim();
@@ -187,6 +200,13 @@ export function CharacterChatsPanel({
 					}
 				/>
 			</div>
+
+			{mode === "rp" && (
+				<label className="flex min-h-11 shrink-0 items-center justify-between gap-3 px-3 pb-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t2">
+					<span>{t("sidebar_chat_previews")}</span>
+					<Toggle checked={previewsVisible} onChange={setPreviewsVisible} aria-label={t("sidebar_chat_previews")} />
+				</label>
+			)}
 
 			{/* ── Chat list ── */}
 			<div className={LIST_SIZING[listSizing]}>
@@ -255,6 +275,9 @@ export function CharacterChatsPanel({
 												</button>
 											)}
 										</div>
+										{previews[ch.id]?.text && (
+											<span className="mt-1 truncate text-[calc(var(--ui-fs)-3px)] text-t3" title={previews[ch.id].text}>{previews[ch.id].text}</span>
+										)}
 										{/* For inactive chats — show the active-branch label */}
 										{!isActive && ch.activeBranchLabel && (
 											<span className="mt-0.5 truncate text-[calc(var(--ui-fs)-4px)] text-t4">↳ {ch.activeBranchLabel}</span>

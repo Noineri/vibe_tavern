@@ -278,7 +278,7 @@ interface CharacterScreenProps extends RailCharacterBrowserProps {
 }
 
 function CharacterScreen({
-	screenCharacter, chats, activeChatId, branches, activeBranchId,
+	screenCharacter, open, chats, activeChatId, branches, activeBranchId,
 	mode, withBranches, emptyTitleKey, character, chat, setConfirmDestroy, openChatImport,
 	onBack, onOpenCharacterMenu, onSwitchChat, onCreateChat,
 }: CharacterScreenProps) {
@@ -316,6 +316,8 @@ function CharacterScreen({
 			    takes the remaining height and scrolls. */}
 			<div className="flex min-h-0 flex-1 flex-col pt-2">
 				<CharacterChatsPanel
+					open={open}
+					characterId={screenCharacter.id}
 					chats={sectionChats}
 					activeChatId={activeChatId}
 					branches={branches}
