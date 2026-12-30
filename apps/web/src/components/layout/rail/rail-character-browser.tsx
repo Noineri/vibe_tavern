@@ -152,9 +152,17 @@ function CharactersScreen({
 		<div className="flex min-h-0 flex-1 flex-col">
 			{/* Header — the drawer's 48px row: hamburger, title, «+» and import */}
 			<div className="flex h-[48px] shrink-0 items-center border-b border-border px-3">
-				<div className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3" onClick={onClose}>
+				{/* A real button (RAIL_DRAWER_BUTTONS): inside the drawer popup a
+				    clickable div is dead under a mouse — the swipe dismissal eats
+				    the click. Icon-only, so it carries the drawer-close name. */}
+				<button
+					type="button"
+					aria-label={t("close")}
+					className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3"
+					onClick={onClose}
+				>
 					<Ic.menu />
-				</div>
+				</button>
 				<Drawer.Title className="ml-2 min-w-0 flex-1 whitespace-nowrap font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
 					{t("characters")}
 				</Drawer.Title>

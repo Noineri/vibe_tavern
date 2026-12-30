@@ -161,10 +161,11 @@ describe("CoauthorRail — plug routes to the co-author provider modal (E3)", ()
     act(() => {
       useNavigationStore.setState({ railForceOpen: (useNavigationStore.getState().railForceOpen ?? 0) + 1 });
     });
-    // The drawer popup renders the NavRow cluster (portalled); the NavRow's
-    // label is a text node; collapsed-strip Ico exposes its hint in a tooltip.
+    // The drawer popup renders the NavRow cluster (portalled); the NavRow is a
+    // real button since RAIL_DRAWER_BUTTONS (its label span names it);
+    // collapsed-strip Ico exposes its hint in a tooltip.
     const label = await findByText("provider_settings_tooltip");
-    const row = label.closest("div.cursor-pointer") as HTMLElement | null;
+    const row = label.closest("button") as HTMLElement | null;
     expect(row).not.toBeNull();
     fireEvent.click(row!);
     expect(useModalStore.getState().isCoauthorProviderModalOpen).toBe(true);
@@ -409,8 +410,8 @@ const importControl = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[
 const newChatControl = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="new_chat"]');
 /** Screen-2 header: the character's ⋮ menu. */
 const characterMenuButton = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="sidebar_character_actions"]');
-/** The hamburger — the first tap target of screen 1's header. */
-const hamburger = (view: View) => inDrawer<HTMLElement>(view, "div.cursor-pointer");
+/** The hamburger — screen 1's header toggle; a real button named by the `close` key (RAIL_DRAWER_BUTTONS). */
+const hamburger = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="close"]');
 
 function searchBox(view: View): HTMLInputElement {
   return view.getByPlaceholderText("search_name_placeholder") as HTMLInputElement;

@@ -33,17 +33,22 @@ import { useLastNonNull } from "../../hooks/use-last-non-null.js";
 
 
 function RailRow({ icon, label, active, onClick }: { icon: React.ReactNode; label: string; active?: boolean; onClick: () => void }) {
+  // A real `<button>` (RAIL_DRAWER_BUTTONS — see rail-primitives.tsx): the
+  // drawer's swipe dismissal ignores button targets, and the role/focus/keys
+  // come for free. `text-left` restores the div's rendering (a UA button
+  // centers its text); the rest is the preflight reset, classes verbatim.
   return (
-    <div
+    <button
+      type="button"
       className={cn(
-        "flex min-h-[44px] cursor-pointer items-center rounded-md transition-colors duration-100 active:bg-s3 gap-2.5 px-3 w-full",
+        "flex min-h-[44px] cursor-pointer items-center rounded-md transition-colors duration-100 active:bg-s3 gap-2.5 px-3 w-full text-left",
         active ? "bg-accent-dim text-accent-t" : "text-t3",
       )}
       onClick={onClick}
     >
       <div className="flex h-5 w-5 shrink-0 items-center justify-center">{icon}</div>
       <span className="truncate font-ui text-[calc(var(--ui-fs)-1px)]">{label}</span>
-    </div>
+    </button>
   );
 }
 
@@ -214,10 +219,17 @@ export function Rail({ hidden }: { hidden?: boolean }) {
               <>
                 {/* Header */}
                 <div className="flex h-[48px] shrink-0 items-center border-b border-border px-3">
-                  <div className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3"
-                       onClick={toggle}>
+                  {/* A real button (RAIL_DRAWER_BUTTONS): inside the drawer popup a
+                      clickable div is dead under a mouse — the swipe dismissal eats
+                      the click. Icon-only, so it carries the drawer-close name. */}
+                  <button
+                    type="button"
+                    aria-label={t("close")}
+                    className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3"
+                    onClick={toggle}
+                  >
                     <Ic.menu />
-                  </div>
+                  </button>
                   <Drawer.Title className="ml-2 font-ui text-[calc(var(--ui-fs)+1px)] font-semibold text-t1 tracking-tight truncate">
                     {t("editor")}
                   </Drawer.Title>
