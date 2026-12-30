@@ -51,6 +51,7 @@ import {
 	writeLocationSelection,
 } from "../src/server/data-directory/selection-store.js";
 import {
+	locationSettingsDirName,
 	ZIP_SETTINGS_FILENAME,
 	type SwitchingUnavailableReason,
 } from "../src/server/data-directory/location-policy.js";
@@ -584,7 +585,12 @@ describe("resolveBootDataRoot — the managed precedence", () => {
 		for (const kind of ["inno-setup", "npm"] as const) {
 			const resolution = resolvedOf(await resolveBootDataRoot(bootInput(boot, {}, kind)));
 			expect(resolution.channelDefaultDataDir).toBe(boot.osDefaultDataDir);
-			expect(resolution.settingsFile).toContain("Location");
+			// The settings file lives in the per-user settings directory under
+			// the platform's own name for it — the ONE rule the policy derives
+			// (locationSettingsDirName: `VibeTavernLocation` on Windows/macOS,
+			// `vibe-tavern-location` on Linux) — with the channel's own
+			// `<kind>.json` name.
+			expect(resolution.settingsFile).toContain(locationSettingsDirName(process.platform));
 			expect(resolution.settingsFile).toContain(`${kind}.json`);
 		}
 	});

@@ -245,10 +245,17 @@ describe("prepareBootDataLocation — the open-for-writing version refresh (DS-3
 		expect(await Bun.file(libraryStampPath(planted.dataDir)).text()).toBe(before);
 	});
 
-	it("a failed refresh never blocks the start — a read-protected stamp file leaves the bytes as they were", async () => {
+	it("a read-protected stamp file never blocks the start — the refresh is all-or-nothing: refused where the platform refuses it, landed where it does not", async () => {
 		const planted = await plantedLibrary();
 		const stampFile = libraryStampPath(planted.dataDir);
 		const before = await Bun.file(stampFile).text();
+		// The read-only file mode IS the runtime-derived protection on both
+		// platforms (on Windows it sets the read-only attribute). A read-only
+		// containing DIRECTORY is not usable here: the boot's writability
+		// probe (probeLocationWritable) refuses a read-only root BEFORE the
+		// refresh is ever reached — the probe's own boundary, pinned by
+		// first-use.test.ts — so the only protection that reaches the
+		// refresh is the stamp file's own.
 		await chmod(stampFile, 0o444);
 
 		let outcome: PendingRestoreOutcome | undefined;
@@ -259,12 +266,26 @@ describe("prepareBootDataLocation — the open-for-writing version refresh (DS-3
 			thrown = error;
 		}
 
+		// The promise, on every platform: a refresh that cannot write is
+		// logged and the start continues — never a refused boot, never a
+		// half-written stamp.
 		expect(thrown).toBeNull();
 		expect(outcome?.status).toBe("no-marker");
-		// The refresh was skipped, not silently half-done: the stamp's bytes
-		// stand as the previous version wrote them.
-		expect(await Bun.file(stampFile).text()).toBe(before);
-		expect((await readLibraryStamp(planted.dataDir))?.appVersion).toBeNull();
+		if (process.platform === "win32") {
+			// Windows honors the read-only attribute on the atomic write's
+			// rename TARGET: the refresh fails, the boot catches it — the
+			// stamp's bytes stand as the previous version wrote them.
+			expect(await Bun.file(stampFile).text()).toBe(before);
+			expect((await readLibraryStamp(planted.dataDir))?.appVersion).toBeNull();
+		} else {
+			// POSIX rename(2) replaces a read-only file when the containing
+			// directory is writable: the refresh SUCCEEDS through the ONE
+			// atomic write — the same token, this build's version. The start
+			// was never blocked and the stamp was never torn.
+			const stamp = await readLibraryStamp(planted.dataDir);
+			expect(stamp?.libraryToken).toBe(planted.activeIdentity.libraryToken);
+			expect(stamp?.appVersion).toBe(getCurrentVersion());
+		}
 		await chmod(stampFile, 0o644);
 	});
 

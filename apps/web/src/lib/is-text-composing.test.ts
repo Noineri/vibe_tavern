@@ -1,6 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { join } from "node:path";
-import { API, ScriptKind } from "typescript/sync";
+import { API, ScriptKind } from "typescript/async";
 import type { Node, SourceFile } from "typescript/ast";
 import { SyntaxKind } from "typescript/ast";
 import * as tsIs from "typescript/ast/is";
@@ -32,8 +32,12 @@ describe("isTextComposing", () => {
 // ─── The ZH-24 sweep ─────────────────────────────────────────────────────────
 //
 // Every non-test .tsx under apps/web/src is parsed with the TypeScript
-// compiler's own parser (typescript/sync — the repo's devDependency; the AST
-// is walked, never matched with a regex over source text), and every JSX
+// compiler's own parser (typescript/async — the repo's devDependency; the
+// ASYNC client speaks JSON-RPC over ordinary stdio pipes and runs under
+// `bun test` on every platform, where the sync client reads libuv handles
+// off the spawned compiler's streams that Bun on Linux does not provide;
+// the AST is walked, never matched with a regex over source text), and
+// every JSX
 // element whose `onKeyDown` handler compares a key with "Enter" or "Tab"
 // must either reference `isTextComposing` or be a non-text element named in
 // the NON_TEXT_ALLOWLIST below, each entry with its reason.
@@ -314,21 +318,32 @@ function analyzeSource(path: string, sourceFile: SourceFile): KeydownSite[] {
 
 let parserApi: API | undefined;
 
-/** The TypeScript compiler's parser, once per test process. */
+/** The TypeScript compiler's parser, once per test process — the ASYNC
+ *  client: it talks JSON-RPC over ordinary stdio pipes to the spawned
+ *  compiler, needing no libuv handle on the child's streams, so it starts
+ *  under `bun test` on every platform (the sync client's `_handle.fd`
+ *  probe of the child streams is Windows-only under Bun). */
 function parser(): API {
   parserApi ??= new API();
   return parserApi;
 }
 
+afterAll(async () => {
+  // The async client holds a spawned compiler process for the worker's
+  // lifetime — released so the pool's next file inherits no child.
+  await parserApi?.close();
+  parserApi = undefined;
+});
+
 /** Parse each { path, content } entry and collect its unguarded sites. The
  *  entries may be the real tree or a scratch copy — the caller decides. */
-function analyzeEntries(entries: readonly { path: string; content: string }[]): KeydownSite[] {
+async function analyzeEntries(entries: readonly { path: string; content: string }[]): Promise<KeydownSite[]> {
   const api = parser();
   const sites: KeydownSite[] = [];
   for (const entry of entries) {
-    const retained = api.createSourceFile(entry.path, entry.content, { scriptKind: ScriptKind.TSX });
+    const retained = await api.createSourceFile(entry.path, entry.content, { scriptKind: ScriptKind.TSX });
     sites.push(...analyzeSource(entry.path, retained.sourceFile));
-    retained.dispose();
+    await retained.dispose();
   }
   return sites;
 }
@@ -391,15 +406,15 @@ describe("the ZH-24 sweep: Enter/Tab keydown sites and the IME guard", () => {
     const guard = "if (isTextComposing(e)) return;";
     expect(original.indexOf(guard)).toBeGreaterThanOrEqual(0);
     const spliced = original.replace(guard, "");
-    const sites = analyzeEntries([{ path: "components/chat/message-slots/objective-zone.tsx", content: spliced }]);
+    const sites = await analyzeEntries([{ path: "components/chat/message-slots/objective-zone.tsx", content: spliced }]);
     expect(sites).toEqual([
       { file: "components/chat/message-slots/objective-zone.tsx", line: expect.any(Number), tags: ["input"] },
     ]);
   });
 
-  it("the detector's semantics — what counts as an Enter/Tab keydown site", () => {
+  it("the detector's semantics — what counts as an Enter/Tab keydown site", async () => {
     const entry = (path: string, content: string): { path: string; content: string } => ({ path, content });
-    const sites = analyzeEntries([
+    const sites = await analyzeEntries([
       entry("unguarded-input.tsx", 'export const A = () => <input onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }} />;'),
       entry("guarded-input.tsx", 'export const B = () => <input onKeyDown={(e) => { if (isTextComposing(e)) return; if (e.key === "Enter") e.preventDefault(); }} />;'),
       entry("unguarded-textarea-case.tsx", 'export const C = () => <textarea onKeyDown={(e) => { switch (e.key) { case "Tab": e.preventDefault(); break; default: break; } }} />;'),
