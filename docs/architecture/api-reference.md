@@ -81,9 +81,9 @@ Delete a character and all associated data.
 
 ### `GET /api/characters/:characterId/export`
 
-Export character as SillyTavern V2/V3 PNG card.
+Export character as a SillyTavern V2/V3 card.
 
-**Response:** Binary PNG with embedded character JSON.
+**Response:** JSON — the character card; the PNG with the embedded card is written in the browser (`apps/web/src/lib/png-writer.ts`).
 
 ### `PATCH /api/characters/:characterId/archive`
 
@@ -194,7 +194,7 @@ Select which alternate greeting to use.
 
 Delete a chat and all associated data.
 
-**Response:** 204 No Content (empty body).
+**Response:** `200` with a JSON body — the result of the deletion; not an empty `204`.
 
 ### `POST /api/chats/:chatId/clone`
 
@@ -2177,6 +2177,63 @@ The server re-resolves the scope and refuses with `409` and the stable reason `p
 The result's `estimatedFreeableBytes` is what the run really released (OF-2): a reclamation of the chunks that lost a part is not counted as freed and `chunkReclaimFailed` is `true` (the rest is reclaimed after the next restart); while the trace-storage v2 conversion is in flight the result keeps the preview's numbers and the flag is `false`.
 
 **Non-2xx:** `400` (a body that is not JSON or fails the schema — including a missing or empty `previewToken` and an out-of-range `olderThanDays`); `409` with `error.details.reason: "preview_stale"` (the confirmed set no longer matches the current one).
+
+---
+
+## Data directory (the library's folder and a portable copy)
+
+The surface Settings → Data uses to move the library, connect another one and publish a portable copy (AD-040; the rules are in [the backend architecture](backend.md#data-directory)).
+The wire shapes are declared once in `packages/api-contracts/src/schemas/data-directory-schema.ts` and `data-directory-recovery-schema.ts`; the contract's names are re-exported by `services/api/src/api/contract/data-directory-api.ts`.
+Answers carry counts, bytes, paths and stable refusal codes — never a sentence, a token, a key or a file's contents; the interface owns the sentences, one per code.
+
+**The guard.** `/api/data-directory/*` and `/api/fs/*` answer only a direct local request (`requireDirectLocal`, one predicate with the recovery and mobile-access gates): a remote client gets the local gate's refusal, whatever token it holds.
+An unknown `/api` path that no route answered gets the API's own 404 JSON, never the SPA shell (DS-18).
+
+### `GET /api/data-directory/capability`
+
+What this launch can do with the data folder — the Data block's ground truth.
+The managed arm carries `installKind`, the `activeLocation` with its kind, the staged `pendingSwitch`, the `previousLocation`, the `override`'s provenance, the settings fallback and `portableCopyAvailable`; the unavailable arm names the unmanaged channel (Docker, a dev launch, Android); the local gate answers `remote` for a non-local client.
+
+### `POST /api/data-directory/inspect`
+
+Body: `{ action: "move" | "connect" | "portable", path }` — the ONE preview a candidate target goes through; nothing is written to the target.
+A safe target answers the counts, the bytes (`sourceBytes`, `requiredBytes`, `freeBytes`, `programBytes`, `dataBytes`), the backups that would stay behind, and mints an opaque `previewId` bound server-side to this action and the target's baseline facts.
+A refused target answers a named `code` of the shared refusal vocabulary — the current, nested, in-use, application, link-escape, unavailable, damaged, newer and unwritable families, with the occupied target and the insufficient capacity among them.
+`freeBytes` is the free space of the target or of its nearest existing ancestor (DS-17); `null` when the volume cannot answer.
+
+### `POST /api/data-directory/confirm`
+
+Body: `{ previewId }` and nothing else — the schema is strict, a path key is refused on the wire: the user confirms what she was shown.
+`accepted` mints the `operationId` and states `restartRequired` (true for a move or a connect, false for a portable copy); `refused` names `folder_changed` (the target changed after the preview), `preview_unknown` or `busy`.
+
+### `POST /api/data-directory/operations/status` and `POST /api/data-directory/operations/cancel`
+
+Body: `{ operationId }` — the lifecycle is keyed by the confirmation's id and nothing else; the operations are process-scoped.
+The status carries the phase, the file and byte counters, the active and pending locations and the restart requirement; its terminal arms are `completed`, `stopped` (both folders unchanged), `failed` (the cause and the partial copy's path) and `unknown`.
+Cancel answers `cancel_requested` — the operation stops at the next phase boundary — or refuses `operation_not_cancellable` once the library is published: a published library is never un-published.
+
+### `POST /api/data-directory/switch/cancel`
+
+Body: `{ operationId }` — the capability's `pendingSwitch.operationId`.
+`cancelled` clears the pending choice and leaves the active location untouched; an id that binds no pending switch refuses `switch_unknown`.
+
+### `POST /api/data-directory/override/remove`
+
+Body: empty — the action is bound to this installation's own override, never to a path.
+First the override's root is recorded as the active location (its refusal is the answer, and the variable stays); then `VIBE_TAVERN_DATA_DIR` leaves the user-level Windows environment.
+`accepted` carries the recorded location; a machine-level variable refuses `override_machine_env` and is never touched.
+
+### The recovery-mode routes (a refused start)
+
+Served by the recovery app beside its own backup-recovery routes, under the same local guard.
+`GET /api/data-directory/recovery/status` — the state the boot refused with (`location_missing` for a folder on a drive that is not connected) with the facts its sentences need — the folder, the settings file, the previous and the default locations — and the `actions` it offers; on a first use it is the choice with the detected library's facts and sizes.
+`POST /api/data-directory/recovery/action` — Body: `{ action, confirm? }`.
+`retry` re-runs the boot in this process (`restartRequired: false`); `find_folder` opens the chooser and answers `no_selection` when it is cancelled; the two-step actions demand `confirm: true` — `false` refuses `confirmation_required`; an action that starts a copy (`copy_here`) answers the `operationId`.
+
+### `POST /api/fs/open-path`
+
+Body: `{ path }` — opens ONE client-named existing absolute directory in the operating system's file manager (the "open the copy's folder" action); a relative or missing path is refused.
+Its sisters under the same gate: `POST /api/fs/native-dialog` (the system folder dialog) and `POST /api/fs/open-data-dir` (the data directory).
 
 ---
 

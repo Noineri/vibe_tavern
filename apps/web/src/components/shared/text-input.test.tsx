@@ -125,3 +125,20 @@ describe("FS-2 primitives carry the canon by default", () => {
 		expect(field.type).toBe("text");
 	});
 });
+
+/** ZH-22: the field forwards a caller's `onKeyDown` untouched — a keydown
+ *  that belongs to an IME composition must not reach it, while the same key
+ *  after the composition ends still does. The guard lives once in the
+ *  primitive, for every single-line field. */
+describe("TextInput — IME composition guard (ZH-22)", () => {
+	it("a composing Enter never reaches the caller's onKeyDown; the same key after the composition does", () => {
+		const seen: string[] = [];
+		const { getByRole } = render(<TextInput onKeyDown={(event) => { seen.push(event.key); }} />);
+		const el = getByRole("textbox") as HTMLInputElement;
+		fireEvent.keyDown(el, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(el, { key: "Enter", keyCode: 229 });
+		expect(seen).toEqual([]);
+		fireEvent.keyDown(el, { key: "Enter" });
+		expect(seen).toEqual(["Enter"]);
+	});
+});

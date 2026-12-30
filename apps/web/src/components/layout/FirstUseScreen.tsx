@@ -32,7 +32,9 @@
  * contract's "hands control to a fresh boot" and the recovery retry's own
  * law; refused → the refusal's line under the options — the copy's room ask
  * renders first_use_not_enough_space with its requiredBytes, every other
- * mapped code renders the inspection vocabulary's agreed sentence).
+ * mapped code renders the inspection vocabulary's agreed sentence, and a
+ * code with no sentence of its own renders no line at all — DS-13.5: the
+ * wire-only and unknown codes never ride another code's sentence).
  */
 
 import { useState } from "react";
@@ -98,6 +100,10 @@ export function FirstUseScreen({ status, onChoose }: FirstUseScreenProps) {
 	const [selected, setSelected] = useState<DataDirectoryRecoveryAction>(status.actions[0]);
 	const [inFlight, setInFlight] = useState(false);
 	const [refusal, setRefusal] = useState<DataDirectoryRefusal | null>(null);
+	// The refusal line's sentence — null for a code with no sentence of its
+	// own (DS-13.5): the wire-only and unknown codes draw no line at all, a
+	// code never rides another code's sentence.
+	const refusalLine = refusal === null ? null : dataRefusalSentence(refusal, t);
 
 	const handleContinue = (): void => {
 		setRefusal(null);
@@ -165,8 +171,8 @@ export function FirstUseScreen({ status, onChoose }: FirstUseScreenProps) {
 							);
 						})}
 					</div>
-					{refusal !== null && (
-						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{dataRefusalSentence(refusal, t)}</div>
+					{refusalLine !== null && (
+						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{refusalLine}</div>
 					)}
 					<div className="flex flex-wrap items-center justify-center gap-3">
 						<button className="api-save-btn" onClick={handleContinue} disabled={inFlight}>

@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect } from "react";
 import { cn } from "../../lib/cn.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 import { useT } from "../../i18n/context.js";
 
 const MinusIcon = () => (
@@ -139,6 +140,10 @@ export function NumberInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // A composing Enter confirms the input method's candidate text, not the
+    // user's commit — it blurs nothing; leave the event to the IME (see the
+    // shared predicate; ZH_CN_LOCALE_PLAN, ZH-23).
+    if (isTextComposing(e)) return;
     if (e.key === "ArrowUp") {
       e.preventDefault();
       adjustValue(step);

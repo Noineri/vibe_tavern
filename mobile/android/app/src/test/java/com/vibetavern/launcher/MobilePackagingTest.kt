@@ -241,13 +241,4 @@ class MobilePackagingTest {
         )
         assertEquals(2, Regex("\\blaunchServer\\(").findAll(serverService).count())
     }
-
-    private fun findRepoRoot(start: File): File {
-        var current: File? = start
-        while (current != null) {
-            if (File(current, "package.json").isFile) return current
-            current = current.parentFile
-        }
-        error("Could not locate the Vibe Tavern repository root from $start")
-    }
 }

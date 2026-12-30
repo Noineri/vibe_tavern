@@ -19,7 +19,7 @@
  * close in `afterAll` (the DB suite's own rule).
  */
 import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -34,11 +34,12 @@ import {
 	type CopyOperationInput,
 	type CopyOperationResult,
 } from "../src/domain/data-directory/copy-operation.js";
-import { copyOperationPaths, claimCopyOperation, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
+import { copyOperationPaths, claimCopyOperation, readCopyJournal, recordCopyPhase, type CopyClaim } from "../src/domain/data-directory/copy-journal.js";
 import { beginPortableCompositionMovement, endPortableCompositionMovement } from "../src/domain/data-directory/portable-composition-guard.js";
 import { inspectTarget, type TargetInspection, type TargetInspectionInput } from "../src/domain/data-directory/target-inspection.js";
 import { confirmInitialSelection, identityForLibraryToken, mintLibraryIdentity, newSelectionRecord, readLocationSelection, writeLocationSelection } from "../src/server/data-directory/selection-store.js";
 import { LIBRARY_STAMP_FILENAME, readLibraryStamp, writeLibraryStamp } from "../src/server/data-directory/library-stamp.js";
+import { getCurrentVersion } from "../src/server/updater.js";
 import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging, type RestoreHoldState } from "../src/domain/backup/restore-hold.js";
 import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
 import { createRestoreHoldMiddleware } from "../src/server/restore-hold-middleware.js";
@@ -208,8 +209,13 @@ describe("the same-PC journey — a verified target is published, the source sta
 		// The identity rode: the published library's own stamp carries the
 		// source's token, and the result's confirmed identity is the copied
 		// library's (the corrections' line — read from the copy, not the source).
+		// The publication is the copy's own write (DS-3b): the published stamp
+		// names THIS build's version, and the source's own stamp stays as it
+		// was (a pre-DS-3b write — the version fact null there).
 		const targetStamp = await readLibraryStamp(world.target);
 		expect(targetStamp?.libraryToken).toBe(SOURCE_TOKEN);
+		expect(targetStamp?.appVersion).toBe(getCurrentVersion());
+		expect((await readLibraryStamp(world.dataDir))?.appVersion).toBeNull();
 		expect(result.confirmedIdentity.libraryToken).toBe(SOURCE_TOKEN);
 		expect(result.target).toBe(world.preview.target.real);
 
@@ -294,9 +300,11 @@ describe("the same-PC journey — a verified target is published, the source sta
 		const targetStamp = await readLibraryStamp(world.target);
 		if (targetStamp === null) throw new Error("the minted stamp did not land in the published copy");
 		// The minted token is the published library's own — the source keeps
-		// nothing (it had nothing), and the confirmed identity names it.
+		// nothing (it had nothing), and the confirmed identity names it. The
+		// mint carries the running version (DS-3b).
 		expect(targetStamp.libraryToken).toBe(result.confirmedIdentity.libraryToken);
 		expect(targetStamp.libraryToken).not.toBe(SOURCE_TOKEN);
+		expect(targetStamp.appVersion).toBe(getCurrentVersion());
 	});
 
 	it("portable copy: the access material never rides, the pairings disconnect, no choice is staged", async () => {
@@ -463,7 +471,9 @@ describe("the coordination — nothing starts beside the exclusive boundary", ()
 			.use("*", createRestoreHoldMiddleware())
 			.get("/probe", (c) => c.json({ reached: "get" }))
 			.post("/probe", (c) => c.json({ reached: "post" }))
-			.post("/api/backup/upload", (c) => c.json({ reached: "upload" }));
+			.post("/api/backup/upload", (c) => c.json({ reached: "upload" }))
+			.post("/api/data-directory/operations/status", (c) => c.json({ reached: "progress poll" }))
+			.post("/api/data-directory/operations/cancel", (c) => c.json({ reached: "cancel" }));
 		try {
 			const read = await app.request("/probe");
 			expect(read.status).toBe(200);
@@ -474,6 +484,14 @@ describe("the coordination — nothing starts beside the exclusive boundary", ()
 			// The owner's repair path passes, exactly as under the restore hold.
 			const upload = await app.request("/api/backup/upload", { method: "POST" });
 			expect(upload.status).toBe(200);
+			// The copy's OWN lifecycle routes pass — the progress poll and the
+			// cancel request reach their handlers while the copy runs (held,
+			// the progress bar froze for the whole move and the stop button
+			// answered failure; found by the built-artifact matrix smoke).
+			const progress = await app.request("/api/data-directory/operations/status", { method: "POST" });
+			expect(progress.status).toBe(200);
+			const stop = await app.request("/api/data-directory/operations/cancel", { method: "POST" });
+			expect(stop.status).toBe(200);
 		} finally {
 			busy = false;
 			await first;
@@ -509,14 +527,39 @@ describe("the reservation — a second operation never lands on the same target"
 	it("refuses a target that changed after the preview — never publishes onto it", async () => {
 		const world = await freshWorld();
 		await confirmSourceRecord(world);
-		// A foreign file lands in the destination between the preview and
-		// the operation: the recheck answers a different world.
+		// The destination came to EXIST between the preview and the
+		// operation — an empty directory where the preview saw none: the
+		// recheck answers a different world. (An OCCUPIED target answers
+		// DS-7b's own earlier refusal, pinned below.)
 		await mkdir(world.target, { recursive: true });
-		await writeFile(join(world.target, "foreign.txt"), "not ours");
 		const refused = refusedOf(await runCopyOperation(inputFor(world)));
 		expect(refused.reason).toBe("target_changed_after_preview");
-		// Nothing was touched: the foreign file stands exactly as planted.
+		// Nothing was touched: the directory stands exactly as planted.
+		expect((await readdir(world.target)).length).toBe(0);
+	});
+
+	it("refuses an OCCUPIED target with target_occupied at once — before any byte is staged (DS-7b)", async () => {
+		const world = await freshWorld();
+		await confirmSourceRecord(world);
+		// A foreign file lands in the destination between the preview and
+		// the operation: the target is occupied, not merely changed.
+		await mkdir(world.target, { recursive: true });
+		await writeFile(join(world.target, "foreign.txt"), "not ours");
+		const streamed: string[] = [];
+		const refused = refusedOf(await runCopyOperation(inputFor(world, {
+			onFileStreamed: async (relativePath) => {
+				streamed.push(relativePath);
+			},
+		})));
+		expect(refused.reason).toBe("target_occupied");
+		// Not one file streamed: the refusal answered before the staging
+		// began, with the publication's own wording (one spelling).
+		expect(streamed).toEqual([]);
+		expect(refused.detail).toBe("the target holds 1 entry that are not this operation's — never replaced");
+		// The foreign contents stand exactly as planted; the fresh claim
+		// released — nothing durable beside them.
 		expect(await Bun.file(join(world.target, "foreign.txt")).text()).toBe("not ours");
+		expect(await readCopyJournal(world.target)).toMatchObject({ status: "missing" });
 	});
 
 	it("refuses a source whose stamp a newer Vibe Tavern wrote and cannot be read", async () => {

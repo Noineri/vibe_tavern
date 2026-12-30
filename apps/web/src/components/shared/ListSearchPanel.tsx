@@ -31,6 +31,7 @@
 import { useRef, useState, useMemo } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { cn } from "../../lib/cn.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 import { SearchInput } from "./SearchInput.js";
 import { ScrollArea } from "./scroll-area.js";
 
@@ -80,6 +81,10 @@ function TagCombobox({
   }
 
   function handleTagKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    // A composing Enter confirms the IME's candidate text, not the user's
+    // tag commit — leave the event to the IME (see the shared predicate;
+    // ZH_CN_LOCALE_PLAN, ZH-24).
+    if (isTextComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       // Prefer an exact filtered match, else the first suggestion, else the raw input.

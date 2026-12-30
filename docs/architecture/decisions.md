@@ -528,6 +528,12 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 
 **Implementation:** See [Adding a new language](../guides/adding-a-language.md). The registry lives at `apps/web/src/i18n/registry.ts`; translations at `apps/web/src/i18n/locales/<id>.json`.
 
+**Note of 2026-12-29:** three statements of this decision describe the layer it replaced.
+Since the move to i18next, the locale JSON is not loaded dynamically — every locale's resource is bundled in `apps/web/src/i18n/i18n.ts` (`RESOURCES`) and initialized synchronously, so `getT()` serves store actions before React mounts; `LocaleProvider` still needs no change.
+The registry holds three locales, `zh-cn` added with a lower-case region suffix: i18next canonicalizes it to `zh-CN` and rejects it against `supportedLngs`, so `i18nInitOptions(lng)` carries `lowerCaseLng: true`, pinned by `i18n.test.ts`.
+And a parity test, `apps/web/src/i18n/locales.test.ts`, holds every registered locale against English — "one JSON file + one registry entry" is true only for a file that is complete on arrival.
+The third locale's own guide is [The Simplified Chinese locale](../guides/zh-cn-locale.md).
+
 **Related:** AD-021's theme counterpart is implicit — there is no ADR for the theme registry (it predates the decisions log), but `themes/registry.ts` is the direct template. AD-022 (Flexible Layouts over Fixed Widths) covers the layout half of i18n.
 
 ---
@@ -535,6 +541,10 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 ## AD-022: Flexible Layouts over Fixed Widths for Translated Text
 
 **Context:** The UI ships in English and Russian, with Russian text running roughly 20–30% longer than English for the same meaning — compound words, longer affixes, and unabbreviable grammatical forms (e.g. "настройки" vs "settings", "продолжить историю" vs "continue the story"). Any container sized to the English string — a fixed `w-[110px]` dropdown, a `min-w` button, a two-word-per-line segment control — clips, wraps ugly, or overflows in Russian. This is not a translation problem; it is a layout problem that every language addition will surface in a different shape (German compounds, French articles, etc.). Before this decision it was addressed ad hoc, container by container, which meant each new string was a latent layout bug waiting for a non-English locale.
+
+**Note of 2026-12-29:** a third locale changes the premise in one way.
+Simplified Chinese is shorter than English, so a label that fits in Russian fits in it; but Chinese breaks between any two characters, so a sentence in a narrow column wraps where English and Russian do not.
+The verification below is made in `zh-cn` too where a change touches a sentence, not a label.
 
 **Options considered:**
 
@@ -557,7 +567,7 @@ Dependencies flow strictly downward: `api/` → `runtime/` → `domain/` → `in
 
 **Trade-off:** Content-driven sizing can produce minor visual jitter when switching languages (a button that's 110px in English becomes 140px in Russian). This is accepted and preferable to clipping. Where visual stability matters (e.g. a row of equal-width segment controls), size all siblings to the widest via `flex-1` so they grow together, rather than pinning one to a fixed width.
 
-**Verification requirement:** Any change touching UI text containers must be checked at mobile width in both `en` and `ru` before merge — Russian's 20–30% length delta surfaces most reliably in the narrow viewport. Use the Playwright MCP server (`browser_resize` to mobile, then `browser_snapshot`) for this, or `bun run dev:web` with the viewport toggled.
+**Verification requirement:** Any change touching UI text containers must be checked at mobile width in `en` and `ru` before merge — Russian's 20–30% length delta surfaces most reliably in the narrow viewport — and in `zh-cn` too where the change touches a sentence in a narrow column. Use the Playwright MCP server (`browser_resize` to mobile, then `browser_snapshot`) for this, or `bun run dev:web` with the viewport toggled.
 
 **Implementation:** See [Adding a new language — Layout & text length](../guides/adding-a-language.md#layout--text-length). The concrete do/don't examples live there.
 
@@ -1106,3 +1116,21 @@ The preview has no asset-file facts and may ask for a chat whose only difference
 **Evidence:** `services/api/test/branch-merge-matrix-*.test.ts` (every scenario under every policy, cell by cell), `branch-merge-chat-kinds.test.ts` (the kinds; the preview's agreement with the apply — a chat whose backup is merely older keeps its local tail under `take-backup` beside a replaced character), `branch-merge-keep-branches.test.ts` (the keep and the refusal), `branch-merge-incoming-branches.test.ts` (the arrivals, the re-anchoring), and the client's `restore-backup-block-merge-chips.test.tsx`.
 
 **Revisit trigger:** a provenance record for deleted messages — a tail could then be verified as a continuation; a second root branch per chat.
+
+## AD-040: The Library's Folder Is a Recorded Choice; a Copy Switches at Restart
+
+**Context:** The library lived at one fixed per-user path. The owner wanted it movable — to another disk, to a removable drive, and as a self-contained portable copy — without a user ever losing a library or booting an empty one by surprise (`DATA_DIRECTORY_SWITCH_PLAN`, 2026-12).
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Move the folder in place | Rename the directory while the app runs | A half-done rename leaves two damaged halves; across volumes a move is a copy anyway |
+| Ask for the path at every start | Resolve the library from a setting alone | A missing drive boots an empty library the user never chose |
+| **A recorded choice, copied first, switched at restart** | Inspect the target, copy beside it, publish, record the pending choice; the next boot resolves it | Needs a record per channel, an identity stamp and a recovery screen — all built in this plan |
+
+**Decision:** The location is resolved in a fixed order — the `VIBE_TAVERN_DATA_DIR` override, the selection record's active location, the channel default (the installed channels take the per-user location, the ZIP `<programDir>/data`). Every change goes through one preview and a confirmation that carries only the preview's id; the copy writes beside the target and publishes at the end; a move or a connect applies at the next start, the source folder is retained, and the record keeps it as the previous location. The library carries a stamp — a token and the app version that last wrote it — and a return checks that token. A boot that cannot resolve the record refuses into the recovery app instead of creating an empty library. A portable copy is a self-contained package — program, payload manifest, record and a copy of the library — independent of its source from the moment it boots.
+
+**Trade-off:** The switch waits for a restart; a copy costs the library's size in disk space until the retained source is removed by hand.
+
+**Evidence:** `scripts/smoke-windows-zip.ts` and `scripts/smoke-windows-zip-matrix.ts` on the built archive; a run on a real USB flash drive and an upgrade of a real v1.5.1 installation (the plan's execution log, 2026-12-28).
+
+**Revisit trigger:** a second user on one machine sharing one library; a library larger than any single volume.

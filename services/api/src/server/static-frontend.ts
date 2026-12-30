@@ -80,6 +80,11 @@ export function resolveStaticDirRoutes(config: {
  * serveStatic, the embedded lookup with the SPA fallback and the missing-asset
  * 404, comments traveling with their code. The final `app.all("*", …)` 404
  * catch-all stays with each caller.
+ *
+ * DS-18: the SPA fallback passes the `/api` prefix through — an unmatched
+ * GET to `/api` or `/api/*` reaches the caller's final 404 JSON, never the
+ * shell. Both callers own that catch-all; this module never repeats the
+ * 404 sentence.
  */
 export async function mountStaticFrontend(
 	app: Hono,
@@ -141,8 +146,22 @@ export async function mountStaticFrontend(
 		const embeddedEtags = new Map<string, string>();
 
 		// SPA fallback + embedded-file lookup + clear 404 for missing assets.
-		app.get("*", async (c) => {
+		app.get("*", async (c, next) => {
 			const { pathname } = new URL(c.req.url);
+			// An /api path is never the SPA's to answer: no API route matched,
+			// so the request belongs to the caller's final `app.all("*")` 404
+			// JSON — a client asking for a route this app does not mount must
+			// get that named refusal, not the shell masquerading as the answer
+			// (DS-18: the fallback used to claim every unmatched GET, so
+			// `GET /api/definitely-not-a-route` answered 200 text/html and the
+			// client failed with a JSON parse error instead of the 404). The
+			// embedded lookup below is behind this guard too — an embedded copy
+			// must not answer an /api path either. On the recovery app the
+			// not-ready handler sits BEFORE this mount, so its unknown /api
+			// traffic is already answered and never reaches here.
+			if (pathname === "/api" || pathname.startsWith("/api/")) {
+				return next();
+			}
 			// Embedded lookup (serves files baked into the .exe). Wins only when
 			// serveStatic above didn't finalize — i.e. disk static is absent or
 			// the file isn't on disk.

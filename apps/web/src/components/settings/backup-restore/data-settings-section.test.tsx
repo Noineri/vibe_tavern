@@ -2780,6 +2780,10 @@ describe("the preparation's steps display (OF-13)", () => {
 
   test("a page opened while a preparation runs shows the same display, and its completion flips to the notice", async () => {
     progressAnswer = PROGRESS_STAGING;
+    // The route answers the running record ONCE (the display's frame) and
+    // parks the next ask — the completion below releases it (the running
+    // time pin's shape).
+    parkProgressAfterFirst = true;
     const view = render(<DataSettingsSection />);
     // Before the first poll: nothing (the panel is the poll's answer, never
     // a guess).
@@ -2798,9 +2802,21 @@ describe("the preparation's steps display (OF-13)", () => {
 
     // The completion: the staged fact flips THIS page to the restart
     // notice, exactly like the page that confirmed the restore — and the
-    // panel is gone with it.
+    // panel is gone with it. The flip rides the poll's NEXT answer — the
+    // very ask the route parks — so the parked ask IS the completion the
+    // component awaits: flip the answer, release the ask, and the flip
+    // lands with no timing in its path at all (the old shape awaited it
+    // through `findByText`, whose 1 s default bound equals the poll's own
+    // production interval — zero margin by construction, and the full
+    // suite's eight-worker load pushed the flip past the bound and lost
+    // the race).
+    await waitFor(() => expect(releaseProgress).not.toBeNull(), { timeout: 3000 });
     progressAnswer = PROGRESS_STAGED;
-    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+    await act(async () => {
+      releaseProgress?.();
+      await drainMicrotasks();
+    });
+    expect(view.getByText("settings_data_restore_staged_title")).toBeTruthy();
     expect(view.queryByText("restore_progress_title")).toBeNull();
     // The notice's own /health wait took the page over: the poll keeps
     // asking (the answer script is dry, so the ask parks — the healthCalls

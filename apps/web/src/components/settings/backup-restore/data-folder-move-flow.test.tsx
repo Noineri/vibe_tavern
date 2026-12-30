@@ -26,6 +26,9 @@
  *   arms the finalizing hold in the switching phase.
  * Wire paths are built from a drive constant — synthetic string data,
  * nothing on disk.
+ *
+ * forks: 1 — data-folder-move-flow.refusals.test.tsx (the DS-13.5 refusal
+ * pins; this file sat at the 800-line ratchet when they arrived).
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
@@ -104,16 +107,18 @@ function runningStatus(phase: string, filesDone = 0, filesTotal: number | null =
 		bytesTotal: filesTotal === null ? null : 200,
 		activeLocation: ACTIVE_ROOT,
 		pendingLocation: null,
+		publishedLocation: null,
 		restartRequired: true,
 	};
 }
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
-/** The one fetch boundary: the six routes the journey can ask, each
- *  answering what the test set (or failing loudly when unset — dom-env's
- *  failOnNetwork guard would). The inspect route reads the request's
- *  action, since the move flow and the open stage hit it in turn. */
+/** The one fetch boundary: the seven routes the journey can ask (the
+ *  staged frame's switch cancel joined at DS-13.6), each answering what
+ *  the test set (or failing loudly when unset — dom-env's failOnNetwork
+ *  guard would). The inspect route reads the request's action, since the
+ *  move flow and the open stage hit it in turn. */
 let capabilityRoute: Route | null = null;
 let nativeDialogRoute: Route | null = null;
 let inspectRoute: Route | null = null;
@@ -337,7 +342,11 @@ describe("DataFolderMoveFlow", () => {
 		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stop"));
 		await waitFor(() => expect(status.release).not.toBeNull());
 		fireEvent.click(view.getByText("settings_data_move_stop"));
-		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stopped_title"));
+		// The stop only requests the cancellation; the panel flips when the
+		// status poll answers `stopped` (RESTORE_PROGRESS_POLL_INTERVAL_MS =
+		// 1s — the flow's own documented shape), so the wait must cover a
+		// full poll cadence like the section's other poll-driven waits.
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stopped_title"), { timeout: 3000 });
 		expect(view.baseElement.textContent).toContain("settings_data_move_stopped_body");
 	});
 
@@ -359,6 +368,10 @@ describe("DataFolderMoveFlow", () => {
 		// real i18n (this harness's raw-key t() drops params), so the cause
 		// table is pinned directly — disk_full names its agreed sentence.
 		expect(MOVE_FAILURE_CAUSE_KEYS.disk_full).toBe("settings_data_move_cause_disk_full");
+		// DS-13.5: the copy walk's and the staging conflict's own sentences
+		// ride the {cause} table — the failed panel can meet both mints.
+		expect(MOVE_FAILURE_CAUSE_KEYS.unmappable_path).toBe("settings_data_refused_unmappable_path");
+		expect(MOVE_FAILURE_CAUSE_KEYS.newer_stamp_unreadable).toBe("settings_data_refused_newer_stamp");
 		expect(view.baseElement.textContent).toContain("settings_data_move_hint_disk_full");
 		expect(view.baseElement.textContent).toContain("settings_data_move_failed_untouched");
 		// «Попробовать снова» re-inspects the same folder — a fresh binding.
@@ -459,7 +472,7 @@ describe("DataFolderMoveFlow", () => {
 		expect(view.baseElement.textContent).toBe("");
 	});
 
-	it("an unavailable chooser performs no work either", async () => {
+	it("an unavailable chooser stands the local pick frame up — no work until a typed path is confirmed (DS-13.6)", async () => {
 		const dialog: { release: ((body: Record<string, unknown>) => void) | null } = { release: null };
 		nativeDialogRoute = () =>
 			new Promise<Response>((resolve) => {
@@ -474,9 +487,11 @@ describe("DataFolderMoveFlow", () => {
 		await waitFor(() => expect(dialog.release).not.toBeNull());
 		if (dialog.release === null) throw new Error("the dialog ask never went out");
 		dialog.release({ available: false });
-		await act(async () => {});
+		// The frame replaces the missing dialog (this journey's own title);
+		// on its own it performs no work — nothing is inspected until the
+		// user types and confirms (the frame's own tests drive that hand-off).
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_pick_title"));
 		expect(inspectCount).toBe(0);
-		expect(view.baseElement.textContent).toBe("");
 	});
 
 	it("while the override variable sets the folder, the preview carries the override note", async () => {
@@ -516,6 +531,7 @@ describe("DataFolderMoveFlow", () => {
 				bytesCopied: 200,
 				activeLocation: ACTIVE_ROOT,
 				pendingLocation: TARGET,
+				publishedLocation: TARGET,
 				pendingChoiceRefusal: null,
 				leftBehindBackups: [],
 				restartRequired: true,
@@ -709,6 +725,7 @@ describe("DataFolderMoveFlow — the RU interface", () => {
 				bytesCopied: 200,
 				activeLocation: ACTIVE_ROOT,
 				pendingLocation: TARGET,
+				publishedLocation: TARGET,
 				pendingChoiceRefusal: null,
 				leftBehindBackups: [],
 				restartRequired: true,

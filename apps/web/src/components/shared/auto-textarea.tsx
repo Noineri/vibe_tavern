@@ -18,6 +18,7 @@ import {
  *  escape hatch is the explicit `bare` mode below. */
 import { cn, } from "../../lib/cn.js";
 import { monoMod, textareaCls } from "../../lib/field-tokens.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 import { ScrollArea } from "./scroll-area.js";
 
 /** Native HTML textarea attributes that AutoTextarea doesn't consume itself. */
@@ -263,8 +264,13 @@ export function AutoTextarea({
   // Keyboard navigation while the popup is open. The textarea keeps focus; we
   // intercept arrows / Enter / Tab / Escape and drive the popup directly, so
   // cmdk's own focus model (which would steal focus from the field) isn't used.
+  // ZH-22: every keydown passes through here, so the IME guard lives at this
+  // one top — a composing key belongs to the input method and must reach
+  // neither the caller's `onKeyDown` below nor the popup's own key actions,
+  // and the event is left untouched for the IME (lib/is-text-composing.ts).
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (isTextComposing(e)) return;
       if (!acOpen || !macroAutocomplete) {
         onKeyDown?.(e);
         return;

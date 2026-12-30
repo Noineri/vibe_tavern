@@ -9,6 +9,7 @@ import { RecoveryStartAnywayDialog } from "./components/layout/RecoveryStartAnyw
 import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
 import { FirstUseScreen } from "./components/layout/FirstUseScreen.js";
 import { DataLocationRecoveryScreen } from "./components/layout/DataLocationRecoveryScreen.js";
+import { ProgramReadonlyNotice } from "./components/layout/program-readonly-notice.js";
 import { TooltipProvider } from "./components/shared/Tooltip.js";
 import { Logo } from "./components/shared/Logo.js";
 import { useSessionStore } from "./stores/session-store.js";
@@ -146,6 +147,12 @@ export function App() {
   return (
     <TooltipProvider delayDuration={200}>
       <AppShell />
+      {/* DS-14.3: the read-only program folder's one-time start notice —
+          mounted beside the shell so it floats over every section on a
+          normal boot; it draws nothing unless the capability arm carries
+          the settings fallback, and never on the screens above (a failed
+          boot has its own surfaces). */}
+      <ProgramReadonlyNotice />
     </TooltipProvider>
   );
 }

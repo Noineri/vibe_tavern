@@ -62,7 +62,8 @@ export function MobileSettings({ open, onClose }: MobileSettingsProps) {
 						<div className="px-3 pt-2 pb-3">
 							<div className="mb-1.5 flex items-center gap-2">
 								<div className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-s3 font-body text-[calc(var(--ui-fs)-5px)] italic text-t3">U</div>
-								<span className="font-ui text-[calc(var(--ui-fs)-3px)] font-medium text-t2">You</span>
+								{/* The user's side of the mock chat carries the same name the co-author thread puts above the user's own message — translated, like the copy around it. */}
+								<span className="font-ui text-[calc(var(--ui-fs)-3px)] font-medium text-t2">{t("coauthor_author_you")}</span>
 							</div>
 							<div className="my-0.5 rounded-md bg-user-bg user-message-fill rp-user-message-fill px-3 py-2.5">
 								<div className="font-body text-[length:var(--mfs)] leading-[1.55] text-t1 opacity-90">

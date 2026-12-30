@@ -28,6 +28,17 @@
  * version's token when the shape is valid (the library's ID outlives the
  * build that stamped it) and never writes over it.
  *
+ * The stamp also names the app version (DS-3b of the data-directory switch
+ * plan): `appVersion` beside the token — the version of the Vibe Tavern
+ * that LAST wrote the stamp. It is written by every mint, by the copy's
+ * publication, and refreshed in place (`refreshLibraryStampVersion`)
+ * when a boot opens the confirmed library for writing by a version the
+ * stamp does not name. The field is optional at format version 1
+ * (unchanged): a stamp written without it reads as `appVersion: null`, a
+ * stamp with it stays readable, and a newer format version's fields are
+ * never interpreted (the token carve-out below is the only cross-version
+ * read).
+ *
  * The stamp TRAVELS with the library — a copy or a portable clone carries
  * it, because it is the library's identity, not an install's state. That
  * is why it is deliberately NOT on DATA_DIR_EXCLUSIONS while the
@@ -62,6 +73,19 @@ export interface LibraryStamp {
 	/** The confirmed library's token — the same UUID as the selection
 	 *  record's activeIdentity.libraryToken at the moment of confirmation. */
 	readonly libraryToken: string;
+	/** The app version of the Vibe Tavern that last wrote this stamp
+	 *  (DS-3b) — null when the stamp carries no field (a pre-DS-3b stamp,
+	 *  or a non-string value: the fact is display metadata, never a gate). */
+	readonly appVersion: string | null;
+}
+
+/** The stamp's app-version fact, read leniently: a non-empty string
+ *  answers itself; anything else — the field absent (a pre-DS-3b stamp),
+ *  empty, or not a string — answers null. ONE extraction for both
+ *  readers. */
+function stampAppVersionOf(raw: Record<string, unknown>): string | null {
+	const value = raw["appVersion"];
+	return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function isJsonObject(raw: unknown): raw is Record<string, unknown> {
@@ -81,7 +105,7 @@ export function parseLibraryStamp(raw: unknown): LibraryStamp | null {
 	if (formatVersion !== LIBRARY_STAMP_FORMAT_VERSION) return null;
 	const libraryToken = raw["libraryToken"];
 	if (typeof libraryToken !== "string" || !UUID_PATTERN.test(libraryToken)) return null;
-	return { formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken };
+	return { formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken, appVersion: stampAppVersionOf(raw) };
 }
 
 export function libraryStampPath(dataDir: string): string {
@@ -111,7 +135,15 @@ export async function readLibraryStamp(dataDir: string): Promise<LibraryStamp | 
  *  invalid — never overwritten and never minted over, so the confirming
  *  operation refuses rather than re-stamp another build's file. */
 export type LibraryIdentityRead =
-	| { readonly status: "reusable"; readonly libraryToken: string }
+	| {
+			readonly status: "reusable";
+			readonly libraryToken: string;
+			/** The stamp's app version — read for THIS build's own format
+			 *  version only; a newer format version's fields are never
+			 *  interpreted (the token is the carve-out's only read), so its
+			 *  answer is null here. */
+			readonly appVersion: string | null;
+	  }
 	| { readonly status: "none" }
 	| { readonly status: "newer-unreadable" };
 
@@ -122,7 +154,7 @@ export type LibraryIdentityRead =
  *  everything else is the mint set. */
 export function parseLibraryStampIdentity(raw: unknown): LibraryIdentityRead {
 	const strict = parseLibraryStamp(raw);
-	if (strict !== null) return { status: "reusable", libraryToken: strict.libraryToken };
+	if (strict !== null) return { status: "reusable", libraryToken: strict.libraryToken, appVersion: strict.appVersion };
 	if (!isJsonObject(raw)) return { status: "none" };
 	const formatVersion = raw["formatVersion"];
 	if (typeof formatVersion !== "number" || !Number.isInteger(formatVersion)) return { status: "none" };
@@ -131,7 +163,9 @@ export function parseLibraryStampIdentity(raw: unknown): LibraryIdentityRead {
 	if (typeof libraryToken !== "string" || !UUID_PATTERN.test(libraryToken)) {
 		return { status: "newer-unreadable" };
 	}
-	return { status: "reusable", libraryToken };
+	// The newer format's TOKEN is the carve-out's only read — its other
+	// fields belong to a format this build does not know; never interpreted.
+	return { status: "reusable", libraryToken, appVersion: null };
 }
 
 /** The disk's truth for the CONFIRMATION path — the marker reader's
@@ -156,8 +190,13 @@ export async function readLibraryIdentity(dataDir: string): Promise<LibraryIdent
  * directory is created when absent (a fresh library's first durable write
  * can be this one), and the write is atomic — a crash mid-write leaves the
  * previous bytes or no stamp, never a torn one.
+ *
+ * `appVersion` (DS-3b) rides beside the token when the caller names it —
+ * every production writer passes the ONE accessor's answer
+ * (`getCurrentVersion`); without it the bytes are the pre-DS-3b shape,
+ * whose absent field reads as null.
  */
-export async function writeLibraryStamp(dataDir: string, libraryToken: string): Promise<void> {
+export async function writeLibraryStamp(dataDir: string, libraryToken: string, appVersion?: string): Promise<void> {
 	if (!UUID_PATTERN.test(libraryToken)) {
 		throw validation("a library stamp's token must be a UUID", {
 			reason: "invalid_library_token",
@@ -166,6 +205,30 @@ export async function writeLibraryStamp(dataDir: string, libraryToken: string): 
 	}
 	const stampPath = libraryStampPath(dataDir);
 	await mkdir(dataDir, { recursive: true });
-	const stamp = `${JSON.stringify({ formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken }, null, 2)}\n`;
+	const stamp = `${JSON.stringify(
+		appVersion === undefined
+			? { formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken }
+			: { formatVersion: LIBRARY_STAMP_FORMAT_VERSION, libraryToken, appVersion },
+		null,
+		2,
+	)}\n`;
 	await writeFileAtomic(selectionTempPath(stampPath), stampPath, stamp);
+}
+
+/**
+ * The open-for-writing refresh (DS-3b): a boot that opens the confirmed
+ * library for writing rewrites a stamp that names another version — or no
+ * version at all (a pre-DS-3b stamp) — with the running version, the
+ * token never changing, through the ONE atomic write. An absent or
+ * unreadable stamp answers false (nothing this build refreshes); a NEWER
+ * format version answers false without a write (the strict reader refuses
+ * it — never overwritten, the module header's law). A failed write
+ * propagates: the caller owns the never-blocks rule (the boot pass catches
+ * and logs it — the version fact is never worth a refused start).
+ */
+export async function refreshLibraryStampVersion(dataDir: string, runningVersion: string): Promise<boolean> {
+	const stamp = await readLibraryStamp(dataDir);
+	if (stamp === null || stamp.appVersion === runningVersion) return false;
+	await writeLibraryStamp(dataDir, stamp.libraryToken, runningVersion);
+	return true;
 }

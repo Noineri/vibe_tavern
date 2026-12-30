@@ -29,6 +29,7 @@ import type { ChatControllerActions } from "../../../hooks/use-chat-controller.j
 import type { ConfirmDestroyDialog } from "../../../stores/character-store.js";
 import { canDeleteActiveBranch, formatShortDate } from "../sidebar-utils.js";
 import { openDeleteBranchConfirm } from "../../../lib/branch-sidechat-confirm.js";
+import { buttonRowProps } from "./rail-primitives.js";
 
 /** The slice of the chat controller the block's two actions call. */
 export type BranchActionsController = Pick<ChatControllerActions, "handleFork" | "handleDeleteActiveBranch">;
@@ -80,14 +81,18 @@ export function ChatBranchesBlock({
 				{branches.map((b) => {
 					const isActiveBranch = b.id === activeBranchId;
 					const isRenaming = renamingBranchId === b.id;
+					// One activate callback for the click AND the keyboard (RAIL_DRAWER_BUTTONS):
+					// the row stays a div (it contains its ⋮ button), so it is a button by role.
+					const activateBranch = () => { if (!isRenaming) onActivate(b.id); };
 					return (
 						<div
 							key={b.id}
+							{...buttonRowProps(activateBranch)}
 							className={cn(
 								"relative flex min-h-[44px] cursor-pointer items-center gap-1 rounded-md py-1 pl-2 transition-colors active:bg-s3",
 								isActiveBranch && "bg-accent-dim",
 							)}
-							onClick={() => { if (!isRenaming) onActivate(b.id); }}
+							onClick={activateBranch}
 						>
 							<div className={cn("absolute -left-3 top-1/2 h-[2px] w-2.5 -translate-y-1/2", isActiveBranch ? "bg-accent" : "bg-border")} />
 							<div className="flex min-w-0 flex-1 flex-col">

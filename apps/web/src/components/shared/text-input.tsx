@@ -1,6 +1,7 @@
 import type { UseFormRegisterReturn } from "react-hook-form";
 import { cn } from "../../lib/cn.js";
 import { inputCls, monoMod, readonlyMod } from "../../lib/field-tokens.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 
 export type TextInputProps = Omit<React.ComponentProps<"input">, "className"> & {
   /** Optional extension appended AFTER the canon base. Omit it and the
@@ -31,11 +32,19 @@ export type TextInputProps = Omit<React.ComponentProps<"input">, "className"> & 
  * Read-only styling is automatic: passing the standard HTML `readOnly`
  * attribute appends `readonlyMod` (cursor + dimming), replacing the four
  * hand-smears the provider forms carried. */
-export function TextInput({ className, mono, register, type = "text", ...rest }: TextInputProps) {
+export function TextInput({ className, mono, register, type = "text", onKeyDown, ...rest }: TextInputProps) {
+  // ZH-22: a composing keydown belongs to the IME, not the app — the
+  // caller's handler must not run, and the event is left to the input
+  // method (lib/is-text-composing.ts). The guard sits after the register
+  // spread so the passthrough-then-register order stays as documented.
   return (
     <input
       {...rest}
       {...(register ?? {})}
+      onKeyDown={(event) => {
+        if (isTextComposing(event)) return;
+        onKeyDown?.(event);
+      }}
       type={type}
       className={cn(inputCls, mono && monoMod, rest.readOnly && readonlyMod, className)}
     />

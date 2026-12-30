@@ -1,4 +1,5 @@
 import { cn } from "../../lib/cn.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 
 export type InlineRenameInputProps = Omit<React.ComponentProps<"input">, "className"> & {
   /** Optional extension appended AFTER the canon base (same composition
@@ -24,10 +25,17 @@ export type InlineRenameInputProps = Omit<React.ComponentProps<"input">, "classN
  * with the caller (see SidebarChatRename / SidebarBranchRename): seeding the
  * draft, Enter/blur commit, Escape cancel, stopPropagation on row clicks.
  */
-export function InlineRenameInput({ className, type = "text", ...rest }: InlineRenameInputProps) {
+export function InlineRenameInput({ className, type = "text", onKeyDown, ...rest }: InlineRenameInputProps) {
+  // ZH-22: a composing keydown belongs to the IME, not the app — the
+  // caller's commit/abort handler must not run, and the event is left to
+  // the input method (lib/is-text-composing.ts).
   return (
     <input
       {...rest}
+      onKeyDown={(event) => {
+        if (isTextComposing(event)) return;
+        onKeyDown?.(event);
+      }}
       type={type}
       className={cn(
         "w-full min-w-0 rounded border border-accent bg-s2 px-2 py-[5px] font-ui text-[calc(var(--ui-fs)-2px)] text-t1 outline-none placeholder:text-t3/60",

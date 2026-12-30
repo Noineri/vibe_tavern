@@ -6,7 +6,11 @@
  * its null branch (no hint line, the title stays); the refused copy's room
  * ask rendering first_use_not_enough_space with the refusal's own
  * requiredBytes; Continue disabled while the choice is in flight and
- * re-armed by a refused answer.
+ * re-armed by a refused answer; the DS-13.5 sentences — unmappable_path
+ * with the offender's path, newer_stamp_unreadable — and the wire-only
+ * confirmation_required drawing no line at all; the accepted-to-reload law
+ * pinned (DS-14.2's observation): restartRequired reloads exactly once with
+ * the button held, without it the button re-arms and nothing reloads.
  *
  * i18n: the shared co-load seam with the first-use keys registered for
  * interpolation — the rendered strings are the bundled EN templates (the
@@ -45,6 +49,9 @@ installI18nContextSeam({
 		// refusal mapping — the unavailable code's agreed sentence renders on
 		// this screen too.
 		"settings_data_open_refused_unavailable",
+		// DS-13.5: the two ex-station codes render their own sentences here.
+		"settings_data_refused_unmappable_path",
+		"settings_data_refused_newer_stamp",
 	],
 });
 
@@ -58,9 +65,37 @@ import type { DataDirectoryRecoveryActionOutcome, FirstUseRecoveryStatus } from 
 
 const originalLanguage = i18next.language;
 
+// ── The accepted-to-reload law's Location stub ───────────────────────────────
+// The sibling recovery file's helper (happy-dom keeps `reload` on
+// Location's prototype: an own configurable property shadows it for the
+// test, and the original goes back after every test — R3's law).
+
+const originalReload = window.location.reload.bind(window.location);
+let reloadCalls = 0;
+
+function stubReload(): void {
+	reloadCalls = 0;
+	Object.defineProperty(window.location, "reload", {
+		value: (): void => {
+			reloadCalls += 1;
+		},
+		writable: true,
+		configurable: true,
+	});
+}
+
+function restoreReload(): void {
+	Object.defineProperty(window.location, "reload", {
+		value: originalReload,
+		writable: true,
+		configurable: true,
+	});
+}
+
 afterEach(() => {
 	chooseAction.mockClear();
 	chooseAction.mockImplementation(async () => ({ kind: "failed" }));
+	restoreReload();
 });
 
 afterAll(async () => {
@@ -179,6 +214,88 @@ describe("FirstUseScreen", () => {
 		const view = renderScreen();
 		fireEvent.click(view.getByText("Continue"));
 		await waitFor(() => expect(view.getByText(`Not enough space here: ${formatBytes(REFUSED_BYTES)} is needed.`)).toBeDefined());
+		view.unmount();
+	});
+
+	// ── The DS-13.5 refusal sentences ─────────────────────────────────────
+
+	test("the unmappable-path refusal renders its own sentence with the offender's path", async () => {
+		chooseAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "unmappable_path", path: "characters\\a<b>.png" },
+		}));
+		const view = renderScreen();
+		fireEvent.click(view.getByText("Continue"));
+		await waitFor(() =>
+			expect(
+				view.getByText("The file characters\\a<b>.png cannot be copied with its name to that folder. Rename it or choose another folder."),
+			).toBeDefined(),
+		);
+		view.unmount();
+	});
+
+	test("the unreadable newer stamp renders its own sentence", async () => {
+		chooseAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "newer_stamp_unreadable" },
+		}));
+		const view = renderScreen();
+		fireEvent.click(view.getByText("Continue"));
+		await waitFor(() =>
+			expect(
+				view.getByText("This data was made by a newer Vibe Tavern, and this version cannot read its mark. Update Vibe Tavern."),
+			).toBeDefined(),
+		);
+		view.unmount();
+	});
+
+	test("a wire-only code draws no refusal line — confirmation_required renders nothing", async () => {
+		chooseAction.mockImplementation(async () => ({
+			kind: "refused",
+			refusal: { code: "confirmation_required" },
+		}));
+		const view = renderScreen();
+		fireEvent.click(view.getByText("Continue"));
+		// The answer settled refused with no sentence of its own: the button
+		// re-arms and NO line stands — a code never rides another code's
+		// sentence (the danger line is the screen's only .text-danger).
+		await waitFor(() => expect((view.getByText("Continue").closest("button") as HTMLButtonElement).disabled).toBe(false));
+		expect(view.container.querySelector(".text-danger")).toBeNull();
+		view.unmount();
+	});
+
+	// ── The accepted-to-reload law (FirstUseScreen.tsx's accepted branch,
+	//    pinned as DS-14.2 observed it missing) ────────────────────────────
+
+	test("an accepted choice with restartRequired reloads exactly once and holds the button", async () => {
+		stubReload();
+		chooseAction.mockImplementation(async () => ({
+			kind: "accepted",
+			action: "copy_here",
+			operationId: "op-first-use-1",
+			restartRequired: true,
+		}));
+		const view = renderScreen();
+		fireEvent.click(view.getByText("Continue"));
+		await waitFor(() => expect(reloadCalls).toBe(1));
+		// The fresh boot owns the screen now: the button stays held so no
+		// second choice can race the hand-over.
+		expect((view.getByText("Continue").closest("button") as HTMLButtonElement).disabled).toBe(true);
+		view.unmount();
+	});
+
+	test("an accepted choice without restartRequired reloads nothing and re-arms the button", async () => {
+		stubReload();
+		chooseAction.mockImplementation(async () => ({
+			kind: "accepted",
+			action: "start_fresh",
+			operationId: null,
+			restartRequired: false,
+		}));
+		const view = renderScreen();
+		fireEvent.click(view.getByText("Continue"));
+		await waitFor(() => expect((view.getByText("Continue").closest("button") as HTMLButtonElement).disabled).toBe(false));
+		expect(reloadCalls).toBe(0);
 		view.unmount();
 	});
 

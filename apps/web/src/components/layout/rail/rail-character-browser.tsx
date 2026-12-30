@@ -174,9 +174,10 @@ function CharactersScreen({
 		<div className="flex min-h-0 flex-1 flex-col">
 			{/* Header actions wrap together when large type needs another row. */}
 			<div className="flex min-h-[48px] shrink-0 flex-wrap items-center justify-between gap-y-1 border-b border-border px-3">
-				<div className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3" onClick={onClose}>
+				{/* A real button keeps drawer dismissal working under a mouse. */}
+				<button type="button" aria-label={t("close")} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3" onClick={onClose}>
 					<Ic.menu />
-				</div>
+				</button>
 				<Drawer.Title className="ml-2 min-w-0 grow [overflow-wrap:anywhere] font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
 					{t("characters")}
 				</Drawer.Title>

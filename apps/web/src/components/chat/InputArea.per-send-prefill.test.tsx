@@ -273,3 +273,29 @@ describe('desktop image warning (CA-1h2)', () => {
     expect(fakeData.chat.handleSend).toHaveBeenCalledTimes(1);
   });
 });
+
+/** ZH-22: the chat composer forwards its send/cancel keydown through
+ *  AutoTextarea — a composing Enter is the IME's confirmation of the text
+ *  being typed, not the user's send. It must reach nothing (no
+ *  preventDefault, no handleSend), while the same key after the composition
+ *  ends still sends. Pinned here through the composer itself, so the guard
+ *  cannot drift out of the primitive without this going red. */
+describe('InputArea — composing Enter (ZH-22)', () => {
+  it('a composing Enter sends nothing; the same Enter after the composition sends', () => {
+    // Only the composer surface: drop the prefill bubble so the chat line is
+    // the one field under test.
+    fakeData.perSendPrefillSupported = false;
+    fakeData.draft = 'Still typing';
+    fakeData.canSend = true;
+    const view = render(<InputArea />);
+    const composer = view.getByPlaceholderText('placeholder') as HTMLTextAreaElement;
+    // Both composition shapes: the isComposing flag, and Safari's keyCode-229
+    // placeholder for the real key.
+    fireEvent.keyDown(composer, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(composer, { key: 'Enter', keyCode: 229 });
+    expect(fakeData.chat.handleSend).not.toHaveBeenCalled();
+    // The same key once the composition has ended.
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    expect(fakeData.chat.handleSend).toHaveBeenCalledTimes(1);
+  });
+});

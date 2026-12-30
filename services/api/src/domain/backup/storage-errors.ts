@@ -37,6 +37,7 @@
  */
 
 import { statfs } from "node:fs/promises";
+import { dirname } from "node:path";
 import { DomainError } from "../../shared/errors.js";
 
 // ─── The classifier ──────────────────────────────────────────────────────────
@@ -99,10 +100,41 @@ export type StatFreeBytes = (path: string) => Promise<number>;
  * free space for unprivileged writers. Verified against the installed Bun
  * (1.4.4) before this module was written; Bun answers `node:fs/promises`
  * `statfs` with the volume's real numbers.
+ *
+ * A destination folder usually does not exist yet (a move, a connect or a
+ * portable preview names the folder the copy will create), and `statfs`
+ * refuses a missing path with ENOENT — so the probe walks up to the
+ * NEAREST EXISTING ANCESTOR (DS-17, the owner's decision of 2026-12-28)
+ * and answers that folder's numbers: the volume the new folder will be
+ * created on. `statfs` answers a file's path with the file's volume the
+ * same way, so a nearest existing "ancestor" that is a FILE answers its
+ * volume too — a folder cannot be created under a file and that failure
+ * surfaces later as the copy's own error; the probe's only job is the
+ * volume's bytes. The walk uses the running platform's `dirname` (on
+ * Windows the drive letter and UNC shares terminate it). Only a MISSING
+ * path walks: every other refusal (a denied permission, an I/O error) is
+ * the probe's answer and keeps the caller's "cannot answer" handling. A
+ * blank path and a path whose every ancestor is missing (an unmounted
+ * volume's root) stay refusals — there is no volume to ask.
  */
 export const statFreeBytes: StatFreeBytes = async (path) => {
-	const stats = await statfs(path);
-	return Number(stats.bavail) * Number(stats.bsize);
+	if (path === "") throw new Error("the free-space probe needs a path to ask");
+	let candidate = path;
+	for (;;) {
+		try {
+			const stats = await statfs(candidate);
+			return Number(stats.bavail) * Number(stats.bsize);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException | null | undefined)?.code !== "ENOENT") throw error;
+		}
+		const parent = dirname(candidate);
+		if (parent === candidate) {
+			// Even the volume root is missing — no volume answers for this
+			// path. Keep the refusal; the caller proceeds unprobed.
+			throw new Error(`the free-space probe found no existing ancestor of ${path}`);
+		}
+		candidate = parent;
+	}
 };
 
 /**

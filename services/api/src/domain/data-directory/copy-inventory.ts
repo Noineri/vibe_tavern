@@ -299,6 +299,114 @@ function isAccessMaterialEntryPath(entryPath: string): boolean {
 	return entryPath.split("/").some((segment) => isAccessMaterialSegment(segment));
 }
 
+/** Why a backup file does not ride a portable copy — the inventory's
+ *  family and its own offender row: what `buildCopyInventory` refuses or
+ *  collects, and what the composition's data movement answers as a
+ *  left-behind row. */
+export interface CopyBackupArtifactVerdict {
+	readonly reason: CopyLeftBehindBackupReason;
+	readonly offender: CopyRefusalOffender;
+}
+
+/** One portable verification of a file in the app's backups territory:
+ *  only an artifact this build can vouch for rides. A `.vtbackup` must
+ *  be a manifest archive of this build's format whose manifest lists no
+ *  access material and whose zip directory owns every entry it carries;
+ *  an updater pre-update snapshot is the updater's own named recovery
+ *  point; anything else names itself in the refusal. A legacy or
+ *  foreign zip cannot be vouched for without extracting it — and one
+ *  made before the backup button may carry a raw vault — so the plan's
+ *  line answers for it: refuse the clone, never drop silently, never
+ *  ship the bytes. The app's-backups-territory gate is INSIDE (the ONE
+ *  gate — the data root's own backups folder and the backups folders of
+ *  recognized prior-install trees; a user folder merely NAMED backups
+ *  deeper in the content is never verified): null there, and null for
+ *  every file this build can vouch for. The inventory
+ *  (`buildCopyInventory`) refuses or collects the verdict; the portable
+ *  composition's data movement (`stagePortableData`) leaves the file out
+ *  and answers its left-behind row — the ONE classification, never a
+ *  second one (owner, 2026-12-27). */
+export async function verifyBackupArtifact(dataDir: string, file: WalkedCopyFile, caseInsensitive: boolean): Promise<CopyBackupArtifactVerdict | null> {
+	const childSegments = file.relativePath.split("/");
+	if (!insideRecognizedBackupsFolder(childSegments.slice(0, -1), caseInsensitive)) return null;
+	const name = childSegments[childSegments.length - 1];
+	if (isPreUpdateSnapshotName(name)) return null;
+	if (!name.toLowerCase().endsWith(".vtbackup")) {
+		return {
+			reason: "unrecognized_backup_file",
+			offender: {
+				path: file.relativePath,
+				detail: "the file is not a Vibe Tavern backup archive or update snapshot",
+			},
+		};
+	}
+	const archivePath = join(dataDir, ...childSegments);
+	const entryNames = await listZipEntryNames(archivePath);
+	if (entryNames === null) {
+		return {
+			reason: "unverifiable_backup_archive",
+			offender: {
+				path: file.relativePath,
+				code: "unreadable_archive",
+				detail: "the archive's zip directory cannot be read",
+			},
+		};
+	}
+	const manifestRaw = await readArchiveManifestJson(archivePath);
+	if (manifestRaw === null) {
+		return {
+			reason: "unverifiable_backup_archive",
+			offender: {
+				path: file.relativePath,
+				code: "no_manifest",
+				detail: "the archive carries no readable backup manifest (a legacy or foreign zip)",
+			},
+		};
+	}
+	let manifest: ReturnType<typeof parseManifest>;
+	try {
+		manifest = parseManifest(manifestRaw);
+	} catch (error) {
+		// parseManifest's own refusal reasons are the codes to carry
+		// (invalid_manifest, newer_format_version — the validator's
+		// vocabulary, one situation, one code).
+		const reason = error instanceof DomainError && typeof error.details?.reason === "string" ? error.details.reason : "invalid_manifest";
+		return {
+			reason: "unverifiable_backup_archive",
+			offender: {
+				path: file.relativePath,
+				code: reason,
+				detail: error instanceof Error ? error.message : String(error),
+			},
+		};
+	}
+	const carried = manifest.entries.find((entry) => isAccessMaterialEntryPath(entry.path));
+	if (carried !== undefined) {
+		return {
+			reason: "backup_archive_access_material",
+			offender: {
+				path: file.relativePath,
+				detail: `the archive's manifest lists ${carried.path} — access material no Vibe Tavern backup carries`,
+			},
+		};
+	}
+	const listed = new Set(manifest.entries.map((entry) => entry.path));
+	const unlisted = entryNames.find(
+		(entryName) => entryName !== "manifest.json" && !entryName.endsWith("/") && !entryName.endsWith("\\") && !listed.has(entryName),
+	);
+	if (unlisted !== undefined) {
+		return {
+			reason: "unverifiable_backup_archive",
+			offender: {
+				path: file.relativePath,
+				code: "unlisted_archive_entry",
+				detail: `the archive carries an entry its manifest does not own (${unlisted})`,
+			},
+		};
+	}
+	return null;
+}
+
 // ─── The accounting ───────────────────────────────────────────────────────────
 
 interface WalkState {
@@ -400,85 +508,10 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 		else state.unverifiable.push(offender);
 	};
 
-	/** One portable verification of a file in the app's backups territory:
-	 *  only an artifact this build can vouch for rides. A `.vtbackup` must
-	 *  be a manifest archive of this build's format whose manifest lists no
-	 *  access material and whose zip directory owns every entry it carries;
-	 *  an updater pre-update snapshot is the updater's own named recovery
-	 *  point; anything else names itself in the refusal. A legacy or
-	 *  foreign zip cannot be vouched for without extracting it — and one
-	 *  made before the backup button may carry a raw vault — so the plan's
-	 *  line answers for it: refuse the clone, never drop silently, never
-	 *  ship the bytes. */
-	const verifyBackupArtifact = async (file: WalkedCopyFile): Promise<void> => {
-		const childSegments = file.relativePath.split("/");
-		const name = childSegments[childSegments.length - 1];
-		if (isPreUpdateSnapshotName(name)) return;
-		if (!name.toLowerCase().endsWith(".vtbackup")) {
-			recordBackupProblem("unrecognized_backup_file", file, {
-				path: file.relativePath,
-				detail: "the file is not a Vibe Tavern backup archive or update snapshot",
-			});
-			return;
-		}
-		const archivePath = join(dataDir, ...childSegments);
-		const entryNames = await listZipEntryNames(archivePath);
-		if (entryNames === null) {
-			recordBackupProblem("unverifiable_backup_archive", file, {
-				path: file.relativePath,
-				code: "unreadable_archive",
-				detail: "the archive's zip directory cannot be read",
-			});
-			return;
-		}
-		const manifestRaw = await readArchiveManifestJson(archivePath);
-		if (manifestRaw === null) {
-			recordBackupProblem("unverifiable_backup_archive", file, {
-				path: file.relativePath,
-				code: "no_manifest",
-				detail: "the archive carries no readable backup manifest (a legacy or foreign zip)",
-			});
-			return;
-		}
-		let manifest: ReturnType<typeof parseManifest>;
-		try {
-			manifest = parseManifest(manifestRaw);
-		} catch (error) {
-			// parseManifest's own refusal reasons are the codes to carry
-			// (invalid_manifest, newer_format_version — the validator's
-			// vocabulary, one situation, one code).
-			const reason = error instanceof DomainError && typeof error.details?.reason === "string" ? error.details.reason : "invalid_manifest";
-			recordBackupProblem("unverifiable_backup_archive", file, {
-				path: file.relativePath,
-				code: reason,
-				detail: error instanceof Error ? error.message : String(error),
-			});
-			return;
-		}
-		const carried = manifest.entries.find((entry) => isAccessMaterialEntryPath(entry.path));
-		if (carried !== undefined) {
-			recordBackupProblem("backup_archive_access_material", file, {
-				path: file.relativePath,
-				detail: `the archive's manifest lists ${carried.path} — access material no Vibe Tavern backup carries`,
-			});
-			return;
-		}
-		const listed = new Set(manifest.entries.map((entry) => entry.path));
-		const unlisted = entryNames.find(
-			(entryName) => entryName !== "manifest.json" && !entryName.endsWith("/") && !entryName.endsWith("\\") && !listed.has(entryName),
-		);
-		if (unlisted !== undefined) {
-			recordBackupProblem("unverifiable_backup_archive", file, {
-				path: file.relativePath,
-				code: "unlisted_archive_entry",
-				detail: `the archive carries an entry its manifest does not own (${unlisted})`,
-			});
-		}
-	};
-
 	// The per-file decisions, in the walk's own sorted order: the
 	// destination-name rule's offenders, the per-file size limit, and the
-	// portable verification of what sits in the app's backups territory.
+	// portable verification of what sits in the app's backups territory
+	// (the ONE classification above — the gate rides inside it).
 	for (const file of walk.files) {
 		if (!file.travels) continue;
 		if (file.unmappableDetail !== null) {
@@ -494,8 +527,9 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 			});
 			continue;
 		}
-		if (input.mode === "portable" && insideRecognizedBackupsFolder(file.relativePath.split("/").slice(0, -1), caseInsensitive)) {
-			await verifyBackupArtifact(file);
+		if (input.mode === "portable") {
+			const verdict = await verifyBackupArtifact(dataDir, file, caseInsensitive);
+			if (verdict !== null) recordBackupProblem(verdict.reason, file, verdict.offender);
 		}
 	}
 
@@ -521,7 +555,10 @@ export async function buildCopyInventory(input: CopyInventoryInput): Promise<Cop
 	// the left-behind backups when the answer collects) plus the snapshot
 	// workspace, the optional program payload and the ONE small margin. The
 	// probe follows the staging boundary's discipline: it never refuses
-	// blind — the need is unknown, never proven absent.
+	// blind — the need is unknown, never proven absent. A destination that
+	// does not exist yet (the usual move/connect/portable case) answers
+	// through the probe's own ancestor walk (storage-errors.ts, DS-17): the
+	// nearest existing folder's volume — the one the copy will create on.
 	const ridingBytes = walk.includedBytes - leftBehindBytes;
 	const ridingFiles = walk.includedFiles - leftBehindFiles;
 	const snapshotWorkspaceBytes = dbBytes + walBytes;

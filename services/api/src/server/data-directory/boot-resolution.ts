@@ -219,6 +219,11 @@ export interface SettingsLocationFallback {
 	 *  executable could not be written — the program folder is read-only
 	 *  (a ZIP under Program Files, a Linux standalone in /opt). */
 	readonly reason: "program_dir_unwritable";
+	/** The program folder the write was refused for — the notice's
+	 *  {programDir} (DS-14.3's agreed fact): the SAME directory the fallback
+	 *  itself consulted (the policy's `webBundleAnchor`), carried on the fact
+	 *  so every consumer shows the one folder, never a re-derivation. */
+	readonly programDir: string;
 }
 
 /** The ZIP channel's fallback record path — the installed channels' own
@@ -399,7 +404,7 @@ export async function resolveBootDataRoot(options: BootPathOptions = {}): Promis
 			channelDefaultDataDir: osDefault,
 			osDefaultDataDir: osDefault,
 		});
-		settingsFallback = { file: fallbackFile, reason: "program_dir_unwritable" };
+		settingsFallback = { file: fallbackFile, reason: "program_dir_unwritable", programDir: policy.webBundleAnchor };
 	}
 	// The settings file the operative record lives in — the primary, or the
 	// fallback's when the record took it; every later consumer (the boot

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { cn } from "../../../lib/cn.js";
+import { isTextComposing } from "../../../lib/is-text-composing.js";
 import { composerCls } from "../../../lib/field-tokens.js";
 import { Icons } from "../icons.js";
 import { AutoTextarea } from "../auto-textarea.js";
@@ -12,7 +13,7 @@ import { FileAttachmentPresentation } from "../../chat/file-attachment-chip.js";
 import { AttachmentOverflowWarning } from "../../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../../chat/attachment-vision-warning.js";
 import { useAgentComposerAttachments } from "./use-agent-composer-attachments.js";
-import { AgentComposerAttachedRow, AgentComposerContentNotice, isAgentComposerComposing, useAgentComposerContent, type AgentInputAreaProps } from "./AgentInputArea.js";
+import { AgentComposerAttachedRow, AgentComposerContentNotice, useAgentComposerContent, type AgentInputAreaProps } from "./AgentInputArea.js";
 
 /**
  * Experience-copilot input area (ER-11c, mobile). Same props + controlled
@@ -146,7 +147,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
             onClick={mention.handleClick}
             onBlur={mention.handleBlur}
             onPaste={attachment.handlePaste}
-            onKeyDown={(e) => { if (!isAgentComposerComposing(e)) mention.handleKeyDown(e, handleCancelKeyDown); }}
+            onKeyDown={(e) => { if (!isTextComposing(e)) mention.handleKeyDown(e, handleCancelKeyDown); }}
           />
           <div className="flex shrink-0 items-center gap-[9px]">
             <button

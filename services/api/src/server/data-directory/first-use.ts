@@ -100,6 +100,7 @@ import {
 	type SelectionRejectionReason,
 } from "./selection-store.js";
 import { freshInstallSeedPath, isFreshInstallSeed } from "./fresh-install-seed.js";
+import { getCurrentVersion } from "../updater.js";
 import { readLibraryIdentity, writeLibraryStamp } from "./library-stamp.js";
 import { DataLocationRefusedError, libraryWriteRefusal, settingsWriteRefusal } from "./location-refusal.js";
 
@@ -296,9 +297,10 @@ export async function runFirstUseTransaction(
 	}
 	// The mint's stamp write — the only write that touches the library
 	// before the completion; an existing valid stamp is never rewritten.
+	// The stamp names this build's version (DS-3b): the mint is a write.
 	if (stampDue) {
 		try {
-			await writeLibraryStamp(dataDir, identity.libraryToken);
+			await writeLibraryStamp(dataDir, identity.libraryToken, getCurrentVersion());
 		} catch (error) {
 			throw libraryWriteRefusal(error, { settingsFile, dataDir });
 		}

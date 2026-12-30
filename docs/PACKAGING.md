@@ -2,7 +2,7 @@
 
 ## Overview
 
-Vibe Tavern can be packaged as a standalone Windows application: a single executable (`vibe-tavern.exe`) paired with a pre-built frontend (`web/`), runtime assets (tokenizers, migrations, prompt), and wrapped in an Inno Setup installer. The installer places program files in the user's chosen directory (e.g., `Program Files`), while all user data lives in `%LOCALAPPDATA%\VibeTavern` and survives reinstall/upgrade.
+Vibe Tavern can be packaged as a standalone Windows application: a single executable (`vibe-tavern.exe`) paired with a pre-built frontend (`web/`), runtime assets (tokenizers, migrations, prompt), and wrapped in an Inno Setup installer. The installer places program files in the user's chosen directory (e.g., `Program Files`), while all user data lives in `%LOCALAPPDATA%\VibeTavern` and survives reinstall/upgrade — a portable installation keeps its data next to the program instead (see *Portable installation* under the Inno Setup Installer section).
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ bun run build:installer
 |---------|-------------|--------|
 | `bun scripts/build.ts prod` | Builds all packages + frontend into `out/` | `out/services/api/`, `out/apps/web/` |
 | `bun run build:standalone` | Builds frontend + compiles standalone exe + copies assets | `out/standalone/vibe-tavern.exe` + `out/standalone/web/` + assets |
-| `bun run build:installer` | Runs standalone build + Inno Setup | `installer/output/vibe-tavern-setup.exe` |
+| `bun run build:installer` | Runs standalone build + Inno Setup | `out/installer/vibe-tavern-setup.exe` |
 
 ## Output Structure
 
@@ -88,7 +88,11 @@ installer/
 
 ## Data Directory Conventions
 
-The standalone executable resolves data directories from OS conventions. No data is written to the installation directory.
+Where an executable keeps its data follows its channel.
+The Windows ZIP and the Linux standalone keep the library beside the executable — `<programDir>\data` — and the record of that choice, `.vibe-tavern-location.json`, beside it too; nothing is written to the per-user profile.
+The installer's normal variant and the npm package keep the library at the operating system's per-user location (`%LOCALAPPDATA%\VibeTavern` on Windows), because a program folder under Program Files is not writable for the user; the record of that choice is a per-user file outside the movable tree (`%LOCALAPPDATA%\VibeTavernLocation\<channel>.json`).
+The installer's *Portable installation* task makes an installed copy behave like the ZIP (see *Portable installation* under the Inno Setup Installer section).
+The folder can be changed at run time from Settings → Data — a move, a connect or a portable copy; the rules are in [the backend architecture](architecture/backend.md#data-directory) and the routes in the [API reference](architecture/api-reference.md#data-directory).
 
 | Data | Location |
 |------|----------|
@@ -172,15 +176,23 @@ bun run build:installer
 ### What the installer does
 
 1. Installs `vibe-tavern.exe`, `web/`, `tokenizers/`, `drizzle/`, and `script-ai-prompt.md` to user-chosen directory
-2. Creates desktop shortcut (optional, checked by default)
-3. Creates Start Menu entry
-4. Offers to launch the app after installation
+2. Writes a hidden `.vibe-tavern-install` marker next to the executable so the app can tell it was installed by Inno Setup (not written when the portable task below is selected)
+3. Creates desktop shortcut (optional, unchecked by default)
+4. Creates Start Menu entry
+5. Offers to launch the app after installation
 
 ### What the installer does NOT do
 
 - Does NOT create or modify files in `%LOCALAPPDATA%` — data is created by the app on first run
-- Does NOT delete user data on uninstall — `%LOCALAPPDATA%\VibeTavern` is preserved
+- Does NOT delete user data on uninstall — `%LOCALAPPDATA%\VibeTavern` is preserved, and the uninstaller removes only the program files plus the installer's own marker
 - Does NOT install system services, drivers, or registry keys beyond uninstaller registration
+
+### Portable installation
+
+The installer offers an *Installation type* group with a **Portable installation — keep my data next to the program** task (unchecked by default).
+With the task checked, the installer writes no `.vibe-tavern-install` marker and removes one left by a previous normal installation, so the app classifies itself as standalone and behaves exactly like the ZIP: data and the `.vibe-tavern-location.json` record live next to `vibe-tavern.exe`.
+The tasks page refuses a portable install under Program Files (a portable installation keeps its data next to the program, and Program Files does not allow that); a silent install (`/TASKS=portable`) fires no wizard events, so under Program Files it installs as a normal installed copy.
+Changing the variant at a reinstall moves no data: after a switch to portable, the app's first-use screen offers to copy a ready library; after a switch to installed, the old beside-executable folder can be connected from Settings → Data.
 
 ### Customizing the installer
 
@@ -198,7 +210,7 @@ Edit `installer/vibe-tavern.iss` to change:
 |------|------------|-----------|----------|
 | Dev | `apps/web/dev-server.ts` (via `bun run dev`) — HMR frontend + API in-process | `data/` relative to project root | Bun dev server with HMR (:4173) |
 | Prod | `out/services/api/prod-server.js` | `data/` + env vars | `out/apps/web/` |
-| Standalone | `out/standalone/vibe-tavern.exe` | OS convention (`%LOCALAPPDATA%\VibeTavern`) | baked into the exe; a `web/` folder next to it overrides it file by file |
+| Standalone | `out/standalone/vibe-tavern.exe` | `%LOCALAPPDATA%\VibeTavern` (installed default) or beside the executable (portable install, ZIP) | baked into the exe; a `web/` folder next to it overrides it file by file |
 
 All three modes share the same DI wiring, services, and app factory. The only difference is how directories are resolved at startup.
 
@@ -211,6 +223,14 @@ On-disk Bun asset routes negotiate Brotli/gzip by `Accept-Encoding`, retain the 
 Missing or older siblings fall back to the original file without a restart, and range requests retain the original raw-file behavior.
 The embedded/Hono fallback compresses responses on demand through Hono's default middleware, which also compresses API JSON but excludes SSE and JSONL streams.
 `index.html` keeps its content-derived weak validator.
+
+### The Chinese fonts
+
+`apps/web/public/fonts/zh-cn/` is part of the web build's static tree: 121 woff2 slices of two open fonts — Noto Sans SC for the interface and LXGW WenKai for reading — with their two OFL texts and `VERSION`, which names the pinned sources.
+The folder is about 8.6 MB; no slice exceeds 120 KB, and a browser fetches a slice only when the page shows a character inside its `unicode-range`, under `html:lang(zh)` alone.
+The slices are already compressed, so the precompression step leaves them alone.
+Every packaging mode carries them with the rest of the frontend tree; `scripts/zh-cn-fonts.test.ts` fails on a slice outside the stylesheet or over either size limit.
+The guide is [The Simplified Chinese locale](guides/zh-cn-locale.md).
 
 ### Path resolution flow
 

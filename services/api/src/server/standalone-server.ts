@@ -70,18 +70,29 @@ if (subcommand === "check-update") {
 } else if (subcommand === "rollback") {
 	void runRollback();
 } else {
-	void main();
+	// DS-15.1: top-level await, not `void main()`. A Bun 1.4.4 bytecode
+	// defect (DS-15.2's diagnosis, repro harness agent-work/ds/scratch-15/
+	// repro-3) killed every exe compiled with the shipped bytecode options
+	// on a fresh tree: the first-use transaction's fs-write callback resumes
+	// the ENTRY chunk's async chain and the process exits 0 in silence at
+	// ~200 ms, before its first log write. A top-level await splits the
+	// module graph so the entry chunk stops carrying the resumed chain —
+	// the compiled entry then survives a fresh tree (validated against the
+	// built ZIP: scripts/build-windows-dist.ts + scripts/smoke-windows-zip.ts).
+	await main();
 }
 
 async function main() {
 	// DS-8: the retryable resolution — the entry point's ONE mapping of a
 	// fresh resolveStandalonePaths answer into the config fields the
-	// resolution owns. Every start attempt (the first AND every recovery
-	// retry) runs it, so the typed location refusals it throws become the
-	// named recovery states and the retry genuinely re-resolves. The memo
-	// write rides the closure: the update orchestrator's pre-update snapshot
-	// reads the root the CURRENT attempt booted with (DS-7's line — a running
-	// process stays on the root it booted with until exit).
+	// resolution owns. The call below is the boot's FIRST resolution: the
+	// start attempt runs on its answer without re-resolving (DS-4b — a
+	// second resolution refused a fresh boot its own initialization), and
+	// every recovery retry re-runs it through the threaded seam, so the
+	// typed location refusals it throws become the named recovery states.
+	// The memo write rides the closure: the update orchestrator's pre-update
+	// snapshot reads the root the CURRENT attempt booted with (DS-7's line —
+	// a running process stays on the root it booted with until exit).
 	const resolveBoot = async (): Promise<RuntimeBootPaths> => {
 		// DS-4: the ONE data-root resolution (through resolveStandalonePaths →
 		// the boot resolver) — before startServerRuntime, so every later

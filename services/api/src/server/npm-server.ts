@@ -64,7 +64,12 @@ if (subcommand === "check-update") {
 	console.log("Releases: https://github.com/Noineri/vibe_tavern/releases");
 	process.exit(1);
 } else {
-	void main();
+	// DS-15.1: the same `await main()` shape as standalone-server.ts — its
+	// comment carries the reason (a Bun 1.4.4 bytecode defect that a
+	// top-level await dodges). This channel's bundle runs under the user's
+	// own bun and is never compiled to bytecode, so the defect cannot
+	// manifest here; the entries keep one boot contract.
+	await main();
 }
 
 async function main() {

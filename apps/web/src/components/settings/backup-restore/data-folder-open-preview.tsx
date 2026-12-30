@@ -51,18 +51,25 @@
  * the portable frames name the portable refused title
  * (`settings_data_portable_refused_title`), the connect/move frames keep
  * the open one.
+ *
+ * DS-13.6 gives the staged frame its mockup button («Cancel the switch»,
+ * `settings_data_switch_cancel`): the switch cancel goes out by the
+ * operation id, and ANY settled outcome closes the stage — the caller's
+ * `onSwitchCancelled` re-read plus the close, the block's ordinary state
+ * again.
  */
 
 import { useEffect, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
 import type { DataDirectoryInspectAnswer, DataDirectoryRefusal } from "@vibe-tavern/api-contracts";
-import { confirmDataDirectory, inspectDataDirectory } from "../../../api/data-directory-api.js";
+import { cancelDataDirectorySwitch, confirmDataDirectory, inspectDataDirectory } from "../../../api/data-directory-api.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { cn } from "../../../lib/cn.js";
 import { Icons } from "../../shared/icons.js";
 import { Modal } from "../../shared/Modal.js";
 import { SECONDARY_OUTLINE_CORE } from "../../shared/destructive-confirm-modal.js";
+import { compactActionCls } from "./section-chrome.js";
 
 /** The compact confirm panel's chrome — the DestructiveConfirmModal family's
  *  own shape (the compact rounded-lg dialog canon, NOT the modalPanelCls
@@ -77,10 +84,11 @@ export const STAGE_PANEL_CLS =
  *  cancel — `SECONDARY_OUTLINE_CORE` plus that component's own utilities —
  *  and the calm accent primary (the destructive-confirm pair verbatim, the
  *  confirmDisabled dimming included: a confirm that waits never looks ready
- *  to press). The primary is exported beside the panel for the move flow's
- *  refusal frame's `settings_data_choose_another` /
- *  `settings_data_check_again`. */
-const STAGE_CANCEL_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
+ *  to press). Both are exported beside the panel — the primary for the move
+ *  flow's refusal frame's `settings_data_choose_another` /
+ *  `settings_data_check_again`, the cancel joined by it for the local pick
+ *  frame's pair (DS-13.6 — the same family, never a second spelling). */
+export const STAGE_CANCEL_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
 export const STAGE_PRIMARY_CLS =
 	"h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
 
@@ -111,14 +119,24 @@ export const INSPECTION_REFUSAL_KEYS: Readonly<Record<string, Parameters<TFunc>[
 	disk_full: "settings_data_move_cause_disk_full",
 	access: "settings_data_move_cause_access",
 	program_unverified: "settings_data_portable_refused_program_unverified",
+	// DS-13.5: the walk's unmappable offender and the unreadable newer stamp
+	// — their own sentences since the supervisor's provisional texts of
+	// 2026-12-27 (ui-texts.json); `unmappable_path`'s {path} rides
+	// refusalSentenceParams below.
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
-/** The sentence's named facts: `newer_version` fills {version} — null
- *  today (the fact's producer is unset, the contract's own doc), and an
+/** The sentence's named facts: `newer_version` fills {version} — the
+ *  library stamp's appVersion since DS-3b landed the producer (the
+ *  contract's own doc), still nullable for a stamp that names none, and an
  *  empty spelling rides instead of a crash, the backupRefusalParams
- *  precedent. Every other mapped key takes no facts. */
+ *  precedent; `unmappable_path` fills {path} with the walk's FIRST
+ *  offender's data-dir-relative path (DS-13.5's wire fact). Every other
+ *  mapped key takes no facts. */
 export function refusalSentenceParams(refusal: DataDirectoryRefusal): Record<string, string> | undefined {
 	if (refusal.code === "newer_version") return { version: refusal.version ?? "" };
+	if (refusal.code === "unmappable_path") return { path: refusal.path };
 	return undefined;
 }
 
@@ -127,19 +145,22 @@ export function refusalSentenceParams(refusal: DataDirectoryRefusal): Record<str
  * first-use copy's room ask has its own agreed sentence
  * (`first_use_not_enough_space`, the refusal's requiredBytes); every other
  * mapped code renders the inspection vocabulary's agreed sentence — the
- * ONE mapping (INSPECTION_REFUSAL_KEYS above), never a second copy. The
- * station-marked codes without a sentence (unmappable_path,
- * newer_stamp_unreadable, confirmation_required — the actions' own edges)
- * ride the unwritable fallback line, the FirstUseScreen's precedent; their
- * sentences are the supervisor's station to own. Exported for both screens
- * (the first-use choice's and the location states') — one helper beside its
- * two inputs, two consumers.
+ * ONE mapping (INSPECTION_REFUSAL_KEYS above), never a second copy. A code
+ * with no sentence of its own renders NOTHING — the helper answers null
+ * and the callers draw no line at all (DS-13.5: the station codes gained
+ * their own sentences — `unmappable_path`, `newer_stamp_unreadable`, the
+ * supervisor's provisional texts of 2026-12-27 —, the wire-only codes
+ * (`confirmation_required` and the coordination family) are never drawn,
+ * and an unknown code never rides another code's sentence: the unwritable
+ * fallback is gone). Exported for both screens (the first-use choice's and
+ * the location states') — one helper beside its two inputs, two consumers.
  */
-export function dataRefusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string {
+export function dataRefusalSentence(refusal: DataDirectoryRefusal, t: TFunc): string | null {
 	if (refusal.code === "insufficient_space") {
 		return t("first_use_not_enough_space", { size: formatBytes(refusal.requiredBytes) });
 	}
-	return t(INSPECTION_REFUSAL_KEYS[refusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(refusal));
+	const sentenceKey = INSPECTION_REFUSAL_KEYS[refusal.code];
+	return sentenceKey === undefined ? null : t(sentenceKey, refusalSentenceParams(refusal));
 }
 
 /** The refused inspection's hint sentence, when its code has one — the
@@ -165,9 +186,38 @@ function refusalHint(refusal: DataDirectoryRefusal): { key: Parameters<TFunc>[0]
  * stage's accepted connect alike): the title, the body naming the folder
  * the next start opens, and — while VIBE_TAVERN_DATA_DIR sets the folder —
  * the override sentence (the waiting switch, the corrections' item 8).
+ *
+ * DS-13.6 adds the mockup's «Cancel the switch» button
+ * (`settings_data_switch_cancel`): the switch cancel goes out by the
+ * operation id (`cancelDataDirectorySwitch`); the flag disables the button
+ * while the request waits, and ANY settled outcome — `cancelled`, `refused`
+ * (`switch_unknown` — the id binds no pending choice), or `failed` (an
+ * unreadable answer) — calls `onCancelled` exactly once, so the owner
+ * surface closes and re-reads (a failed ask leaves the staged switch on the
+ * wire; the re-read then shows the state the server still holds).
  */
-export function StagedSwitchFrame({ path, override }: { path: string; override: boolean }) {
+export function StagedSwitchFrame({
+	path,
+	override,
+	operationId,
+	onCancelled,
+}: {
+	path: string;
+	override: boolean;
+	operationId: string;
+	onCancelled: () => void;
+}) {
 	const { t } = useT();
+	// The request-in-flight flag: the button disables while the cancel waits
+	// (a confirm that waits never looks ready to press), and the settled
+	// outcome reports exactly once.
+	const [cancelling, setCancelling] = useState(false);
+	const onCancelSwitch = async (): Promise<void> => {
+		if (cancelling) return;
+		setCancelling(true);
+		await cancelDataDirectorySwitch({ operationId });
+		onCancelled();
+	};
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5">
 			<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">{t("settings_data_switch_staged_title")}</div>
@@ -175,6 +225,11 @@ export function StagedSwitchFrame({ path, override }: { path: string; override: 
 			{override && (
 				<div className="break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">{t("settings_data_switch_staged_override_body")}</div>
 			)}
+			<div className="mt-2">
+				<button type="button" className={compactActionCls} disabled={cancelling} onClick={() => void onCancelSwitch()}>
+					{t("settings_data_switch_cancel")}
+				</button>
+			</div>
 		</div>
 	);
 }
@@ -188,6 +243,17 @@ function FactRow({ label, value }: { label: string; value: string }) {
 			<span className="min-w-0 flex-1 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{value}</span>
 		</div>
 	);
+}
+
+/** The contents fact row's value (DS-13.5): the counts sentence, prefixed
+ *  with the library's version segment when the stamp names one — "Vibe
+ *  Tavern {version} · " (the mockup's contents line; the brand name is not
+ *  a translated sentence, the RU mockup carries it verbatim) — and the
+ *  counts alone when the fact is null: the segment is never drawn half, no
+ *  version is invented. */
+function contentsValue(library: { readonly version: string | null; readonly chatCount: number; readonly characterCount: number }, t: TFunc): string {
+	const counts = t("settings_data_open_counts", { chats: library.chatCount, characters: library.characterCount });
+	return library.version === null ? counts : `Vibe Tavern ${library.version} · ${counts}`;
 }
 
 /** One preview point row (the mockup's ul.pts): one sentence per row. */
@@ -207,7 +273,9 @@ type OpenPreviewState =
 			readonly answer: Extract<DataDirectoryInspectAnswer, { status: "inspected"; action: "connect" }>;
 			readonly confirming: boolean;
 	  }
-	| { readonly kind: "staged" }
+	/** The staged switch rides its operation id — the frame's cancel sends
+	 *  the switch cancel by it (DS-13.6). */
+	| { readonly kind: "staged"; readonly operationId: string }
 	| { readonly kind: "confirmRefused"; readonly refusal: DataDirectoryRefusal };
 
 interface OpenPreviewStageProps {
@@ -231,6 +299,11 @@ interface OpenPreviewStageProps {
 	/** The connect confirm's acceptance — the staged switch rides the
 	 *  caller's operation lifecycle ({operationId} pollable by id). */
 	readonly onStaged: (answer: { operationId: string }) => void;
+	/** The staged frame's settled cancel (DS-13.6) — the caller re-reads the
+	 *  capability or the status (the section's one re-read seam); the stage
+	 *  closes right after it. Optional: a caller without the re-read seam
+	 *  omits it — the cancel still closes the stage. */
+	readonly onSwitchCancelled?: () => void;
 }
 
 /**
@@ -239,7 +312,15 @@ interface OpenPreviewStageProps {
  * display's waiting shape); every settled state renders inside the same
  * panel, so the folder the user picked never leaves the screen.
  */
-export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain, onClose, onStaged }: OpenPreviewStageProps) {
+export function OpenPreviewStage({
+	folderPath,
+	override,
+	onMoveHere,
+	onPickAgain,
+	onClose,
+	onStaged,
+	onSwitchCancelled,
+}: OpenPreviewStageProps) {
 	const { t, locale } = useT();
 	const [state, setState] = useState<OpenPreviewState>({ kind: "inspecting" });
 	// The inspection's attempt counter — the refusal frames' code actions
@@ -324,7 +405,9 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 		setState({ ...state, confirming: true });
 		const outcome = await confirmDataDirectory({ previewId: state.answer.previewId });
 		if (outcome.kind === "accepted") {
-			setState({ kind: "staged" });
+			// The staged arm carries the operation id — the frame's cancel sends
+			// the switch cancel by it (DS-13.6).
+			setState({ kind: "staged", operationId: outcome.operationId });
 			onStaged({ operationId: outcome.operationId });
 			return;
 		}
@@ -391,10 +474,7 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 								<>
 									<FactRow
 										label={t("settings_data_open_contents")}
-										value={t("settings_data_open_counts", {
-											chats: state.answer.library.chatCount,
-											characters: state.answer.library.characterCount,
-										})}
+										value={contentsValue(state.answer.library, t)}
 									/>
 									{state.answer.library.lastActivityAt !== null && (
 										<FactRow
@@ -431,7 +511,20 @@ export function OpenPreviewStage({ folderPath, override, onMoveHere, onPickAgain
 						</div>
 					</div>
 				)}
-				{state.kind === "staged" && <StagedSwitchFrame path={folderPath} override={override} />}
+				{state.kind === "staged" && (
+					<StagedSwitchFrame
+						path={folderPath}
+						override={override}
+						operationId={state.operationId}
+						onCancelled={() => {
+							// The cancel settled — the caller re-reads the capability or
+							// the status, and the stage closes: the block's ordinary
+							// state again (the DS-13.6 notes' law).
+							onSwitchCancelled?.();
+							onClose();
+						}}
+					/>
+				)}
 			</div>
 		</Modal>
 	);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DataDirectoryInspectAction, DataDirectoryLeftBehindBackup } from "@vibe-tavern/api-contracts";
+import type { DataDirectoryInspectAction } from "@vibe-tavern/api-contracts";
 import type { InspectedTargetFacts } from "../../domain/data-directory/target-inspection.js";
 
 /**
@@ -23,15 +23,16 @@ import type { InspectedTargetFacts } from "../../domain/data-directory/target-in
 /**
  * What the preview showed BESIDE the target's baseline facts — the answer
  * facts the confirmation then carries into the operation: the portable
- * clone's left-behind rows (the owner's decision of 2026-12-27 — the copy
- * proceeds without the backups the inventory cannot vouch for, and the
- * completed status names the same rows the user confirmed) and its
- * confirmed byte halves (the progress status' {bytes} total, the same
- * numbers the preview stated). The move and connect previews carry none:
- * a move takes every backup, a connect copies nothing.
+ * clone's confirmed byte halves (the progress status' {bytes} total, the
+ * same numbers the preview stated). The move and connect previews carry
+ * none: a move takes every backup, a connect copies nothing. The
+ * completed result's left-behind rows are NOT here — the composition's
+ * data movement answers its own rows at staging time (the owner's
+ * decision of 2026-12-27: the completed status names what the package
+ * actually left behind, measured when the library is staged), never a
+ * carried copy of the preview's.
  */
 export interface DataDirectoryPreviewPayload {
-	readonly leftBehindBackups?: readonly DataDirectoryLeftBehindBackup[];
 	readonly programBytes?: number;
 	readonly dataBytes?: number;
 }
@@ -52,7 +53,6 @@ const bindings = new Map<string, DataDirectoryPreviewBinding>();
  *  stood. */
 function copyPayload(payload: DataDirectoryPreviewPayload): DataDirectoryPreviewPayload {
 	return {
-		leftBehindBackups: payload.leftBehindBackups?.map((row) => ({ path: row.path, reason: row.reason })),
 		programBytes: payload.programBytes,
 		dataBytes: payload.dataBytes,
 	};

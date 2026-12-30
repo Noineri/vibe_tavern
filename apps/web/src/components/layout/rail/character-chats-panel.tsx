@@ -65,6 +65,7 @@ import { useT } from "../../../i18n/context.js";
 import type { CharacterControllerActions } from "../../../hooks/use-character-controller.js";
 import { useLastNonNull } from "../../../hooks/use-last-non-null.js";
 import type { ConfirmDestroyDialog } from "../../../stores/character-store.js";
+import { buttonRowProps } from "./rail-primitives.js";
 import { ChatBranchesBlock, type BranchActionsController } from "./character-chats-branches.js";
 
 /**
@@ -229,14 +230,18 @@ export function CharacterChatsPanel({
 						// Branches data lives in the snapshot, so it exists for the active chat only.
 						const showBranches = withBranches && isActive && branches.length > 0;
 						const branchesOpen = showBranches && !collapsedBranchChats.includes(ch.id);
+						// One activate callback for the click AND the keyboard (RAIL_DRAWER_BUTTONS):
+						// the row stays a div (it contains buttons), so it is a button by role.
+						const switchToChat = () => { onSwitchChat(ch.id); };
 						return (
 							<div key={ch.id}>
 								<div
+									{...buttonRowProps(switchToChat)}
 									className={cn(
 										"group relative mx-1.5 flex min-h-[48px] cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pl-3 pr-1 transition-[background-color,transform] duration-150 ease-out active:scale-[0.96]",
 										isActive ? "bg-accent-dim" : "active:bg-s3",
 									)}
-									onClick={() => { onSwitchChat(ch.id); }}
+									onClick={switchToChat}
 								>
 									{isActive && <div className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-full bg-accent" />}
 									<div className="flex min-w-0 flex-1 flex-col">

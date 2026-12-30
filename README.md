@@ -12,7 +12,7 @@
 ![GitHub Downloads](https://shieldcn.dev/github/downloads/Noineri/vibe_tavern.svg?variant=secondary)
 ![GitHub Stars](https://www.shieldcn.dev/github/stars/Noineri/vibe_tavern.svg?variant=secondary&size=sm&theme=zinc)
 
-[Русский](./README.ru.md) · **English**
+[Русский](./README.ru.md) · [简体中文](./README.zh-cn.md) · **English**
 
 ---
 
@@ -56,15 +56,15 @@
 </p>
 
 <p align="center">
-  <img src="assets/dice.png" width="45%" alt="Scripts" />
+  <img src="assets/dice.png" width="45%" alt="Dice system" />
   &nbsp;&nbsp;
-  <img src="assets/coauthor.png" width="45%" alt="Media gallery" />
+  <img src="assets/coauthor.png" width="45%" alt="Co-author" />
 </p>
 
 <p align="center">
-  <img src="assets/chat_addons.png" width="45%" alt="Scripts" />
+  <img src="assets/chat_addons.png" width="45%" alt="Chat Add-ons: the Objective Tracker" />
   &nbsp;&nbsp;
-  <img src="assets/chat_addons2.png" width="45%" alt="Media gallery" />
+  <img src="assets/chat_addons2.png" width="45%" alt="A chat with the plan and scene trackers" />
 </p>
 
 </details>
@@ -157,7 +157,7 @@ System prompt, jailbreak, prefill, author's note, summary prompt, tools prompt, 
 
 Macros such as `{{user}}`, `{{char}}`, `{{if}}`, `{{setvar}}`, `{{roll}}`, and nested blocks are handled by a real parser rather than a pile of regular-expression replacements.
 
-The Service tab makes all 22 built-in AI prompts editable — the summarizer, impersonation, the lore and image helpers, co-author, the regex assistant, and the rest. Service prompt profiles switch the whole set at once; summaries, assistant modes, and co-author resolve through the active profile.
+The Service tab makes all 35 built-in AI prompts editable — the summarizer, impersonation, the lore and image helpers, co-author, the regex assistant, and the rest. Service prompt profiles switch the whole set at once; summaries, assistant modes, and co-author resolve through the active profile.
 
 Generation control sits next to it: per-profile text-completion mode, a generation-format library with SillyTavern template import and live preview, a sampler-set library with TextGen import (adaptive-p, banned strings, and llama-server samplers included), plus continue generation and per-send prefill directly in the composer.
 
@@ -184,10 +184,8 @@ Utility models do not have to match the main model. Give the heavy RP call to yo
 ## Chat Add-Ons
 
 The Dice System — fully functional tests right in the chat. Rules are defined by dice scripts: they determine the available tests, the roll formula, modifiers, and who can roll — your character, a character, or both.
-Before sending a message, select a test and roll the dice: the result will be attached to the message, appear next to it in the history, and will be transmitted to the model along with your text. Strict tests
-pre-record success, failure, and mandatory consequences; narrative tests only transmit the rolled results to the model and leave the interpretation to it. In normal mode, a reroll replaces the previous result, and in immersive mode,
-additional attempts are governed by script rules: you can keep the best or worst result, override the result, or select a manual attempt. A built-in Fate Die template is available for a quick start, and you can create your own
-systems in the script editor.
+Before sending a message, select a test and roll the dice: the result will be attached to the message, appear next to it in the history, and will be transmitted to the model along with your text. Strict tests pre-record success, failure, and mandatory consequences; narrative tests only transmit the rolled results to the model and leave the interpretation to it.
+In normal mode, a reroll replaces the previous result, and in immersive mode, additional attempts are governed by script rules: you can keep the best or worst result, override the result, or select a manual attempt. A built-in Fate Die template is available for a quick start, and you can create your own systems in the script editor.
 
 Objective Tracker stores what the character is trying to achieve in this particular chat. A secondary model checks progress in parallel with the main RP call, and current objectives return to context so the character does not forget what it was doing in the first place.
 
@@ -265,7 +263,7 @@ Personas live in a master–detail modal with explicit activation — you always
 
 ## Themes, images, and mobile access
 
-The interface includes five built-in themes: Milk Coffee, Coffee, Mystic Night, Light Lava, and Dark Lava. The set covers light, dark, restrained, and more decorative looks, all switchable from interface settings. The complete interface is available in English and Russian.
+The interface includes six built-in themes: Milk Coffee, Coffee, Mystic Dawn, Mystic Night, Light Lava, and Dark Lava. The set covers light, dark, restrained, and more decorative looks, all switchable from interface settings. The complete interface is available in English, Russian, and Simplified Chinese ([简体中文](./README.zh-cn.md)).
 
 Images can be attached to chat. A vision model describes them for the main model, while the lightbox lets you inspect the original, zoom in, and edit the description when needed.
 
@@ -273,7 +271,7 @@ For phone access, open Mobile Access and scan the QR code. Vibe Tavern runs from
 
 The mobile version is not the desktop UI shrunk until it becomes a punishment. Small screens get their own bottom sheets, panels, carousels, and touch gestures.
 
-The native Android launcher runs Vibe Tavern locally on supported ARM64 phones and opens the interface in the system browser. See the [Android setup guide](docs/android-setup.md).
+The native Android launcher runs Vibe Tavern locally on supported ARM64 phones and opens the interface in the system browser. See the [Android setup guide](docs/android-setup.md) — [in Russian](docs/android-setup-ru.md), [in Simplified Chinese](docs/android-setup-zh-cn.md).
 
 ---
 
@@ -297,7 +295,7 @@ docker compose up -d
 
 ### Android
 
-Download the native ARM64 launcher APK from [Releases](https://github.com/Noineri/vibe_tavern/releases). See the [Android setup guide](docs/android-setup.md) for installation, operation, updates, and legacy migration.
+Download the native ARM64 launcher APK from [Releases](https://github.com/Noineri/vibe_tavern/releases). See the [Android setup guide](docs/android-setup.md) for installation, operation, updates, and legacy migration — also [in Russian](docs/android-setup-ru.md) and [in Simplified Chinese](docs/android-setup-zh-cn.md).
 
 ### Run from source
 
@@ -320,6 +318,16 @@ Characters, chats, settings, and assets are stored locally:
 
  - `AppData\Local\VibeTavern` (Windows)
  - `~/.local/share/vibe-tavern` (Linux).
+
+Where that folder is depends on how Vibe Tavern was installed: the ZIP and a portable installation keep it beside the program (`data\`, so the whole folder travels together); the installer's normal variant and npm keep it in the per-user locations above.
+**Settings → Data** changes the folder at run time:
+- **Move to another folder** — the library is copied to the folder you choose, the switch happens at the next start, and the old folder stays in place until you remove it yourself.
+- **Connect another library** — what the folder holds is previewed first; after the restart its chats open on their own, without mixing in the previous collection.
+- **Portable copy** — a self-contained copy with the program, to run from a USB drive or another computer; from its first start it is independent of the original.
+
+Before a copy the app checks that the target has enough room, and refuses a folder that is already occupied.
+If the folder is on a drive that is not connected, Vibe Tavern does not start on an empty library: it shows a recovery screen that names the missing folder and offers to retry, find the folder, return to the previous library, or start over.
+Make a backup under **Settings → Data** before you move your library or update from an earlier version.
 
 To move an install to another machine, or to keep a copy before a risky change, use the app's own backup instead of copying that folder by hand.
 **Settings → Data → Create a backup** saves one `.vtbackup` file with the whole install: characters, chats, personas, lorebooks, scripts, presets, and media.

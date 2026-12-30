@@ -36,6 +36,7 @@ import { installBootstrapActionsSeam } from "../../../../test/bootstrap-actions-
 import { installSnapshotStoreSeam } from "../../../../test/snapshot-store-seam.js";
 import { installExperienceStoreSeam } from "../../../../test/experience-store-seam.js";
 import { wireCharacter, wireUiSettings } from "../../../../test/wire-fixtures.js";
+import { registerBuildPanel } from "../../../lib/build-panel-registry.js";
 import { i18next } from "../../../i18n/i18n.js";
 import en from "../../../i18n/locales/en.json";
 import ru from "../../../i18n/locales/ru.json";
@@ -391,8 +392,8 @@ const importControl = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[
 const newChatControl = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="new_chat"]');
 /** Screen-2 header: the character's ⋮ menu. */
 const characterMenuButton = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="sidebar_character_actions"]');
-/** The hamburger — the first tap target of screen 1's header. */
-const hamburger = (view: View) => inDrawer<HTMLElement>(view, "div.cursor-pointer");
+/** The hamburger — screen 1's header toggle; a real button named by the `close` key (RAIL_DRAWER_BUTTONS). */
+const hamburger = (view: View) => inDrawer<HTMLButtonElement>(view, 'button[aria-label="close"]');
 
 function searchBox(view: View): HTMLInputElement {
 	return view.getByPlaceholderText("search_name_placeholder") as HTMLInputElement;
@@ -463,7 +464,7 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 
 	it("sort toggle switches the list to alphabetical", () => {
 		const view = openRailOnList();
-		fireEvent.click(view.getByLabelText("sort_toggle: sort_recent"));
+		fireEvent.click(view.getByLabelText("sort_toggle_label"));
 		expect(useNavigationStore.getState().characterSortMode).toBe("alphabetical");
 		expect(listedCharacters(view)).toEqual(["Aria", "Bram", "Cora"]);
 	});
@@ -660,7 +661,7 @@ describe("Rail drawer — drilling in and out", () => {
 
 	it("back returns to the list with the search query, tag filter and sort kept", () => {
 		const view = openRailOnList();
-		fireEvent.click(view.getByLabelText("sort_toggle: sort_recent"));
+		fireEvent.click(view.getByLabelText("sort_toggle_label"));
 		fireEvent.click(view.getByLabelText("filter_by_tags"));
 		fireEvent.click(view.getByText("fantasy"));
 		fireEvent.change(searchBox(view), { target: { value: "a" } });
@@ -808,6 +809,94 @@ describe("Rail drawer — build mode keeps the build-panel list", () => {
 		expect(screenTitle(view)).toBe("editor");
 		expect(drawer(view).querySelector('button[aria-label="create_manual"]')).toBeNull();
 		expect(drawer(view).querySelector('button[aria-label="back"]')).toBeNull();
+	});
+
+	it("the build-mode header toggle is a button named `close`; a click closes the drawer", () => {
+		seedStores();
+		useNavigationStore.setState({ mode: "build" });
+		const view = render(<Rail />);
+		openDrawer();
+		const toggle = view.getByRole("button", { name: "close" });
+		fireEvent.click(toggle);
+		expect(drawerIsOpen(view)).toBe(false);
+	});
+});
+
+// ── RAIL_DRAWER_BUTTONS: the drawer's rows are real buttons ──────────────
+
+// The drawer's swipe dismissal starts a pointer capture on every pointerdown
+// that does not land on `button, a, input, …, [role="button"]` (Base UI
+// useSwipeDismiss), so a MOUSE click on a plain clickable div inside the
+// popup never reaches its onClick — touch pointers are exempt, so a phone
+// never sees the bug. jsdom has no pointer capture, so these tests pin the
+// SEMANTICS the fix rests on — each row is a button (role, accessible name)
+// and the click and the keys do its work — not the capture physics.
+describe("Rail drawer — rows are real buttons (RAIL_DRAWER_BUTTONS)", () => {
+	it("the screen-1 header toggle is a button named `close`; a click closes the drawer", () => {
+		const view = openRailOnList();
+		const toggle = view.getByRole("button", { name: "close" });
+		expect(drawerIsOpen(view)).toBe(true);
+		fireEvent.click(toggle);
+		expect(drawerIsOpen(view)).toBe(false);
+	});
+
+	it("a chat row is a button whose click and its own keys switch the chat", () => {
+		const view = openRail();
+		const row = view.getByRole("button", { name: /Winter Market/ });
+		fireEvent.click(row);
+		expect(switchChatSpy).toHaveBeenCalledWith(CHAT_A2);
+		switchChatSpy.mockClear();
+		fireEvent.keyDown(row, { key: "Enter" });
+		expect(switchChatSpy).toHaveBeenCalledWith(CHAT_A2);
+		switchChatSpy.mockClear();
+		fireEvent.keyDown(row, { key: " " });
+		expect(switchChatSpy).toHaveBeenCalledWith(CHAT_A2);
+		expect(drawerIsOpen(view)).toBe(true);
+	});
+
+	it("a key event bubbling from a nested control does not switch the chat; the row carries the button role", () => {
+		const view = openRail();
+		const row = view.getByRole("button", { name: /Winter Market/ });
+		expect(row.getAttribute("role")).toBe("button");
+		expect(row.getAttribute("tabindex")).toBe("0");
+		fireEvent.keyDown(chatMenuButton(view, "Winter Market"), { key: "Enter" });
+		expect(switchChatSpy).not.toHaveBeenCalled();
+	});
+
+	it("a branch row is a button whose click and its own keys activate the branch", () => {
+		const view = openRail();
+		const row = view.getByRole("button", { name: /Side thread/ });
+		fireEvent.click(row);
+		expect(activateBranchAction).toHaveBeenCalledWith(CHAT_A1, BR_ALT);
+		activateBranchAction.mockClear();
+		fireEvent.keyDown(row, { key: "Enter" });
+		expect(activateBranchAction).toHaveBeenCalledWith(CHAT_A1, BR_ALT);
+		activateBranchAction.mockClear();
+		fireEvent.keyDown(row, { key: " " });
+		expect(activateBranchAction).toHaveBeenCalledWith(CHAT_A1, BR_ALT);
+	});
+
+	it("a build-mode panel row is a button that chooses the panel and closes the drawer", () => {
+		const unregister = registerBuildPanel({
+			id: "rail-drawer-buttons-test",
+			icon: null,
+			labelKey: "rail_drawer_buttons_test_panel",
+			render: () => null,
+		});
+		const previousTab = useCharacterStore.getState().buildTab;
+		try {
+			seedStores();
+			useNavigationStore.setState({ mode: "build" });
+			const view = render(<Rail />);
+			openDrawer();
+			const row = view.getByRole("button", { name: "rail_drawer_buttons_test_panel" });
+			fireEvent.click(row);
+			expect(useCharacterStore.getState().buildTab).toBe("rail-drawer-buttons-test");
+			expect(drawerIsOpen(view)).toBe(false);
+		} finally {
+			useCharacterStore.setState({ buildTab: previousTab });
+			unregister();
+		}
 	});
 });
 

@@ -6,6 +6,7 @@ import type { AgentComposerDispatch } from "../../../lib/agent-composer-dispatch
 import { ScrollArea } from "../scroll-area.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import { cn } from "../../../lib/cn.js";
+import { isTextComposing } from "../../../lib/is-text-composing.js";
 import { composerCls } from "../../../lib/field-tokens.js";
 import { Icons } from "../icons.js";
 import { AutoTextarea } from "../auto-textarea.js";
@@ -173,10 +174,6 @@ export function AgentComposerContentNotice({ message }: { message: string | null
   </p>;
 }
 
-export function isAgentComposerComposing(event: React.KeyboardEvent<HTMLTextAreaElement>): boolean {
-  return event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
-}
-
 export function AgentInputArea(props: AgentInputAreaProps) {
   const {
     isSending,
@@ -294,7 +291,7 @@ export function AgentInputArea(props: AgentInputAreaProps) {
           onClick={mention.handleClick}
           onBlur={mention.handleBlur}
           onPaste={attachment.handlePaste}
-          onKeyDown={(e) => { if (!isAgentComposerComposing(e)) mention.handleKeyDown(e, handleKeyDown); }}
+          onKeyDown={(e) => { if (!isTextComposing(e)) mention.handleKeyDown(e, handleKeyDown); }}
         />
 
         {/* DR-8 (mockup §11): the own-model caption line — directly above

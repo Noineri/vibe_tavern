@@ -56,6 +56,7 @@ import {
 } from "../../../api/data-directory-api.js";
 import { openPath } from "../../../api/system-api.js";
 import { openNativeDialog, type NativeDialogResult } from "../../../api/import-api.js";
+import { DataFolderPickFrame } from "./data-folder-pick-frame.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { formatGroupedNumber } from "../../../lib/format-grouped-number.js";
 import { Icons } from "../../shared/icons.js";
@@ -63,7 +64,7 @@ import { Modal } from "../../shared/Modal.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { compactActionCls } from "./section-chrome.js";
-import { StageRefusalBody, STAGE_PANEL_CLS } from "./data-folder-open-preview.js";
+import { refusalSentenceParams, StageRefusalBody, STAGE_PANEL_CLS } from "./data-folder-open-preview.js";
 import { moveFailureHint } from "./data-folder-move-flow.js";
 
 /** Where the in-flight operation's id lives across settings reopenings (and
@@ -133,10 +134,14 @@ const PORTABLE_STEP_KEYS: Readonly<Record<(typeof PORTABLE_STEP_ORDER)[number], 
  *  five copy causes ride the move cause sentences (the contract's own doc:
  *  the codes serve both failed titles), and the program's own refusal at
  *  operation time maps to `program_unverified`, whose sentence the failure
- *  screen reads (the contract's own doc). A station code (a coordination
- *  refusal at operation time) has no agreed sentence, so the slot rides
- *  empty rather than an invented word (the empty-fact precedent), and the
- *  state goes to the report's owner questions. */
+ *  screen reads (the contract's own doc). Since DS-13.5 the data staging's
+ *  own mints at operation time — the copy walk's unmappable offender and
+ *  the unreadable newer stamp — ride their agreed sentences too
+ *  (`unmappable_path`'s {path} through refusalSentenceParams at the
+ *  title). A station code (a coordination refusal at operation time) has
+ *  no agreed sentence, so the slot rides empty rather than an invented
+ *  word (the empty-fact precedent), and the state goes to the report's
+ *  owner questions. */
 export const PORTABLE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
 	disk_full: "settings_data_move_cause_disk_full",
 	drive_removed: "settings_data_move_cause_drive_removed",
@@ -144,6 +149,8 @@ export const PORTABLE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFu
 	checksum: "settings_data_move_cause_checksum",
 	access: "settings_data_move_cause_access",
 	program_unverified: "settings_data_portable_refused_program_unverified",
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
 /** The left-behind block's reason sentences — the contract's three reason
@@ -164,6 +171,10 @@ type PortableRunning = Extract<DataDirectoryOperationStatusAnswer, { status: "ru
 /** The journey's stages. */
 type PortableFlowState =
 	| { readonly kind: "idle" }
+	/** The native chooser answered unavailable (DS-13.6): the local pick
+	 *  frame — this journey's own title, a path field on the shared
+	 *  TextInput, the confirm that inspects the typed path. */
+	| { readonly kind: "pick" }
 	/** A refused inspection or confirm — the refusal frame (the portable
 	 *  refused title over the ONE body). `retry` names the way forward:
 	 *  `settings_data_choose_another` re-opens the picker,
@@ -303,8 +314,14 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 			toast.error(t("settings_data_location_failed"));
 			return;
 		}
-		if (!("path" in picked)) return;
-		await inspectFolder(picked.path);
+		if ("path" in picked) {
+			await inspectFolder(picked.path);
+			return;
+		}
+		// The dialog is unavailable on this launch (DS-13.6): the local pick
+		// frame stands in — its own title, a typed path inspected. A chooser
+		// that cancelled or errored still performs no work (the fall-through).
+		if ("available" in picked) setState({ kind: "pick" });
 	};
 
 	// The section's pending request, consumed once.
@@ -357,6 +374,22 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 		clearStoredPortable();
 		setState({ kind: "idle" });
 	};
+
+	// The dialog-unavailable pick frame (DS-13.6): the typed path is
+	// inspected; cancel leaves with nothing done — the cancelled chooser's
+	// own law.
+	if (state.kind === "pick") {
+		return (
+			<DataFolderPickFrame
+				titleKey="settings_data_portable_pick_title"
+				onConfirm={(folderPath) => {
+					setState({ kind: "idle" });
+					void inspectFolder(folderPath);
+				}}
+				onCancel={() => setState({ kind: "idle" })}
+			/>
+		);
+	}
 
 	// Idle renders nothing — the section's flow slot is empty until the
 	// block's action opens a stage.
@@ -478,7 +511,7 @@ export function DataFolderPortableFlow({ request, onRequestConsumed }: DataFolde
 				</span>
 				<div className="min-w-0 flex-1">
 					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-						{t("settings_data_portable_failed_title", { cause: causeKey === undefined ? "" : t(causeKey) })}
+						{t("settings_data_portable_failed_title", { cause: causeKey === undefined ? "" : t(causeKey, refusalSentenceParams(state.refusal)) })}
 					</div>
 					{hint !== null && <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t(hint.key, hint.params)}</div>}
 					<div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_portable_failed_body")}</div>

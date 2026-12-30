@@ -33,6 +33,7 @@ import {
 	dataDirectoryOperationStatusAnswerSchema,
 	dataDirectoryRemoveOverrideAnswerSchema,
 	dataDirectoryRemoveOverrideRequestSchema,
+	dataDirectorySwitchCancelAnswerSchema,
 	type DataDirectoryCapability,
 	type DataDirectoryCancelAnswer,
 	type DataDirectoryConfirmAnswer,
@@ -43,6 +44,7 @@ import {
 	type DataDirectoryOperationStatusAnswer,
 	type DataDirectoryRefusal,
 	type DataDirectoryRemoveOverrideAnswer,
+	type DataDirectorySwitchCancelAnswer,
 } from "@vibe-tavern/api-contracts";
 import { apiFetch } from "./client.js";
 
@@ -256,4 +258,43 @@ export async function cancelDataDirectoryOperation(request: DataDirectoryOperati
 	if (!answer.success) return { kind: "failed" };
 	const value: DataDirectoryCancelAnswer = answer.data;
 	return value.status === "cancel_requested" ? { kind: "cancel_requested" } : { kind: "refused", refusal: value.refusal };
+}
+
+export type DataDirectorySwitchCancelOutcome =
+	| { readonly kind: "cancelled" }
+	| { readonly kind: "refused"; readonly refusal: DataDirectoryRefusal }
+	| { readonly kind: "failed" };
+
+/**
+ * `POST /api/data-directory/switch/cancel` — the staged switch's cancel
+ * (DS-13.6, the staged frame's `settings_data_switch_cancel` button): clear
+ * the pending choice by its operation id, the active location standing
+ * untouched. `cancelled` — the choice is cleared; `refused` — the id binds
+ * no pending choice (`switch_unknown`). The same apiFetch shape as the
+ * operation cancel: any unreadable answer — a network error, a non-ok or
+ * non-JSON body, a schema failure — is `failed`, never a thrown error into
+ * the frame.
+ */
+export async function cancelDataDirectorySwitch(request: DataDirectoryOperationRequest): Promise<DataDirectorySwitchCancelOutcome> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/data-directory/switch/cancel", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(request),
+		});
+	} catch {
+		return { kind: "failed" };
+	}
+	if (!response.ok) return { kind: "failed" };
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return { kind: "failed" };
+	}
+	const answer = dataDirectorySwitchCancelAnswerSchema.safeParse(body);
+	if (!answer.success) return { kind: "failed" };
+	const value: DataDirectorySwitchCancelAnswer = answer.data;
+	return value.status === "cancelled" ? { kind: "cancelled" } : { kind: "refused", refusal: value.refusal };
 }

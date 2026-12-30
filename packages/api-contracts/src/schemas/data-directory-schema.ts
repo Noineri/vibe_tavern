@@ -118,10 +118,10 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
      *  corrupt_db | not_vt_database). */
     z.object({ code: z.literal("damaged_data"), path: z.string().min(1) }).strict(),
     /** the library's schema is NEWER than this build (library-db-preview.ts:
-     *  schema_newer). `version` fills the sentence's {version} — null
-     *  today: no library surface writes an app version (the stamp carries a
-     *  token only; backup archives carry their own manifest). Station: the
-     *  fact's producer is unset. */
+     *  schema_newer). `version` fills the sentence's {version} — the library
+     *  stamp's appVersion (DS-3b, the version of the Vibe Tavern that last
+     *  wrote the library), null where the stamp names none (a pre-DS-3b
+     *  stamp, or a newer FORMAT version this build never interprets). */
     z
       .object({ code: z.literal("newer_version"), path: z.string().min(1), version: z.string().min(1).nullable() })
       .strict(),
@@ -184,10 +184,18 @@ export const dataDirectoryRefusalSchema = z.discriminatedUnion(
     /** station: no agreed sentence — the publication's occupied target
      *  (a published package/library already at the destination). */
     z.object({ code: z.literal("target_occupied") }).strict(),
-    /** station: no agreed sentence — copy-operation.ts's unmappable_path. */
-    z.object({ code: z.literal("unmappable_path") }).strict(),
-    /** station: no agreed sentence — copy-operation.ts's
-     *  newer_stamp_unreadable. */
+    /** The walk met a file whose name cannot exist at the destination
+     *  (settings_data_refused_unmappable_path — the supervisor's provisional
+     *  sentence, ui-texts.json 2026-12-27). `path` fills the sentence's
+     *  {path}: the FIRST offender's data-dir-relative path — the walk
+     *  answers a list of offenders, the sentence names one file, and the
+     *  walk's fixed order decides which (copy-inventory.ts's refusal
+     *  order: unmappable first). */
+    z.object({ code: z.literal("unmappable_path"), path: z.string().min(1) }).strict(),
+    /** settings_data_refused_newer_stamp — the supervisor's provisional
+     *  sentence, ui-texts.json 2026-12-27 (DS-13.5): the operation's own
+     *  mint at the source stamp read and the staging conflict's
+     *  settleRefused. */
     z.object({ code: z.literal("newer_stamp_unreadable") }).strict(),
 
     // ── Operation failure causes — the {cause} slot of the move/portable
@@ -294,9 +302,16 @@ export const dataDirectoryCapabilitySchema = z.discriminatedUnion("status", [
        *  machine-level one, or the launching shortcut/script. */
       override: z.object({ source: z.enum(["user-env", "machine-env", "launcher"]) }).strict().nullable(),
       /** DS-8's read-only-program-folder fallback (notice_program_readonly_*):
-       *  the record's file and the one reason this build fell back. */
+       *  the record's file, the one reason this build fell back, and the
+       *  program folder the write was refused for — the notice's {programDir}
+       *  (DS-14.3's agreed fact); the notice's {dataDir} is the arm's own
+       *  activeLocation.path, never a second spelling of it. */
       settingsFallback: z
-        .object({ file: z.string().min(1), reason: z.literal("program_dir_unwritable") })
+        .object({
+          file: z.string().min(1),
+          reason: z.literal("program_dir_unwritable"),
+          programDir: z.string().min(1),
+        })
         .strict()
         .nullable(),
     })
@@ -345,11 +360,12 @@ export const dataDirectoryInspectedTargetSchema = z
 export type DataDirectoryInspectedTarget = z.infer<typeof dataDirectoryInspectedTargetSchema>;
 
 /** A recognized library's facts (library-db-preview.ts's ok row) — counts
- *  and stamps, never contents. `version` is the sentence's {version} fact;
- *  null today (see the newer_version refusal's doc). `schemaOlder` is the
- *  older-note fact (settings_data_open_older_note — an upgrade note, not a
- *  refusal). `libraryToken` is the library's identity when it carries a
- *  stamp; inspecting never writes one. */
+ *  and stamps, never contents. `version` is the sentence's {version} fact —
+ *  the library stamp's appVersion (DS-3b), null where the stamp names none
+ *  (see the newer_version refusal's doc). `schemaOlder` is the older-note
+ *  fact (settings_data_open_older_note — an upgrade note, not a refusal).
+ *  `libraryToken` is the library's identity when it carries a stamp;
+ *  inspecting never writes one. */
 export const dataDirectoryLibraryFactsSchema = z
   .object({
     chatCount: z.number().int().nonnegative(),
@@ -586,9 +602,10 @@ export const dataDirectoryOperationPhaseSchema = z.enum(DATA_DIRECTORY_OPERATION
  *   copy carried out without, empty for a move — a move carries every
  *   backup. `publishedLocation` — the folder the copy published: a portable
  *   package folder, or a new library folder after a move; null in every
- *   other state. Optional only until the server part (DS-12.5) sends it —
- *   the field is absent from every answer today, and a required one would
- *   fail every parsed status answer at the gate.
+ *   other state. Required-nullable since DS-12.5: the server sends it on
+ *   every running and completed answer (null while nothing is published),
+ *   so a done screen restored after re-opening settings always knows
+ *   whether its open-copy button has a folder.
  * - stopped: the cancellation honored (settings_data_move_stopped_* — both
  *   folders unchanged).
  * - failed: the {cause} refusal (the move/portable failed titles' slot)
@@ -611,7 +628,7 @@ export const dataDirectoryOperationStatusAnswerSchema = z.discriminatedUnion("st
       bytesTotal: z.number().int().nonnegative().nullable(),
       activeLocation: z.string().min(1),
       pendingLocation: z.string().min(1).nullable(),
-      publishedLocation: z.string().min(1).nullable().optional(),
+      publishedLocation: z.string().min(1).nullable(),
       restartRequired: z.boolean(),
     })
     .strict(),
@@ -625,7 +642,7 @@ export const dataDirectoryOperationStatusAnswerSchema = z.discriminatedUnion("st
       pendingLocation: z.string().min(1).nullable(),
       pendingChoiceRefusal: dataDirectoryRefusalSchema.nullable(),
       leftBehindBackups: z.array(dataDirectoryLeftBehindBackupSchema),
-      publishedLocation: z.string().min(1).nullable().optional(),
+      publishedLocation: z.string().min(1).nullable(),
       restartRequired: z.boolean(),
     })
     .strict(),

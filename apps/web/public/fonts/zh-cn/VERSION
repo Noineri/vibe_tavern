@@ -1,0 +1,9 @@
+zh-cn web fonts — sliced by scripts/build-zh-cn-fonts.ts (subset-font, woff2, slices of 256 code points)
+
+notofonts/noto-cjk@f8d157532fbfaeda587e826d4cd5b21a49186f7c Sans/Variable/OTF/Subset/NotoSansSC-VF.otf
+  sha256 d13ed01ec8aa45d6178999b648e96fb92150683e9f8e2a581f2acf208dcbe44b  15054748 bytes  → VT Sans SC
+lxgw/LxgwWenKai@v1.530 fonts/TTF/LXGWWenKai-Regular.ttf
+  sha256 2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b  25928940 bytes  → VT WenKai
+
+Licenses: OFL-NotoSansSC.txt, OFL-LXGWWenKai.txt (OFL 1.1; WenKai's adds a permission for web-font subsetting).
+Re-run the generator after zh-cn.json changes (the vt-sans-sc-ui-* slices derive from its values) or a source bump.

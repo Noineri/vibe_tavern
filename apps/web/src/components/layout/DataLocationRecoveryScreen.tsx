@@ -8,7 +8,7 @@
  * per-arm doc), the agreed steps in the contract's order and the action
  * row: the arm's own tuple IS the offer contract — the buttons render in
  * the tuple's order, the head primary (the mockup's §6 rec-btns:
- * «Повторить» primary, the rest outline).
+ * the retry button primary, the rest outline).
  *
  * fork #2 of RecoveryScreen.tsx (components/layout/RecoveryScreen.tsx):
  * the same full-screen scroll law (`h-screen overflow-y-auto`, the column
@@ -36,8 +36,9 @@
  * the user into the app or back into this screen at the next state);
  * no_selection (find_folder's cancelled chooser) → quiet, nothing happened;
  * refused → the mapped sentence (the ONE vocabulary mapping, the shared
- * dataRefusalSentence helper); failed → likewise nothing to draw, the row
- * re-arms.
+ * dataRefusalSentence helper; a code with no sentence of its own renders no
+ * line at all — DS-13.5: the wire-only and unknown codes never ride another
+ * code's sentence); failed → likewise nothing to draw, the row re-arms.
  *
  * The return step's {path} is the record's previous working location —
  * null when the record keeps none. A sentence this build cannot fill is
@@ -174,6 +175,10 @@ export function DataLocationRecoveryScreen({ status, onAction }: DataLocationRec
 	const [confirming, setConfirming] = useState<"start_over" | "open_this_folder" | null>(null);
 	// The last refused action's line — under the steps, above the buttons.
 	const [refusal, setRefusal] = useState<DataDirectoryRefusal | null>(null);
+	// The refusal line's sentence — null for a code with no sentence of its
+	// own (DS-13.5): the wire-only and unknown codes draw no line at all, a
+	// code never rides another code's sentence.
+	const refusalLine = refusal === null ? null : dataRefusalSentence(refusal, t);
 
 	const runAction = (action: LocationAction, confirm: boolean): void => {
 		setRefusal(null);
@@ -220,8 +225,8 @@ export function DataLocationRecoveryScreen({ status, onAction }: DataLocationRec
 							<li key={step.key}>{t(step.key, step.params)}</li>
 						))}
 					</ol>
-					{refusal !== null && (
-						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{dataRefusalSentence(refusal, t)}</div>
+					{refusalLine !== null && (
+						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{refusalLine}</div>
 					)}
 					<div className="flex flex-wrap items-center justify-center gap-3">
 						{status.actions.map((action, index) => (

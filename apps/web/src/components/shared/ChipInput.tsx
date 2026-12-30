@@ -19,6 +19,7 @@
 
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { cn } from "../../lib/cn.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 import { CustomTooltip } from "../shared/Tooltip.js";
 import { useT } from "../../i18n/context.js";
 
@@ -183,6 +184,10 @@ export function ChipInput({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
+      // A composing Enter/Tab confirms the input method's candidate text, not
+      // the user's chip commit — leave the event to the IME (see the shared
+      // predicate; ZH_CN_LOCALE_PLAN, ZH-23).
+      if (isTextComposing(e)) return;
       if (mode === "words") {
         // Words are single-line: plain Enter (with or without Shift) commits.
         if (e.key === "Enter") {

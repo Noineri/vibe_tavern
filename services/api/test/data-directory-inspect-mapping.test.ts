@@ -228,7 +228,7 @@ describe("the move arm", () => {
 			await Bun.write(unfriendly, "c".repeat(7));
 		}
 		const unmappable = refusalOf(await inspect(world, "move", join(world.root, "destination")));
-		expect(unmappable).toEqual({ code: "unmappable_path" });
+		expect(unmappable).toEqual({ code: "unmappable_path", path: "con.txt" });
 
 		const shortWorld = await freshWorld();
 		shortWorld.probeAnswer = 10;
@@ -240,22 +240,34 @@ describe("the move arm", () => {
 // ─── The connect arm ──────────────────────────────────────────────────────────
 
 describe("the connect arm", () => {
-	it("a recognized library answers its facts — counts, stamps, version null today, the token read as a fact", async () => {
+	it("a recognized library answers its facts — counts, stamps, the version from the stamp, the token read as a fact", async () => {
 		const world = await freshWorld();
 		const target = join(world.root, "other-library");
 		await mkdir(target);
 		const { db, journalMax } = await plantLibrary(target);
+		// A pre-DS-3b stamp (no field): the token rides, the version is null.
 		await writeLibraryStamp(target, STAMP_TOKEN);
 		world.journalLastCreatedAt = journalMax;
-		const answer = await inspect(world, "connect", target);
-		if (answer.status !== "inspected" || answer.action !== "connect") throw new Error(`expected an inspected connect; got ${answer.status}`);
-		expect(answer.kind).toBe("vt-library");
-		expect(answer.parentCandidate).toBe(false);
-		expect(answer.library).toEqual({
+		const legacy = await inspect(world, "connect", target);
+		if (legacy.status !== "inspected" || legacy.action !== "connect") throw new Error(`expected an inspected connect; got ${legacy.status}`);
+		expect(legacy.library).toEqual({
 			chatCount: 1,
 			characterCount: 1,
 			lastActivityAt: MESSAGE_AT,
 			version: null,
+			schemaOlder: false,
+			libraryToken: STAMP_TOKEN,
+		});
+		// A stamp this build wrote: the fact's producer the contract reserved —
+		// the stamp's app version rides beside the token.
+		await writeLibraryStamp(target, STAMP_TOKEN, "9.9.9-test");
+		const answer = await inspect(world, "connect", target);
+		if (answer.status !== "inspected" || answer.action !== "connect") throw new Error(`expected an inspected connect; got ${answer.status}`);
+		expect(answer.library).toEqual({
+			chatCount: 1,
+			characterCount: 1,
+			lastActivityAt: MESSAGE_AT,
+			version: "9.9.9-test",
 			schemaOlder: false,
 			libraryToken: STAMP_TOKEN,
 		});
@@ -355,7 +367,7 @@ describe("the refusal families", () => {
 		expect(refusalOf(await inspect(world, "move", throughFile))).toEqual({ code: "folder_unavailable", path: resolve(throughFile) });
 	});
 
-	it("maps a rejected database one to one: corrupt and not-a-vt-database are damaged_data, a newer schema is newer_version with version null today", async () => {
+	it("maps a rejected database one to one: corrupt and not-a-vt-database are damaged_data, a newer schema is newer_version with the stamp's version", async () => {
 		const world = await freshWorld();
 		const damaged = join(world.root, "damaged");
 		await mkdir(damaged);
@@ -371,7 +383,13 @@ describe("the refusal families", () => {
 		await mkdir(newer);
 		const { db, journalMax } = await plantLibrary(newer);
 		world.journalLastCreatedAt = journalMax - 1;
+		// No stamp, or a stamp that predates the field: the {version} fact
+		// stays null.
 		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: resolve(newer), version: null });
+		// A stamp naming its writer's version: the refusal's {version} is the
+		// sentence's fact — a newer Vibe Tavern names itself.
+		await writeLibraryStamp(newer, STAMP_TOKEN, "9.9.9-newer");
+		expect(refusalOf(await inspect(world, "connect", newer))).toEqual({ code: "newer_version", path: resolve(newer), version: "9.9.9-newer" });
 		await db.$client.close();
 	});
 

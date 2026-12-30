@@ -194,7 +194,7 @@ describe("managed arm", () => {
 	});
 
 	it("draws DS-8's read-only-program line when the boot fell back", async () => {
-		withDefaults(managedCapability({ settingsFallback: { file: `${DRIVE}/vibe-current/settings.json`, reason: "program_dir_unwritable" } }));
+		withDefaults(managedCapability({ settingsFallback: { file: `${DRIVE}/vibe-current/settings.json`, reason: "program_dir_unwritable", programDir: `${DRIVE}/vibe-current` } }));
 		const view = render(<DataFolderBlock reloadKey={0} />);
 		await waitFor(() => expect(view.getByText("settings_data_location_readonly_program")).toBeTruthy());
 	});

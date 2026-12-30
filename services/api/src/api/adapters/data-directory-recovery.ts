@@ -11,7 +11,7 @@ import type {
 import { DomainError, validation } from "../../shared/errors.js";
 import type { ReadRunningMigrationJournal } from "../../domain/backup/backup-validator.js";
 import type { StatFreeBytes } from "../../domain/backup/storage-errors.js";
-import { buildCopyInventory } from "../../domain/data-directory/copy-inventory.js";
+import { buildCopyInventory, type CopyInventory } from "../../domain/data-directory/copy-inventory.js";
 import type { WriteInspectionCopy } from "../../domain/data-directory/library-db-preview.js";
 import { previewLibraryDb } from "../../domain/data-directory/library-db-preview.js";
 import {
@@ -22,6 +22,7 @@ import {
 import type { LocationRefusalCode } from "../../server/data-directory/boot-resolution.js";
 import { runFirstUseTransaction } from "../../server/data-directory/first-use.js";
 import { readLibraryIdentity, readLibraryStamp, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
+import { getCurrentVersion } from "../../server/updater.js";
 import { DataLocationRefusedError } from "../../server/data-directory/location-refusal.js";
 import {
 	identityForLibraryToken,
@@ -189,12 +190,55 @@ async function legacyLibraryFacts(legacyDataDir: string, deps: DataDirectoryReco
 			chatCount: preview.chatCount,
 			characterCount: preview.characterCount,
 			lastActivityAt: preview.lastActivityAt,
-			version: null,
+			// The stamp's app version (DS-3b) — the same fact the Data-block
+			// previews carry; null where the stamp names none.
+			version: stamp?.appVersion ?? null,
 			schemaOlder: preview.schemaOlder,
 			libraryToken: stamp?.libraryToken ?? null,
 		};
 	} catch (error) {
 		console.warn(`[data-directory] the first-use library's facts could not be read (${error instanceof Error ? error.message : String(error)})`);
+		return null;
+	}
+}
+
+/** The status's mapping over the ONE inventory answer (DS-12.6):
+ *  `insufficient_capacity` rides the same `neededBytes` the ok arm carries —
+ *  the size the copy needs is known, the destination merely lacks room —
+ *  and every refusal family that names no size answers null (the status
+ *  says nothing rather than inventing a number). */
+export function requiredBytesOfInventory(inventory: CopyInventory): number | null {
+	if (inventory.kind === "ok") return inventory.neededBytes;
+	return inventory.reason === "insufficient_capacity" ? inventory.neededBytes : null;
+}
+
+/** The first-use status's `requiredBytes` (DS-12.6): computed at read time
+ *  through the SAME inventory the `copy_here` room probe runs — same
+ *  source, same mode — so the choice screen shows the number the copy will
+ *  actually ask the room for. The destination path rides only for the
+ *  capacity probe (copy-inventory.ts uses it nowhere else) and the size
+ *  itself is the source walk + the snapshot workspace + the margin, so the
+ *  raw portable location answers exactly what the probe's inspected path
+ *  would. A walk that fails — a missing live database, an unreadable
+ *  source, a refusal that names no size — answers null: the status is
+ *  never refused for the size, and the copy action's own room probe stays
+ *  the gate. No cache: the read-only walk rides the status read and the
+ *  action presses' offer check (`runRecoveryAction` reads the status), the
+ *  recovery screen does not poll it, and a memo could outlive a library
+ *  the user edits between reads.
+ */
+async function firstUseRequiredBytes(legacyDataDir: string, portableDataDir: string, deps: DataDirectoryRecoveryDeps): Promise<number | null> {
+	try {
+		const inventory = await buildCopyInventory({
+			dataDir: legacyDataDir,
+			mode: "same-pc",
+			liveDbPath: join(legacyDataDir, LIBRARY_DB_FILENAME),
+			destinationPath: portableDataDir,
+			statFree: deps.statFree,
+		});
+		return requiredBytesOfInventory(inventory);
+	} catch (error) {
+		console.warn(`[data-directory] the first-use copy's size walk failed (${error instanceof Error ? error.message : String(error)})`);
 		return null;
 	}
 }
@@ -267,9 +311,10 @@ export async function readRecoveryStatus(deps: DataDirectoryRecoveryDeps): Promi
 				portableDataDir: named.portableDataDir,
 				settingsFile: named.settingsFile,
 				library: await legacyLibraryFacts(named.legacyDataDir, deps),
-				// Not yet probed — the room question is `copy_here`'s own first
-				// act (the schema's null is exactly this state's fact).
-				requiredBytes: null,
+				// The copy's size, computed at read time through the SAME
+				// inventory the `copy_here` room probe runs (firstUseRequiredBytes
+				// below); the action's own probe stays the gate.
+				requiredBytes: await firstUseRequiredBytes(named.legacyDataDir, named.portableDataDir, deps),
 				actions: ["copy_here", "connect_in_place", "start_fresh"],
 			};
 	}
@@ -280,8 +325,10 @@ export async function readRecoveryStatus(deps: DataDirectoryRecoveryDeps): Promi
 /** The confirmed library's identity at a chosen folder — reused where its
  *  stamp is readable, minted and stamped where the library has none (the
  *  stable-ID contract, the same discipline the boot's own confirmations
- *  run); a newer build's unreadable stamp answers `newer_version` with no
- *  version fact (no library surface writes an app version today). */
+ *  run); the minted stamp names this build's version (DS-3b). A newer
+ *  build's UNREADABLE stamp (a newer format version) answers
+ *  `newer_version` with no version fact — a foreign format is never
+ *  interpreted, so this build cannot name its version. */
 async function identityForChosenFolder(folder: string): Promise<{ identity: LibraryIdentity } | { refused: DataDirectoryRefusal }> {
 	const identityRead = await readLibraryIdentity(folder);
 	switch (identityRead.status) {
@@ -290,7 +337,7 @@ async function identityForChosenFolder(folder: string): Promise<{ identity: Libr
 		case "none": {
 			const identity = mintLibraryIdentity();
 			try {
-				await writeLibraryStamp(folder, identity.libraryToken);
+				await writeLibraryStamp(folder, identity.libraryToken, getCurrentVersion());
 			} catch (error) {
 				const refusal = refusalOfWriteFailure(error, folder);
 				if (refusal !== null) return { refused: refusal };
@@ -505,7 +552,7 @@ async function runCopyHere(named: Extract<ReturnType<typeof namedState>, { state
 		return { status: "refused", refusal: refusalOfUnsafe(inspection) };
 	}
 	if (inspection.kind === "vt-library" && inspection.db.status === "rejected") {
-		return { status: "refused", refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason) };
+		return { status: "refused", refusal: refusalOfDbRejection(inspection.target.real, inspection.db.reason, inspection.libraryVersion) };
 	}
 	const destinationReal: InspectedTargetFacts = inspection.target;
 	const inventory = await buildCopyInventory({
@@ -524,7 +571,14 @@ async function runCopyHere(named: Extract<ReturnType<typeof namedState>, { state
 			return { status: "refused", refusal: { code: "insufficient_space", requiredBytes: inventory.neededBytes } };
 		}
 		if (inventory.reason === "unmappable_path") {
-			return { status: "refused", refusal: { code: "unmappable_path" } };
+			// The walk answers a list of offenders; the sentence names one
+			// file — the first in the walk's fixed order. An empty list is a
+			// wiring bug, thrown loudly, never answered as a lie.
+			const offender = inventory.offenders[0];
+			if (offender === undefined) {
+				throw validation(`the first-use copy's inventory refused unmappable_path without an offender`, { reason: inventory.reason });
+			}
+			return { status: "refused", refusal: { code: "unmappable_path", path: offender.path } };
 		}
 		throw validation(`the first-use copy's inventory refused with a family the same-pc walk cannot produce`, { reason: inventory.reason });
 	}

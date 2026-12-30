@@ -27,15 +27,18 @@
  *   on a failed load; here it is inherent because nothing loads async).
  *
  * The default-locale resources are imported statically so they are available
- * synchronously at module-eval time; secondary locales are bundled too (only
- * en/ru today, ~small), which keeps a switch instant and flash-free.
+ * synchronously at module-eval time; every secondary locale is bundled too
+ * (en/ru/zh-cn today), which keeps a switch instant and flash-free. The third
+ * locale is the bundle's largest single resource: zh-cn.json, 5 189 keys,
+ * 341 KB as committed and 93 KB gzipped (measured on the committed file).
  */
 
-import i18next from "i18next";
+import i18next, { type InitOptions } from "i18next";
 import { initReactI18next } from "react-i18next";
 import { LOCALES, DEFAULT_LOCALE, type Locale } from "./registry.js";
 import en from "./locales/en.json";
 import ru from "./locales/ru.json";
+import zhCn from "./locales/zh-cn.json";
 
 /**
  * Bundled translation resources, keyed by locale → namespace. The namespace is
@@ -45,25 +48,32 @@ import ru from "./locales/ru.json";
 export const RESOURCES = {
 	en: { translation: en },
 	ru: { translation: ru },
+	"zh-cn": { translation: zhCn },
 } as const;
 
 let initialized = false;
 
 /**
- * Initialize the shared i18next instance synchronously. Idempotent — safe to
- * call from both the module-level boot in `main.tsx` and the `LocaleProvider`
- * mount effect. `lng` seeds the initial language from the synchronously
- * hydrated interface-settings store (saved choice, then browser detection).
+ * The init options the application renders with, as one object — exported so
+ * the resolution tests pin the REAL options on a fresh i18next instance,
+ * never a replica (the interpolation test pins the same options end-to-end
+ * through the shared instance).
  */
-export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
-	if (initialized) return;
-	i18next.use(initReactI18next).init({
+export function i18nInitOptions(lng: Locale): InitOptions {
+	return {
 		lng,
 		fallbackLng: DEFAULT_LOCALE,
 		supportedLngs: LOCALES.map((l) => l.id),
 		resources: RESOURCES,
 		ns: ["translation"],
 		defaultNS: "translation",
+		// The registry's locale ids are lower case by the plan's decision
+		// (`zh-cn`, ZH_CN_LOCALE_PLAN.md). i18next canonicalizes such an id to
+		// `zh-CN`, then rejects it against `supportedLngs` and silently serves
+		// the English fallback for every key — found in the running app during
+		// ZH-21's font self-check; the lower-case comparison makes the id the
+		// registry stores resolve as themselves.
+		lowerCaseLng: true,
 		// FLAT keys — the `.` in e.g. "coauthor.review.hunk_n" is part of the
 		// key name, not a nesting separator.
 		keySeparator: false,
@@ -83,7 +93,18 @@ export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
 		// Do not log missing keys to stderr in production — the fallback chain
 		// (current → en → key-as-value) already mirrors the old `strings[key] ?? key`.
 		saveMissing: false,
-	});
+	};
+}
+
+/**
+ * Initialize the shared i18next instance synchronously. Idempotent — safe to
+ * call from both the module-level boot in `main.tsx` and the `LocaleProvider`
+ * mount effect. `lng` seeds the initial language from the synchronously
+ * hydrated interface-settings store (saved choice, then browser detection).
+ */
+export function initI18n(lng: Locale = DEFAULT_LOCALE): void {
+	if (initialized) return;
+	i18next.use(initReactI18next).init(i18nInitOptions(lng));
 	initialized = true;
 }
 

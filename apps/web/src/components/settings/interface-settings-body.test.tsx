@@ -73,4 +73,16 @@ describe("shared interface settings body", () => {
     expect(compact.getByRole("switch", { name: "tweaks_lava_blobs" })).toBeTruthy();
     expect(mobile.queryByRole("switch", { name: "tweaks_lava_blobs" })).toBeNull();
   });
+
+  test("a phone row label keeps its words whole beside a wide control", () => {
+    // A CJK label may break between any two characters, so a flex row that runs
+    // out of width shrinks it to one character per line — 主题 stacked in two
+    // lines on a 375 px phone beside the six-theme control, while the Russian
+    // label cannot break and made the control yield instead. keep-all makes the
+    // label's minimum its whole self, so every locale gets the same arithmetic.
+    const view = render(<section aria-label="mobile"><InterfaceSettingsBody mobile /></section>);
+    const mobile = within(view.getByRole("region", { name: "mobile" }));
+    expect(mobile.getByText("tweaks_theme").className).toContain("break-keep");
+    expect(mobile.getByText("show_rail").className).toContain("break-keep");
+  });
 });

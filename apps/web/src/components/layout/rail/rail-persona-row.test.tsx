@@ -232,3 +232,32 @@ describe("Rail bottom panel — persona row", () => {
 		await waitFor(() => expect(view.baseElement.querySelector(".rail-popup")).toBeNull());
 	});
 });
+
+// ── RAIL_DRAWER_BUTTONS: the rows are real buttons ───────────────────────
+
+// The drawer's swipe dismissal starts a pointer capture on every pointerdown
+// that does not land on `button, a, input, …, [role="button"]` (Base UI
+// useSwipeDismiss), so a MOUSE click on a plain clickable div inside the
+// popup never reaches its onClick — touch pointers are exempt, so a phone
+// never sees the bug. jsdom has no pointer capture, so these tests pin the
+// SEMANTICS the fix rests on — each row is a button (role, accessible name)
+// and the click does its work — not the capture physics.
+describe("Rail bottom panel — the rows are real buttons", () => {
+	it("the persona row is a button with the persona's name; a click opens the persona modal", () => {
+		seed([makePersona("p1", "Mira Vale", { defaultForNewChats: true })]);
+		useModalStore.setState({ isPersonaModalOpen: false });
+		const view = openRail();
+		const row = view.getByRole("button", { name: /Mira Vale/ });
+		fireEvent.click(row);
+		expect(useModalStore.getState().isPersonaModalOpen).toBe(true);
+	});
+
+	it("the «interface settings» row is a button; a click sets tweaksOpen", () => {
+		seed([]);
+		useModalStore.setState({ isPersonaModalOpen: false, tweaksOpen: false });
+		const view = openRail();
+		const row = view.getByRole("button", { name: "interface_settings_tooltip" });
+		fireEvent.click(row);
+		expect(useModalStore.getState().tweaksOpen).toBe(true);
+	});
+});

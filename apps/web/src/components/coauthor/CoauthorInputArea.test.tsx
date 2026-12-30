@@ -412,3 +412,28 @@ describe('Co-Author desktop image warning (CA-1h3)', () => {
     expect(view.queryByText('attachment_vision_warning')).toBeNull();
   });
 });
+
+/** ZH-22: the Co-Author box forwards its send keydown through AutoTextarea —
+ *  a composing Enter is the IME's confirmation of the text being typed, not
+ *  the user's send. It must reach nothing (no preventDefault, no send), while
+ *  the same key after the composition ends still sends. Pinned here through
+ *  the composer itself, so the guard cannot drift out of the primitive
+ *  without this going red. */
+describe('CoauthorInputArea — composing Enter (ZH-22)', () => {
+	beforeEach(seedReady);
+
+	it('a composing Enter sends nothing; the same Enter after the composition sends', async () => {
+		const view = await composer();
+		const ta = view.getByTestId('coauthor-input-textarea') as HTMLTextAreaElement;
+		// A non-empty draft makes canSend true (use-coauthor-input-area:62).
+		fireEvent.change(ta, { target: { value: 'Still typing' } });
+		// Both composition shapes: the isComposing flag, and Safari's
+		// keyCode-229 placeholder for the real key.
+		fireEvent.keyDown(ta, { key: 'Enter', isComposing: true });
+		fireEvent.keyDown(ta, { key: 'Enter', keyCode: 229 });
+		expect(handleSend).not.toHaveBeenCalled();
+		// The same key once the composition has ended.
+		fireEvent.keyDown(ta, { key: 'Enter' });
+		expect(handleSend).toHaveBeenCalledTimes(1);
+	});
+});

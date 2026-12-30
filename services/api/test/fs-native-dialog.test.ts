@@ -27,6 +27,9 @@
  */
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { Hono } from "hono";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	mapDialogResult,
 	runDialog,
@@ -356,6 +359,56 @@ describe("SystemAdapter.openDataDir", () => {
 	});
 });
 
+// ── DS-12.5: open-path adapter ──────────────────────────────────────────────
+//
+// The disk check answers BEFORE the OS is asked: only an existing absolute
+// directory opens, through the SAME openDirCommand argv as openDataDir; a
+// missing path or a file is the existing failure result and nothing spawns.
+
+describe("SystemAdapter.openPath — an existing directory opens, anything else never spawns (DS-12.5)", () => {
+	function adapter(platform: string, spawn: SpawnFn) {
+		return new SystemAdapter({ dataDir: "/vt/data", platform, spawn });
+	}
+
+	test("an existing directory opens through the SAME per-platform argv as openDataDir", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-open-path-"));
+		try {
+			const seen: string[][] = [];
+			const spawn: SpawnFn = async (cmd) => { seen.push(cmd); return { exitCode: 0, stderr: "" }; };
+			expect(await adapter("linux", spawn).openPath(dir)).toEqual({ opened: true });
+			expect(seen).toEqual([["xdg-open", dir]]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a missing path is the failure result — the disk check answers before any spawn", async () => {
+		let calls = 0;
+		const spawn: SpawnFn = async () => { calls++; return { exitCode: 0, stderr: "" }; };
+		const missing = join(tmpdir(), "vt-open-path-missing", "nowhere");
+		expect(await adapter("linux", spawn).openPath(missing)).toEqual({
+			error: `not an existing directory: ${missing}`,
+		});
+		expect(calls).toBe(0);
+	});
+
+	test("a file is the failure result too — only a directory opens", async () => {
+		let calls = 0;
+		const spawn: SpawnFn = async () => { calls++; return { exitCode: 0, stderr: "" }; };
+		const dir = await mkdtemp(join(tmpdir(), "vt-open-path-"));
+		const file = join(dir, "plain.txt");
+		await Bun.write(file, "not a directory");
+		try {
+			expect(await adapter("win32", spawn).openPath(file)).toEqual({
+				error: `not an existing directory: ${file}`,
+			});
+			expect(calls).toBe(0);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("createFsRoutes — open-data-dir integration", () => {
 	test("delegates to the system adapter; a missing adapter stays available:false", async () => {
 		const spawn: SpawnFn = async () => ({ exitCode: 0, stderr: "" });
@@ -368,6 +421,57 @@ describe("createFsRoutes — open-data-dir integration", () => {
 		const bare = fsAppWithPeer("127.0.0.1");
 		const bareRes = await bare.request("/api/fs/open-data-dir", { method: "POST" });
 		expect(await bareRes.json()).toEqual({ available: false });
+	});
+});
+
+describe("createFsRoutes — open-path integration (DS-12.5)", () => {
+	test("a local peer's parsed path reaches the adapter; the result rides in-band", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-open-path-"));
+		try {
+			const seen: string[][] = [];
+			const spawn: SpawnFn = async (cmd) => { seen.push(cmd); return { exitCode: 0, stderr: "" }; };
+			const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
+			const app = fsAppWithPeer("127.0.0.1", system);
+			const res = await app.request("/api/fs/open-path", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: dir }),
+			});
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ opened: true });
+			// The parsed path — the real temp directory on disk, opened through
+			// the platform's own argv.
+			expect(seen).toEqual([["xdg-open", dir]]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a relative path refuses on the wire — the contract's own check, before the adapter", async () => {
+		const seen: string[][] = [];
+		const spawn: SpawnFn = async (cmd) => { seen.push(cmd); return { exitCode: 0, stderr: "" }; };
+		const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
+		const app = fsAppWithPeer("127.0.0.1", system);
+		const res = await app.request("/api/fs/open-path", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ path: "relatives/only" }),
+		});
+		expect(res.status).toBe(400);
+		expect(await res.json()).toEqual({ error: expect.any(String) });
+		// The refusal happens before any host work — nothing was asked to open.
+		expect(seen).toEqual([]);
+	});
+
+	test("a missing adapter answers { available: false } like its sisters", async () => {
+		const app = fsAppWithPeer("127.0.0.1");
+		const res = await app.request("/api/fs/open-path", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ path: join(tmpdir(), "vt-open-path-absent") }),
+		});
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ available: false });
 	});
 });
 
@@ -439,6 +543,24 @@ describe("createFsRoutes — the direct-local gate (DS-12)", () => {
 		const res = await app.request("/api/fs/open-data-dir", {
 			method: "POST",
 			headers: { Authorization: "Bearer valid-remote-token" },
+		});
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({ error: OWNER_REFUSAL_SENTENCE });
+		expect(seen).toEqual([]);
+	});
+
+	test("a LAN token holder is refused BEFORE any work on open-path too: 403, the owner's sentence verbatim, no spawn (DS-12.5)", async () => {
+		const seen: string[][] = [];
+		const spawn: SpawnFn = async (cmd) => {
+			seen.push(cmd);
+			return { exitCode: 0, stderr: "" };
+		};
+		const system = new SystemAdapter({ dataDir: "/vt/data", platform: "linux", spawn });
+		const app = fsAppWithPeer("192.168.1.50", system);
+		const res = await app.request("/api/fs/open-path", {
+			method: "POST",
+			headers: { Authorization: "Bearer valid-remote-token", "Content-Type": "application/json" },
+			body: JSON.stringify({ path: "C:\\Users\\test\\cards" }),
 		});
 		expect(res.status).toBe(403);
 		expect(await res.json()).toEqual({ error: OWNER_REFUSAL_SENTENCE });

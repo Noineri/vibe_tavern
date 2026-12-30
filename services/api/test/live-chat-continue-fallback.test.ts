@@ -351,13 +351,28 @@ describe("OpenRouter RP saved route wire", () => {
         return new Response("finished");
       });
     } });
+    const timeoutCalls: number[] = [];
+    const origTimeout = server.timeout.bind(server);
+    server.timeout = (request, seconds) => { timeoutCalls.push(seconds); return origTimeout(request, seconds); };
     try {
-      const flex = realFetch(new URL("/flex", server.url)).then((response) => response.text()).catch(() => "disconnected");
+      // The flex lane rides a POST with a body: Bun's idle sweep never cuts a
+      // pending body-carrying request (oven-sh/bun#51770), so the connection
+      // survives the window BEFORE extendFlexRequestLifetime() disarms it at
+      // flex resolution. A fresh GET is not safe there on bun 1.4.4: its
+      // 4-second sweep tick can sever the socket before the extension lands,
+      // arbitrarily early when another socket already armed the sweep
+      // (oven-sh/bun#46211, fixed by #46528) — the intermittent full-suite
+      // failure this shape avoids. The ordinary lane stays a GET: without an
+      // extension it is the lane the idle sweep cuts, the contrast that keeps
+      // the extension meaningful.
+      const flex = realFetch(new URL("/flex", server.url), { method: "POST", body: JSON.stringify({ operation: "continue", messageId: MESSAGE }) }).then((response) => response.text()).catch(() => "disconnected");
       await reached;
+      expect(timeoutCalls).toEqual([0]);
       const ordinary = realFetch(new URL("/ordinary", server.url)).then((response) => response.text()).catch(() => "disconnected");
       expect(await ordinary).toBe("disconnected");
       release();
       expect(await flex).toBe("finished");
+      expect(timeoutCalls).toEqual([0]);
     } finally { release(); server.stop(true); setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
   }, 12000);
   it("waits through Flex capacity refusals and resends the identical pin wire", async () => {

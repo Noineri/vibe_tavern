@@ -3,7 +3,6 @@ import type { z } from "zod";
 
 import {
 	DATA_DIRECTORY_INSPECT_ACTIONS,
-	DATA_DIRECTORY_INSTALL_KINDS,
 	DATA_DIRECTORY_OPERATION_PHASES,
 	DATA_DIRECTORY_RECOVERY_CONFIRM_ACTIONS,
 	dataDirectoryCancelAnswerSchema,
@@ -22,7 +21,6 @@ import {
 	dataDirectoryRemoveOverrideRequestSchema,
 	dataDirectorySwitchCancelAnswerSchema,
 	type DataDirectoryCapability,
-	type DataDirectoryInstallKind,
 	type DataDirectoryOperationPhase,
 	type DataDirectoryRecoveryStatus,
 	type DataDirectoryRefusal,
@@ -55,15 +53,12 @@ const DRIVE = "D:";
 const ACTIVE_ROOT = `${DRIVE}/vibe-current`;
 const CHOSEN = `${DRIVE}/vibe-chosen`;
 
-// The install-kind literal list in data-directory-schema.ts mirrors the ONE
-// classifier (services/api/src/domain/update/install-kind.ts InstallKind) —
-// this package cannot import it, so the mirror is pinned by value here.
-describe("install-kind mirror", () => {
-	test("keeps exactly the classifier's six kinds", () => {
-		const sortedKinds: readonly DataDirectoryInstallKind[] = [...DATA_DIRECTORY_INSTALL_KINDS].sort();
-		expect(sortedKinds).toEqual(["android", "dev", "docker", "inno-setup", "npm", "standalone"]);
-	});
-});
+// The install kinds' mirror test went with DS-3b's derivation: the
+// classifier's InstallKind is now derived FROM this package's
+// DATA_DIRECTORY_INSTALL_KINDS (services/api/src/domain/update/
+// install-kind.ts imports the type), so the list can no longer drift from
+// the classifier — the derivation's pin lives beside the classifier
+// (install-kind.test.ts), which can import both sides.
 
 // ─── Capability ──────────────────────────────────────────────────────────────
 
@@ -249,7 +244,7 @@ const refusalFactSamples: readonly DataDirectoryRefusal[] = [
 	{ code: "writers_active" },
 	{ code: "target_reserved" },
 	{ code: "target_occupied" },
-	{ code: "unmappable_path" },
+	{ code: "unmappable_path", path: "con.txt" },
 	{ code: "newer_stamp_unreadable" },
 	{ code: "disk_full", requiredBytes: 2048, freeBytes: 1024 },
 	{ code: "disk_full", requiredBytes: null, freeBytes: null },
@@ -277,7 +272,7 @@ describe("refusal vocabulary", () => {
 	});
 
 	test("every path-carrying code refuses an empty path", () => {
-		for (const code of ["current_folder", "nested_folder", "folder_in_use", "application_directory", "application_rollback_directory", "link_escape", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed"] as const) {
+		for (const code of ["current_folder", "nested_folder", "folder_in_use", "application_directory", "application_rollback_directory", "link_escape", "folder_unavailable", "damaged_data", "folder_unwritable", "folder_changed", "unmappable_path"] as const) {
 			expect(dataDirectoryRefusalSchema.safeParse({ code, path: "" }).success).toBe(false);
 		}
 	});
@@ -367,6 +362,7 @@ describe("operation status answer schema", () => {
 			bytesTotal: 80_000_000,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
+			publishedLocation: null,
 			restartRequired: true,
 		} as const;
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(running)).toEqual(running);
@@ -383,6 +379,7 @@ describe("operation status answer schema", () => {
 			bytesTotal: null,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
+			publishedLocation: null,
 			restartRequired: true,
 		} as const;
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(base)).toEqual(base);
@@ -399,6 +396,7 @@ describe("operation status answer schema", () => {
 			bytesCopied: 80_000_000,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: CHOSEN,
+			publishedLocation: CHOSEN,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
@@ -410,6 +408,7 @@ describe("operation status answer schema", () => {
 			bytesCopied: 400_000_000,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
+			publishedLocation: `${DRIVE}/vt-copy`,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [{ path: "backups/notes.txt", reason: "unrecognized_backup_file" }],
 			restartRequired: false,
@@ -418,12 +417,14 @@ describe("operation status answer schema", () => {
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedPortable)).toEqual(completedPortable);
 	});
 
-	test("publishedLocation is optional on the running and completed arms until DS-12.5 sends it", () => {
-		// Absent — every answer the server sends today: the field is not
-		// required, so today's answers keep parsing (the supervisor's ruling).
-		const completedWithout: OperationStatusAnswer = {
-			status: "completed",
-			action: "portable",
+	test("publishedLocation is required and nullable on the running and completed arms — DS-12.5 sends it on every answer", () => {
+		// Absent — the wire refuses: the server always sends the field, so an
+		// answer without it is not a status answer any more. A done screen
+		// restored after re-opening settings reads it to know whether its
+		// open-copy button has a folder.
+		const completedWithout = {
+			status: "completed" as const,
+			action: "portable" as const,
 			filesCopied: 900,
 			bytesCopied: 400_000_000,
 			activeLocation: ACTIVE_ROOT,
@@ -432,26 +433,27 @@ describe("operation status answer schema", () => {
 			leftBehindBackups: [],
 			restartRequired: false,
 		};
-		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedWithout)).toEqual(completedWithout);
-		// Present — the published package folder the done screen opens (a
-		// null rides the same way: the state carries no folder to open).
-		const completedWith = { ...completedWithout, publishedLocation: `${DRIVE}/vt-copy` };
-		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedWith)).toEqual(completedWith);
-		const completedNull = { ...completedWithout, publishedLocation: null };
-		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedNull)).toEqual(completedNull);
-		const runningWith = {
-			status: "running",
-			action: "portable",
-			phase: "verify",
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse(completedWithout).success).toBe(false);
+		const runningWithout = {
+			status: "running" as const,
+			action: "portable" as const,
+			phase: "verify" as const,
 			filesDone: 1,
 			filesTotal: null,
 			bytesDone: 10,
 			bytesTotal: null,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
-			publishedLocation: null,
 			restartRequired: false,
-		} as const;
+		};
+		expect(dataDirectoryOperationStatusAnswerSchema.safeParse(runningWithout).success).toBe(false);
+		// Present — the published package folder the done screen opens (a
+		// null rides the same way: the state carries no folder to open).
+		const completedWith = { ...completedWithout, publishedLocation: `${DRIVE}/vt-copy` };
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedWith)).toEqual(completedWith);
+		const completedNull = { ...completedWithout, publishedLocation: null };
+		expect(dataDirectoryOperationStatusAnswerSchema.parse(completedNull)).toEqual(completedNull);
+		const runningWith = { ...runningWithout, publishedLocation: null };
 		expect(dataDirectoryOperationStatusAnswerSchema.parse(runningWith)).toEqual(runningWith);
 	});
 
@@ -463,6 +465,8 @@ describe("operation status answer schema", () => {
 			bytesCopied: 80_000_000,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: null,
+			// The copy stands published whatever the choice's staging did.
+			publishedLocation: `${DRIVE}/vt-copy`,
 			pendingChoiceRefusal: { code: "target_occupied" },
 			leftBehindBackups: [],
 			restartRequired: false,
@@ -756,6 +760,7 @@ describe("the owner's 2026-12-27 additions", () => {
 			bytesCopied: 2,
 			activeLocation: ACTIVE_ROOT,
 			pendingLocation: CHOSEN,
+			publishedLocation: CHOSEN,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,

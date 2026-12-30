@@ -74,6 +74,7 @@ import {
 } from "../src/server/data-directory/library-stamp.js";
 import { decideFirstUse } from "../src/server/data-directory/first-use.js";
 import { ZIP_SETTINGS_FILENAME } from "../src/server/data-directory/location-policy.js";
+import { getCurrentVersion } from "../src/server/updater.js";
 
 const SOURCE_TOKEN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const OPERATION = "33333333-3333-4333-8333-333333333333";
@@ -252,22 +253,28 @@ function sha256Of(content: string): string {
 }
 
 describe("the library half staged — the package's own data and selection", () => {
-	it("stages the walked content, caches and stamp byte-equal beside the self-contained disconnected snapshot", async () => {
+	it("stages the walked content and caches byte-equal beside the self-contained disconnected snapshot; the staged stamp is the movement's write — the source's token, this build's version", async () => {
 		const world = await freshWorld();
 		const staged = dataStagedOf(await stageProgramThenData(world));
 
 		expect(staged.dataDir).toBe(join(dirname(world.target), `${COPY_OPERATION_DIR_PREFIX}VibeTavernPortable`, "staging", "data"));
-		// The stamp rides the walk (library content), and every walked file
-		// is the source's own bytes.
+		// The data files ride the walk, and every walked file is the source's
+		// own bytes. The stamp rides too (library content — the walk's
+		// accounting counts its source bytes), but the STAGED stamp bytes are
+		// the movement's own write (DS-3b): the source's token and THIS
+		// build's version — while the source's own stamp stays as it was.
 		const stampText = await Bun.file(join(world.sourceDataDir, LIBRARY_STAMP_FILENAME)).text();
 		for (const [sourceRelative, expected] of [
 			["assets/portrait.png", "portrait-bytes"],
 			["logs/app.log", "log-line\n"],
 			["models/cache/model.bin", "cache-bytes"],
-			[LIBRARY_STAMP_FILENAME, stampText],
 		] as const) {
 			expect(await Bun.file(join(staged.dataDir, ...sourceRelative.split("/"))).text(), sourceRelative).toBe(expected);
 		}
+		const stagedStamp = await readLibraryStamp(staged.dataDir);
+		expect(stagedStamp?.libraryToken).toBe(SOURCE_TOKEN);
+		expect(stagedStamp?.appVersion).toBe(getCurrentVersion());
+		expect(await Bun.file(join(world.sourceDataDir, LIBRARY_STAMP_FILENAME)).text()).toBe(stampText);
 		expect(staged.filesCopied).toBe(4);
 		expect(staged.bytesCopied).toBe("portrait-bytes".length + "log-line\n".length + "cache-bytes".length + stampText.length);
 		// The junction is recorded, never followed.
@@ -336,6 +343,8 @@ describe("the library half staged — the package's own data and selection", () 
 		const stagedStamp = await readLibraryStamp(staged.dataDir);
 		if (stagedStamp === null) throw new Error("expected the minted stamp inside the staged tree");
 		expect(stagedStamp.libraryToken).toBe(staged.identity.libraryToken);
+		// The mint carries the running version (DS-3b).
+		expect(stagedStamp.appVersion).toBe(getCurrentVersion());
 		const read = await readLocationSelection(staged.selectionPath);
 		if (read.status !== "ok") throw new Error(`expected the package's selection to read ok; got ${JSON.stringify(read)}`);
 		expect(read.record.activeIdentity.libraryToken).toBe(staged.identity.libraryToken);

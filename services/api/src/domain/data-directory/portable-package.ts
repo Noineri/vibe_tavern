@@ -91,7 +91,7 @@
  * discipline, thrown for the caller to map).
  */
 
-import { mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
+import { mkdir, rm, rmdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { validation } from "../../shared/errors.js";
 import { renameWithRetry } from "@vibe-tavern/db";
@@ -112,6 +112,7 @@ import {
 	type CopyJournal,
 	type CopyJournalRead,
 } from "./copy-journal.js";
+import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail } from "./target-occupancy.js";
 import {
 	verifyWindowsPayloadInventory,
 	WINDOWS_EXECUTABLE_NAME,
@@ -179,6 +180,7 @@ export type PortableProgramRefusalReason =
 	| "restore_hold_active"
 	| "update_in_progress"
 	| "target_reserved"
+	| "target_occupied"
 	| "source_program_refused"
 	| "source_program_changed"
 	| "staged_program_mismatch";
@@ -336,6 +338,18 @@ export async function stagePortableProgram(input: PortableProgramInput): Promise
 			await rm(paths.staging, { recursive: true, force: true });
 		} else {
 			claimedFresh = true;
+		}
+
+		// ── DS-7b: the publication's own occupied guard at the composition's
+		// entry — a target that came to hold entries between the preview and
+		// this movement refuses HERE, before a single program byte is staged
+		// (the publication used to be the only ask, so a confirm onto an
+		// occupied folder copied the whole package first). The wording is
+		// the publication's own, through the ONE read (target-occupancy.ts);
+		// the publication keeps its check as the last guard.
+		const occupancyAtEntry = await readTargetOccupancy(target);
+		if (occupancyAtEntry.kind === "occupied") {
+			return refused("target_occupied", targetOccupiedDetail(occupancyAtEntry.entryCount));
 		}
 
 		// ── 4. The room — the destination volume's ONE ask for the program
@@ -648,18 +662,11 @@ export async function publishPortablePackage(input: PortablePublicationInput): P
 		// `data-staged` is the composition's standing state). A foreign file
 		// that lands in the window after this check answers the rename's own
 		// EEXIST/ENOTEMPTY below: the same typed refusal, nothing replaced.
-		const occupied = await stat(target).then(
-			() => true,
-			(error: NodeJS.ErrnoException) => {
-				if (error.code === "ENOENT") return false;
-				throw error;
-			},
-		);
-		if (occupied) {
-			const entries = await readdir(target);
-			if (entries.length > 0) {
-				return refusedPublication("target_occupied", `the target holds ${entries.length} entr${entries.length === 1 ? "y" : "ies"} that are not this operation's — never replaced`);
-			}
+		const occupancyAtPublish = await readTargetOccupancy(target);
+		if (occupancyAtPublish.kind === "occupied") {
+			return refusedPublication("target_occupied", targetOccupiedDetail(occupancyAtPublish.entryCount));
+		}
+		if (occupancyAtPublish.kind === "empty") {
 			// An empty target directory is the preview's ordinary answer —
 			// cleared, and the rename below is the atomic publication.
 			await rmdir(target);
@@ -675,7 +682,7 @@ export async function publishPortablePackage(input: PortablePublicationInput): P
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") {
-				return refusedPublication("target_occupied", `the publication rename refused to replace the target (${code}) — foreign contents are never overwritten`);
+				return refusedPublication("target_occupied", publicationRenameOccupiedDetail(code));
 			}
 			throw error;
 		}

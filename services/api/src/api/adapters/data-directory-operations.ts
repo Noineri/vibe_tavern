@@ -5,7 +5,6 @@ import type {
 	DataDirectoryConfirmAnswer,
 	DataDirectoryConfirmRequest,
 	DataDirectoryInspectAction,
-	DataDirectoryLeftBehindBackup,
 	DataDirectoryOperationPhase,
 	DataDirectoryOperationRequest,
 	DataDirectoryOperationStatusAnswer,
@@ -27,21 +26,21 @@ import {
 	requestCopyCancellation,
 	runCopyOperation,
 	type CopyOperationInput,
-	type CopyOperationRefused,
 } from "../../domain/data-directory/copy-operation.js";
 import { getActivePortableComposition } from "../../domain/data-directory/portable-composition-guard.js";
 import {
 	publishPortablePackage,
 	stagePortableProgram,
+	type PortablePackagePublished,
 	type PortableProgramStaged,
-	type ShippedProgramRefusal,
 } from "../../domain/data-directory/portable-package.js";
 import { stagePortableData, type PortableDataStaged } from "../../domain/data-directory/portable-package-data.js";
 import { streamFileToFile } from "../../domain/data-directory/copy-stream.js";
 import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "../../domain/data-directory/target-inspection.js";
 import type { DataDirectoryInspectDeps } from "./data-directory-inspect.js";
-import { inspectionInputs, inspectionStorageRefusal } from "./data-directory-inspect.js";
+import { inspectionInputs, inspectionStorageRefusal, wireLeftBehind } from "./data-directory-inspect.js";
 import { consumePreviewBinding } from "./data-directory-preview-binding.js";
+import { refusalOfCopyRefusal, refusalOfPortableRefusal, stagingConflictRefusal } from "./data-directory-refusal-mapping.js";
 
 /**
  * The confirm and the operation lifecycle (DATA_DIRECTORY_SWITCH_PLAN
@@ -108,9 +107,6 @@ interface DataDirectoryOperationRecord {
 	 *  left-behind rows) — the running arm's bytesTotal; the move's totals
 	 *  come from the journal's own walk instead. Null otherwise. */
 	readonly bytesTotal: number | null;
-	/** The confirmed left-behind rows (the portable's payload) — the
-	 *  completed arm's answer. */
-	readonly leftBehindBackups: readonly DataDirectoryLeftBehindBackup[];
 	filesDone: number;
 	bytesDone: number;
 	settled: DataDirectoryOperationStatusAnswer | null;
@@ -154,79 +150,11 @@ function wirePhase(journalPhase: CopyOperationPhase): DataDirectoryOperationPhas
 	}
 }
 
-/** The store's staging conflicts (a missing, rejected or uninitialized
- *  record — the copy operation's own staging-refused family) onto the
- *  wire: the settings side refused the switch's staging, DS-8's
- *  settings_unwritable family. The {path} is the settings file itself —
- *  the fact the sentence names. */
-function stagingConflictRefusal(settingsFile: string): DataDirectoryRefusal {
-	return { code: "folder_unwritable", path: settingsFile };
-}
-
-/** The copy operation's refusal reasons onto the wire, one to one — the
- *  coordination family folds onto `busy` (the schema's own doc), the
- *  verification family onto `checksum`, the stale copy onto
- *  `files_changed`; every other reason names its own arm. */
-function refusalOfCopyRefusal(refused: CopyOperationRefused, target: string): DataDirectoryRefusal {
-	switch (refused.reason) {
-		case "copy_in_progress":
-		case "restore_hold_active":
-		case "update_in_progress":
-			return { code: "busy" };
-		case "writers_active":
-			return { code: "writers_active" };
-		case "unmappable_path":
-			return { code: "unmappable_path" };
-		case "target_reserved":
-			return { code: "target_reserved" };
-		case "newer_stamp_unreadable":
-			return { code: "newer_stamp_unreadable" };
-		case "target_changed_after_preview":
-			return { code: "folder_changed", path: target };
-		case "db_check_failed":
-		case "staged_content_mismatch":
-			return { code: "checksum" };
-		case "source_changed_during_copy":
-			return { code: "files_changed" };
-		case "target_occupied":
-			return { code: "target_occupied" };
-	}
-}
-
-/** The composition's refusal reasons onto the wire — the copy mapping's
- *  portable siblings. The program's own refusal rides `program_unverified`
- *  with the shipped check's reason verbatim (the schema's doc; the
- *  structural families joined the enum with the DS-12 wiring). The
- *  movements' internal sequencing guards (program_not_staged,
- *  data_not_staged) cannot fire over a wiring that chains the movements —
- *  thrown loudly, never answered as a lie. */
-function refusalOfPortableRefusal(reason: string, sourceReason: ShippedProgramRefusal["reason"] | null): DataDirectoryRefusal {
-	switch (reason) {
-		case "copy_in_progress":
-		case "restore_hold_active":
-		case "update_in_progress":
-			return { code: "busy" };
-		case "target_reserved":
-			return { code: "target_reserved" };
-		case "source_program_refused":
-			return { code: "program_unverified", reason: sourceReason ?? "payload_manifest_missing" };
-		case "source_program_changed":
-			return { code: "files_changed" };
-		case "staged_program_mismatch":
-		case "staged_selection_mismatch":
-		case "staged_content_mismatch":
-		case "db_check_failed":
-			return { code: "checksum" };
-		case "newer_stamp_unreadable":
-			return { code: "newer_stamp_unreadable" };
-		case "unmappable_path":
-			return { code: "unmappable_path" };
-		case "target_occupied":
-			return { code: "target_occupied" };
-		default:
-			throw validation(`the portable composition refused with a family the wiring cannot carry`, { reason });
-	}
-}
+/** The copy family's wire refusal mappings (staging conflicts, the copy
+ *  operation's and the portable composition's reasons onto the vocabulary)
+ *  live in their own module — data-directory-refusal-mapping.ts, the ONE
+ *  home, extracted at the 800-line ratchet when the unmappable_path arm
+ *  grew its {path} fact. */
 
 /** The operation directory beside the target, when it still stands — the
  *  failed arm's partialCopyPath (null when the cleanup released it). */
@@ -307,6 +235,9 @@ async function runMoveOperation(record: DataDirectoryOperationRecord, deps: Data
 				bytesCopied: result.bytesCopied,
 				activeLocation: record.activeLocation,
 				pendingLocation: staging.staged ? result.target : null,
+				// The copy stands published whatever the choice's staging did —
+				// the library's new folder is the done screen's open-copy fact.
+				publishedLocation: result.target,
 				pendingChoiceRefusal: staging.staged ? null : stagingConflictRefusal(deps.settingsFile ?? ""),
 				leftBehindBackups: [],
 				restartRequired: true,
@@ -346,7 +277,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			onProgramFileStaged: progressOf(record),
 		});
 		if (program.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(program.reason, program.source?.reason ?? null));
+			await settleRefused(record, refusalOfPortableRefusal(program.reason, program.source?.reason ?? null, null));
 			return;
 		}
 		const data = await stagePortableData({
@@ -360,7 +291,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			onDataFileStaged: progressOf(record),
 		});
 		if (data.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(data.reason, null));
+			await settleRefused(record, refusalOfPortableRefusal(data.reason, null, data.path ?? null));
 			return;
 		}
 		const published = await publishPortablePackage({
@@ -369,10 +300,10 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 			updateInFlight: deps.updateInFlight,
 		});
 		if (published.status === "refused") {
-			await settleRefused(record, refusalOfPortableRefusal(published.reason, null));
+			await settleRefused(record, refusalOfPortableRefusal(published.reason, null, null));
 			return;
 		}
-		settlePortableCompleted(record, program, data);
+		settlePortableCompleted(record, program, data, published);
 	} catch (error) {
 		const storageRefusal = inspectionStorageRefusal(error);
 		if (storageRefusal !== null) {
@@ -383,7 +314,7 @@ async function runPortableComposition(record: DataDirectoryOperationRecord, deps
 	}
 }
 
-function settlePortableCompleted(record: DataDirectoryOperationRecord, program: PortableProgramStaged, data: PortableDataStaged): void {
+function settlePortableCompleted(record: DataDirectoryOperationRecord, program: PortableProgramStaged, data: PortableDataStaged, published: PortablePackagePublished): void {
 	settle(record, {
 		status: "completed",
 		action: "portable",
@@ -391,8 +322,16 @@ function settlePortableCompleted(record: DataDirectoryOperationRecord, program: 
 		bytesCopied: program.bytesStaged + data.bytesCopied,
 		activeLocation: record.activeLocation,
 		pendingLocation: null,
+		// The launch location — the package directory the copy stands at,
+		// taken from the published answer's own ground truth (never re-derived
+		// from the record's target).
+		publishedLocation: published.target,
 		pendingChoiceRefusal: null,
-		leftBehindBackups: [...record.leftBehindBackups],
+		// The STAGE's own left-behind rows — measured when the library was
+		// staged (the owner's 2026-12-27 decision), never the confirmed
+		// preview's: the completed answer names what the package actually
+		// holds out.
+		leftBehindBackups: wireLeftBehind(data.leftBehindBackups),
 		restartRequired: false,
 	});
 }
@@ -454,7 +393,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			target: freshFacts.real,
 			activeLocation: deps.activeRoot,
 			bytesTotal: null,
-			leftBehindBackups: [],
 			filesDone: 0,
 			bytesDone: 0,
 			settled: null,
@@ -513,7 +451,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			target: freshFacts.real,
 			activeLocation: deps.activeRoot,
 			bytesTotal: null,
-			leftBehindBackups: [],
 			filesDone: 0,
 			bytesDone: 0,
 			settled: null,
@@ -526,6 +463,9 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			bytesCopied: 0,
 			activeLocation: deps.activeRoot,
 			pendingLocation: freshFacts.real,
+			// A staged choice copies nothing — the library already stands at the
+			// target; this operation published no folder of its own.
+			publishedLocation: null,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,
@@ -533,9 +473,10 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 		return { status: "accepted", action: "connect", operationId, restartRequired: true };
 	}
 
-	// The portable composition: the confirmed rows and byte halves ride the
-	// registry (the completed status names the rows the user confirmed; the
-	// running status' byte total is the confirmed sum).
+	// The portable composition: the confirmed byte halves ride the registry
+	// (the running status' byte total is the confirmed sum). The completed
+	// status's left-behind rows are the data movement's own answer,
+	// measured at the library's staging — never a carried preview copy.
 	if (deps.programDir === undefined) {
 		throw validation("the portable composition needs the distribution's program directory", { reason: "program_dir_missing" });
 	}
@@ -548,7 +489,6 @@ export async function confirmDataDirectory(request: DataDirectoryConfirmRequest,
 			binding.payload.programBytes !== undefined && binding.payload.dataBytes !== undefined
 				? binding.payload.programBytes + binding.payload.dataBytes
 				: null,
-		leftBehindBackups: binding.payload.leftBehindBackups ?? [],
 		filesDone: 0,
 		bytesDone: 0,
 		settled: null,
@@ -591,6 +531,9 @@ export async function readOperationStatus(request: DataDirectoryOperationRequest
 		bytesTotal: record.action === "move" ? journal?.walkedBytes ?? null : record.bytesTotal,
 		activeLocation: record.activeLocation,
 		pendingLocation,
+		// Nothing is published while the operation runs — the completed
+		// answer carries the folder; the field is the wire's always-sent fact.
+		publishedLocation: null,
 		restartRequired: record.action !== "portable",
 	};
 }
@@ -698,7 +641,6 @@ export function startFirstUseCopyOperation(input: FirstUseCopyInput): string {
 		target: input.target,
 		activeLocation: input.sourceDataDir,
 		bytesTotal: null,
-		leftBehindBackups: [],
 		filesDone: 0,
 		bytesDone: 0,
 		settled: null,
@@ -759,6 +701,9 @@ async function runFirstUseCopy(record: DataDirectoryOperationRecord, input: Firs
 			bytesCopied: result.bytesCopied,
 			activeLocation: record.activeLocation,
 			pendingLocation: result.target,
+			// The first-use copy published the library's new folder — the same
+			// open-copy fact as the move lifecycle's completed arm.
+			publishedLocation: result.target,
 			pendingChoiceRefusal: null,
 			leftBehindBackups: [],
 			restartRequired: true,

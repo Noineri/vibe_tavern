@@ -44,3 +44,39 @@ export function persistTtsNarrationMode(mode: NarrationTextMode): void {
     // Ignore narration-mode persistence failures.
   }
 }
+
+// ─── The read-only program folder's start notice (DS-14.3) ──────────────────
+
+const READONLY_NOTICE_DISMISSED_KEY = "vibe-tavern.readonly-notice-dismissed";
+
+export { READONLY_NOTICE_DISMISSED_KEY };
+
+/**
+ * DS-14.3's "shown once" memory (`notice_program_readonly_*`): the stored
+ * value IS the dismissed (programDir, dataDir) pair as its JSON — the notice
+ * shows again exactly when either path changed, never on a same-pair boot.
+ * A missing or unparseable value reads as never dismissed (the notice
+ * shows); both accessors are guarded like the ones above.
+ */
+export function readReadonlyNoticeDismissedPair(): string | null {
+  try {
+    const raw = window.localStorage.getItem(READONLY_NOTICE_DISMISSED_KEY);
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 2 || parsed.some((entry) => typeof entry !== "string")) {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function persistReadonlyNoticeDismissedPair(programDir: string, dataDir: string): void {
+  try {
+    window.localStorage.setItem(READONLY_NOTICE_DISMISSED_KEY, JSON.stringify([programDir, dataDir]));
+  } catch {
+    // Ignore persistence failures (private mode / quota) — the notice only
+    // shows again, it never blocks the app.
+  }
+}

@@ -297,3 +297,45 @@ describe("AutoTextarea — thin-lane default (CNR-8n)", () => {
     expect(composerRoot!.hasAttribute("data-scroll-composer")).toBe(true);
   });
 });
+
+/** ZH-22: every keydown passes through the one `handleKeyDown` — the guard at
+ *  its top must stop BOTH the caller's `onKeyDown` and the macro picker's own
+ *  key actions while an IME composition is in progress, and must leave the
+ *  event to the input method (neither prevented nor stopped). */
+describe("AutoTextarea — IME composition guard (ZH-22)", () => {
+	it("a composing keydown reaches neither the caller's onKeyDown nor the picker, and is left to the IME", () => {
+		const seen: string[] = [];
+		const view = render(<AutoTextarea defaultValue="" onKeyDown={(event) => { seen.push(event.key); }} />);
+		const ta = view.getByRole("textbox") as HTMLTextAreaElement;
+		// Both composition shapes: the isComposing flag, and Safari's
+		// keyCode-229 placeholder for the real key.
+		fireEvent.keyDown(ta, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(ta, { key: "Enter", keyCode: 229 });
+		expect(seen).toEqual([]);
+		// Left to the input method: neither prevented nor stopped, so the
+		// IME keeps the event and finishes its own confirmation.
+		const composing = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+		ta.dispatchEvent(composing);
+		expect(composing.defaultPrevented).toBe(false);
+		expect(seen).toEqual([]);
+		// The same key after the composition has ended reaches the caller again.
+		fireEvent.keyDown(ta, { key: "Enter" });
+		expect(seen).toEqual(["Enter"]);
+	});
+
+	it("a composing Enter inserts no macro while the picker is open", () => {
+		render(<AutoTextarea defaultValue="" />);
+		const ta = textarea();
+		typeInto(ta, "{{");
+		expect(picker()).not.toBeNull();
+		fireEvent.keyDown(ta, { key: "Enter", isComposing: true });
+		fireEvent.keyDown(ta, { key: "Enter", keyCode: 229 });
+		// The typed `{{` session survives both composing Enters untouched —
+		// no insert, no close; the IME owns the key.
+		expect(ta.value).toBe("{{");
+		expect(picker()).not.toBeNull();
+		// After the composition ends the same key acts as before.
+		fireEvent.keyDown(ta, { key: "Enter" });
+		expect(ta.value).toBe("{{user}}");
+	});
+});

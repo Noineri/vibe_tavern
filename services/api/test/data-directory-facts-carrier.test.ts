@@ -46,14 +46,25 @@ describe("dataDirectoryFactsOf — the capability facts carrier (DS-12)", () => 
 	});
 
 	it("the fallback's effective facts ride as the resolution answered them", () => {
+		const base = resolvedResolution();
 		const resolution = {
-			...resolvedResolution(),
+			...base,
 			installKind: "standalone" as const,
 			decision: "channel-default" as const,
-			settingsFallback: { file: join(tmpdir(), "vt-facts-fallback", "standalone-abc.json"), reason: "program_dir_unwritable" as const },
+			settingsFallback: {
+				file: join(tmpdir(), "vt-facts-fallback", "standalone-abc.json"),
+				reason: "program_dir_unwritable" as const,
+				// The boot sets the fallback's programDir to the resolution's own
+				// anchor — the fixture mirrors that construction (boot-resolution.ts).
+				programDir: base.webBundleAnchor,
+			},
 		};
 		const facts = dataDirectoryFactsOf(resolution);
-		expect(facts.settingsFallback).toEqual({ file: resolution.settingsFallback.file, reason: "program_dir_unwritable" });
+		expect(facts.settingsFallback).toEqual({
+			file: resolution.settingsFallback.file,
+			reason: "program_dir_unwritable",
+			programDir: base.webBundleAnchor,
+		});
 		expect(facts.installKind).toBe("standalone");
 		expect(facts.decision).toBe("channel-default");
 	});

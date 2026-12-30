@@ -41,7 +41,7 @@ import {
 	isUnmappableWindowsPath,
 	type CopyMode,
 } from "../src/domain/data-directory/copy-walk.js";
-import { STAGING_SPACE_MARGIN_BYTES, type StatFreeBytes } from "../src/domain/backup/storage-errors.js";
+import { STAGING_SPACE_MARGIN_BYTES, statFreeBytes, type StatFreeBytes } from "../src/domain/backup/storage-errors.js";
 
 const STAMP_FILE = ".vibe-tavern-library-stamp.json";
 const SEED_FILE = ".vibe-tavern-fresh-install.json";
@@ -586,6 +586,25 @@ describe("buildCopyInventory — the refusal families before publication", () =>
 		const answer = okOf(await buildCopyInventory(inputFor(world, "portable", { statFree, log: (line) => lines.push(line) })));
 		expect(answer.freeBytes).toBe(null);
 		expect(lines.some((line) => line.includes("free-space probe"))).toBe(true);
+	});
+
+	it("answers a missing target folder with its nearest existing ancestor's free space (DS-17)", async () => {
+		// The destination the user names does not exist yet (the usual
+		// move/connect/portable case). The REAL probe (no statFree injected)
+		// walks up to the nearest existing ancestor — here the world root,
+		// the volume the folder will be created on — and answers its
+		// numbers, so the capacity refusal can fire before the copy. Nothing
+		// is logged: the probe DID answer.
+		const world = await freshWorld("missing-target");
+		await put(world.dataDir, DB_FILE, "x".repeat(10));
+		const missingDestination = join(world.root, "not-yet", "deep", "target");
+		const lines: string[] = [];
+		const answer = okOf(
+			await buildCopyInventory(inputFor(world, "portable", { destinationPath: missingDestination, log: (line) => lines.push(line) })),
+		);
+		expect(answer.freeBytes).toBe(await statFreeBytes(world.root));
+		expect(answer.freeBytes).toBeGreaterThan(0);
+		expect(lines.some((line) => line.includes("free-space probe"))).toBe(false);
 	});
 });
 

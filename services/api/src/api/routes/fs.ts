@@ -2,13 +2,14 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unlink } from "node:fs/promises";
+import { fsOpenPathRequestSchema } from "@vibe-tavern/api-contracts";
 import type { SystemRuntimeApi } from "../contract/system-api.js";
 import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 
 /**
  * Native OS filesystem dialog routes.
  *
- * Two endpoints, both behind the direct-local gate below (DS-12 — host side
+ * Three endpoints, all behind the direct-local gate below (DS-12 — host side
  * effects answer only to the machine the server runs on):
  * `POST /api/fs/native-dialog` opens the OS's
  * native folder picker and returns the selected path. Used by the SillyTavern
@@ -16,7 +17,9 @@ import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js
  * browser-side `webkitdirectory` picker — the backend then reads the folder
  * directly via `scanSillyTavernDirectory` / `importSillyTavernDirectory`;
  * `POST /api/fs/open-data-dir` (SM-6) opens the data directory in the OS file
- * manager — documented at its route.
+ * manager — documented at its route;
+ * `POST /api/fs/open-path` (DS-12.5) opens ONE client-named existing
+ * directory in the OS file manager — documented at its route.
  *
  * Platform coverage:
  *   - win32   → PowerShell `System.Windows.Forms.FolderBrowserDialog` (real).
@@ -363,9 +366,10 @@ const requireDirectLocal: MiddlewareHandler = async (c, next) => {
 
 export function createFsRoutes(system?: SystemRuntimeApi) {
   return new Hono()
-    // Both routes below trigger host-side side effects (a native OS dialog,
-    // the file manager): the gate answers a remote peer by name BEFORE any
-    // of that work runs — no dialog is spawned, no file manager is launched.
+    // All three routes below trigger host-side side effects (a native OS
+    // dialog, the file manager): the gate answers a remote peer by name
+    // BEFORE any of that work runs — no dialog is spawned, no file manager
+    // is launched.
     // The path is scoped to this module's own prefix, never `*`: routes/index
     // mounts this sub-app at "/", so an unscoped middleware would gate EVERY
     // route of the composed API (the gate round of 2026-12-27 — backup, SSE,
@@ -382,5 +386,25 @@ export function createFsRoutes(system?: SystemRuntimeApi) {
     .post("/api/fs/open-data-dir", async (c) => {
       if (!system) return c.json({ available: false } as const);
       return c.json(await system.openDataDir());
+    })
+    // DS-12.5: opens ONE client-named existing directory in the OS file
+    // manager — the portable done screen's `settings_data_portable_open_copy`
+    // button (DS-13 part 4) asks for the folder its operation published. The
+    // body parses through the ONE contract schema (`fsOpenPathRequestSchema`):
+    // a relative or otherwise malformed path refuses on the wire (400), never
+    // reaching the adapter — whose own disk check keeps a non-directory from
+    // any spawn. POST for the same reason as its sisters: a host-side side
+    // effect, and GET would be cached.
+    .post("/api/fs/open-path", async (c) => {
+      const parsed = fsOpenPathRequestSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json(
+          { error: "the request body must be one absolute directory path" },
+          400,
+          { "Cache-Control": "no-store" },
+        );
+      }
+      if (!system) return c.json({ available: false } as const);
+      return c.json(await system.openPath(parsed.data.path));
     });
 }

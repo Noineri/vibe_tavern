@@ -49,7 +49,7 @@ import {
 	writeLocationSelection,
 } from "../src/server/data-directory/selection-store.js";
 import { ZIP_SETTINGS_FILENAME } from "../src/server/data-directory/location-policy.js";
-import { performSwap } from "../src/server/updater.js";
+import { getCurrentVersion, performSwap } from "../src/server/updater.js";
 import { resolveFirstUse, type FirstUseResolution } from "../src/server/data-directory/first-use.js";
 import { DataLocationRefusedError } from "../src/server/data-directory/location-refusal.js";
 import { classifyStartupCause } from "../src/server/startup-failure.js";
@@ -144,6 +144,9 @@ describe("a fresh ZIP on a PC with no library anywhere", () => {
 
 		const stamp = await readLibraryStamp(channel.channelDefaultDataDir);
 		expect(stamp?.libraryToken).toBe(initialized.record.activeIdentity.libraryToken);
+		// The mint is a write (DS-3b): the fresh stamp names the running
+		// version through the ONE accessor.
+		expect(stamp?.appVersion).toBe(getCurrentVersion());
 	});
 
 	it("the seed file is never deleted — the record, not the seed, is the state", async () => {

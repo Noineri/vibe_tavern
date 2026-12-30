@@ -62,6 +62,14 @@ export function LocaleProvider({ children, initialLocale }: {
     initI18n(locale);
   }, [locale]);
 
+  // The document's language follows the interface locale (ZH-20): browsers
+  // pick the shape of a Han glyph and the voice of a screen reader by `lang`,
+  // so the static `index.html` default (`en`) must be replaced the moment the
+  // real locale is known and tracked through every switch.
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
   const setLocale = useCallback((next: Locale) => {
     const normalized = normalizeLocale(next);
     setLocaleState(normalized);

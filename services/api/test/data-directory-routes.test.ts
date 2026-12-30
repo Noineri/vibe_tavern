@@ -6,6 +6,8 @@ import {
 	dataDirectoryCapabilitySchema,
 	dataDirectoryInspectAnswerSchema,
 	dataDirectoryOperationRequestSchema,
+	dataDirectoryRemoveOverrideAnswerSchema,
+	dataDirectoryRemoveOverrideRequestSchema,
 } from "@vibe-tavern/api-contracts";
 import {
 	createDataDirectoryActionRoutes,
@@ -14,6 +16,7 @@ import {
 	DATA_DIRECTORY_INSPECT_PATH,
 	DATA_DIRECTORY_OPERATION_CANCEL_PATH,
 	DATA_DIRECTORY_OPERATION_STATUS_PATH,
+	DATA_DIRECTORY_OVERRIDE_REMOVE_PATH,
 	DATA_DIRECTORY_SWITCH_CANCEL_PATH,
 } from "../src/api/routes/data-directory.js";
 import { HOST_ACTIONS_LOCAL_MESSAGE } from "../src/api/routes/fs.js";
@@ -25,10 +28,16 @@ import type { DataDirectoryRuntimeApi } from "../src/api/contract/data-directory
 
 type ActionSurface = Pick<
 	DataDirectoryRuntimeApi,
-	"readCapability" | "inspectDataDirectory" | "confirmDataDirectory" | "readOperationStatus" | "cancelOperation" | "cancelPendingSwitch"
+	| "readCapability"
+	| "inspectDataDirectory"
+	| "confirmDataDirectory"
+	| "readOperationStatus"
+	| "cancelOperation"
+	| "cancelPendingSwitch"
+	| "removeOverrideVariable"
 >;
 
-const CALL_KEYS = { capability: 0, inspect: 0, confirm: 0, status: 0, cancelOperation: 0, cancelSwitch: 0 };
+const CALL_KEYS = { capability: 0, inspect: 0, confirm: 0, status: 0, cancelOperation: 0, cancelSwitch: 0, remove: 0 };
 
 /**
  * The action surface's route pins (DS-12): the direct-local gate answers a
@@ -72,6 +81,10 @@ function fakeSurface(): { calls: Record<keyof typeof CALL_KEYS, number>; surface
 		cancelPendingSwitch: () => {
 			calls.cancelSwitch += 1;
 			return Promise.resolve({ status: "refused", refusal: { code: "switch_unknown" } } as const);
+		},
+		removeOverrideVariable: () => {
+			calls.remove += 1;
+			return Promise.resolve({ status: "accepted", recordedLocation: join(tmpdir(), "vt-ds12-route-recorded") } as const);
 		},
 	};
 	return { calls, surface };
@@ -183,6 +196,43 @@ describe("createDataDirectoryActionRoutes — the gated host routes", () => {
 		const switchCancel = await app.request(DATA_DIRECTORY_SWITCH_CANCEL_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body });
 		expect(switchCancel.status).toBe(200);
 		expect(calls.cancelSwitch).toBe(1);
+	});
+
+	it("the remove-override route: a local empty body reaches the surface; any key is refused on the wire; a LAN holder is refused before it", async () => {
+		// The request is the strict EMPTY object (the action is bound to this
+		// installation's own override, never to a path).
+		expect(dataDirectoryRemoveOverrideRequestSchema.safeParse({}).success).toBe(true);
+		expect(dataDirectoryRemoveOverrideRequestSchema.safeParse({ path: join(tmpdir(), "vt-ds12-route-sneak") }).success).toBe(false);
+
+		const local = routesAppWithPeer(LOCAL);
+		const accepted = await local.app.request(DATA_DIRECTORY_OVERRIDE_REMOVE_PATH, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		expect(accepted.status).toBe(200);
+		expect(accepted.headers.get("Cache-Control")).toBe("no-store");
+		expect(local.calls.remove).toBe(1);
+		expect(dataDirectoryRemoveOverrideAnswerSchema.parse(await accepted.json()).status).toBe("accepted");
+
+		const sneaky = routesAppWithPeer(LOCAL);
+		const refused = await sneaky.app.request(DATA_DIRECTORY_OVERRIDE_REMOVE_PATH, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ path: join(tmpdir(), "vt-ds12-route-sneak") }),
+		});
+		expect(refused.status).toBe(400);
+		expect(sneaky.calls.remove).toBe(0);
+
+		const remote = routesAppWithPeer(REMOTE);
+		const gated = await remote.app.request(DATA_DIRECTORY_OVERRIDE_REMOVE_PATH, {
+			method: "POST",
+			headers: REMOTE_TOKEN,
+			body: JSON.stringify({}),
+		});
+		expect(gated.status).toBe(403);
+		expect(((await gated.json()) as { error: string }).error).toBe(HOST_ACTIONS_LOCAL_MESSAGE);
+		expect(remote.calls.remove).toBe(0);
 	});
 });
 

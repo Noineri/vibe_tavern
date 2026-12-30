@@ -11,7 +11,13 @@
  *  - the update orchestrator's `isRunning()` accessor reads the SAME flag
  *    the trigger gate guards — the copy operation's `update_in_flight`
  *    coordination rides it (copy-operation.ts refuses
- *    `update_in_progress` on it) — and a fresh orchestrator answers false.
+ *    `update_in_progress` on it) — and a fresh orchestrator answers false;
+ *  - the start attempt's app config is the ONE mapping
+ *    (server-runtime-config.ts `runtimeAppConfigOf`) and the mapping
+ *    carries the resolution's facts carrier — DS-15.1: the attempt's
+ *    hand-built literal dropped `dataDirectory`, so every managed launch
+ *    (the compiled ZIP, npm prod) composed the channel-unavailable
+ *    surface, whose loud check refused the boot into the recovery app.
  */
 import { describe, expect, it } from "bun:test";
 import { readFile } from "node:fs/promises";
@@ -43,5 +49,19 @@ describe("the composition's busy answer and update accessor (DS-12)", () => {
 		expect(source).toContain("isRunning(): boolean");
 		expect(source).toContain("return this.running;");
 		expect(new UpdateOrchestrator(() => "dev").isRunning()).toBe(false);
+	});
+
+	it("the attempt's app config is the ONE mapping, and the mapping carries the facts carrier", async () => {
+		const config = await readSource(SOURCE_ROOT, "server", "server-runtime-config.ts");
+		const runtime = await readSource(SOURCE_ROOT, "server", "server-runtime.ts");
+		// The mapping is the one place the attempt's fields ride through;
+		// the facts carrier is among them — an omitted `dataDirectory`
+		// composes the channel-unavailable surface, whose loud check
+		// refuses a managed launch (runtime-surface.ts's createChannelUnavailableSurface).
+		expect(config).toContain("export function runtimeAppConfigOf(");
+		expect(config).toContain("dataDirectory: config.dataDirectory,");
+		// The production attempt calls the ONE mapping — no hand-built
+		// literal beside it.
+		expect(runtime).toContain("createRuntimeApp(runtimeAppConfigOf(attemptConfig,");
 	});
 });

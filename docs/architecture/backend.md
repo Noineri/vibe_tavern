@@ -1272,6 +1272,42 @@ The outcome says separately whether the space was actually reclaimed — vacuume
 
 ---
 
+## Data Directory
+
+The library's folder is a recorded choice, not a constant: Vibe Tavern can move it to another disk or a removable drive, connect another library, and publish a self-contained portable copy (AD-040; plan `DATA_DIRECTORY_SWITCH_PLAN`).
+The policy lives in `services/api/src/server/data-directory/` — `location-policy.ts` (the resolution order and the record's file per channel), `boot-resolution.ts` (the start attempt's resolution), `library-stamp.ts` (the library's identity), `windows-payload-inventory.ts` (the shipped program's inventory); the copy itself in `services/api/src/domain/data-directory/` — `copy-inventory.ts` (what travels and what it costs), `target-occupancy.ts` (a target refused before any byte), `windows-payload-manifest.ts`.
+The routes are in `services/api/src/api/routes/data-directory.ts` over the adapters `data-directory-capability.ts`, `data-directory-inspect.ts` and `data-directory-operations.ts`; the wire shapes are declared once in `packages/api-contracts/src/schemas/data-directory-schema.ts` and `data-directory-recovery-schema.ts`; the [API reference](api-reference.md#data-directory) lists them.
+
+### Where the library is resolved
+
+1. The `VIBE_TAVERN_DATA_DIR` override — honored only when absolute; a relative value keeps the meaning it always had at the older resolvers.
+2. The selection record's active location — honored only when absolute; a relative one is ignored, never resolved against the shell's working directory.
+3. The channel default: the installed channels (`inno-setup`, `npm`) take the operating system's per-user location; the ZIP channel (`standalone`) takes `<programDir>/data`.
+Unmanaged launch modes (Docker, the dev family, Android) keep their own resolution, and the interface shows no data controls for them.
+
+### The record and the stamp
+
+The record is one JSON file per channel, outside the movable tree: beside the executable for the ZIP (`.vibe-tavern-location.json`, in the updater's protected set), a per-user sibling of the library for the installed channels (`%LOCALAPPDATA%\VibeTavernLocation\<channel>.json` on Windows).
+It carries the active location with the library's identity, the pending switch, the previous working location and the completed-initialization fact.
+The library carries its own stamp, `.vibe-tavern-library-stamp.json`: a `libraryToken` minted with the library and the `appVersion` that last wrote it.
+A return checks the token before it opens the retained source as the same library; data written by a newer version whose mark cannot be read is refused, never overwritten.
+
+### The journeys
+
+Every change goes through the one preview: `inspect` names an action (`move`, `connect`, `portable`) and a target, and answers the counts, the bytes, the free space and the backups that would stay behind — or a named refusal code; `confirm` carries only the preview's id.
+The copy writes into staging beside the target and publishes at the end; the journal's phases feed the progress route.
+A move or a connect takes effect at the next start (`restartRequired`): the record holds the pending switch until then, and the source folder is retained as the previous location.
+A portable copy needs no restart and publishes a self-contained package — program, payload manifest, record and a copy of the library — that is independent of its source from its first boot.
+Capacity: the inventory adds the library, the snapshot workspace, the optional program payload and a small margin, and asks the volume through the one probe, `statFreeBytes` in `services/api/src/domain/backup/storage-errors.ts` — node's `statfs` on the target or, when the target does not exist yet, on its nearest existing ancestor; a probe that cannot answer never refuses a copy blind.
+
+### A start that cannot resolve the folder
+
+A boot whose recorded folder is missing, changed or unwritable refuses into the recovery app (`services/api/src/server/recovery-app.ts`) instead of creating an empty library: the screen names the cause and the retained source and offers `retry`, `find_folder`, `return_previous` and `start_over`; the two-step actions demand a confirmation on the wire.
+A fresh ZIP with no library shows the first-use choice instead — beside the program, copy a ready library, or a separate empty folder — with the copy's size.
+A program folder the user cannot write keeps its record per user and shows the notice once at start.
+
+---
+
 ## Error Handling
 
 `DomainError` with kind → HTTP status mapping:

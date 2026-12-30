@@ -1,5 +1,6 @@
 import React from "react";
 import { cn } from "../../lib/cn.js";
+import { isTextComposing } from "../../lib/is-text-composing.js";
 import { Ic } from "./icons.js";
 
 export type SearchInputProps = Omit<React.ComponentProps<"input">, "className" | "type"> & {
@@ -51,11 +52,17 @@ export function SearchInput({
       <span className="shrink-0 text-t3">
         {icon === null ? null : (icon ?? <Ic.search />)}
       </span>
+      {/* ZH-22: a composing keydown belongs to the IME, not the app — the
+          caller's handler must not run, and the event is left to the input
+          method (lib/is-text-composing.ts). */}
       <input
         {...rest}
         type="text"
         placeholder={placeholder}
-        onKeyDown={onKeyDown}
+        onKeyDown={(event) => {
+          if (isTextComposing(event)) return;
+          onKeyDown?.(event);
+        }}
         className="min-w-0 flex-1 border-0 bg-transparent font-ui text-[calc(var(--ui-fs)-2px)] text-t1 outline-none placeholder:text-t3/60"
       />
       {trailing != null && <span className="flex shrink-0 items-center">{trailing}</span>}

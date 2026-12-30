@@ -13,10 +13,13 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.archivers.tar.TarConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LegacyMigrationTest {
+    private val repoRoot = findRepoRoot(File(requireNotNull(System.getProperty("user.dir"))).canonicalFile)
+
     @Test
     fun `valid nested archive extracts only under private staging`() = withTempFiles { filesDir ->
         val archive = archive(filesDir, file("vibe-tavern/vibe-tavern.db", "database"), file("vibe-tavern/assets/avatar.png", "image"))
@@ -165,6 +168,89 @@ class LegacyMigrationTest {
 
         assertEquals("old", File(filesDir, "data/vibe-tavern.db").readText())
         assertFalse(File(filesDir, ".migration-transaction").exists())
+    }
+
+    @Test
+    fun `every reason a migration fails with reads in all three languages`() {
+        // The English is the one the launcher has always shown; a Russian and a Chinese text
+        // stand beside it, so a reason added with one language alone fails here.
+        for (reason in MIGRATION_REASONS) {
+            assertTrue(reason.en.isNotBlank())
+            assertTrue(reason.ru.any { it in '\u0400'..'\u04FF' })
+            assertTrue(reason.zh.any { it in '\u4e00'..'\u9fff' })
+            assertFalse(reason.zh == reason.en)
+        }
+    }
+
+    @Test
+    fun `every reason declared for a migration is in the list the language test reads`() {
+        val source = migrationSource("MigrationReasons.kt")
+        val declared = Regex("""(?:val|fun) ((?:MIGRATION_[A-Z_]+)|migration[A-Z][A-Za-z]*)""")
+            .findAll(source).map { it.groupValues[1] }.toSet() - "MIGRATION_REASONS"
+        val listed = Regex("""MIGRATION_REASONS: List<LauncherText> = listOf\((.*?)\n\)""", RegexOption.DOT_MATCHES_ALL)
+            .find(source)?.groupValues?.get(1)
+        assertNotNull("MIGRATION_REASONS is not a list in MigrationReasons.kt", listed)
+        for (name in declared) {
+            assertTrue("$name is declared but not listed in MIGRATION_REASONS", Regex("\\b$name\\b").containsMatchIn(listed!!))
+        }
+    }
+
+    @Test
+    fun `no migration reason is a bare literal any more`() {
+        assertEquals(emptyList<String>(), englishOnlyReasons(migrationSources()))
+    }
+
+    @Test
+    fun `the sweep for bare reasons is red on a source with an English literal put back`() {
+        // The sweep is proved to fire on a copy in memory; the real tree is never edited for it.
+        val real = migrationSources()
+        val migration = real.getValue("LegacyMigration.kt")
+        val withLiteral = real + ("LegacyMigration.kt" to migration + "\nthrow MigrationException(\"Port 8787 is in use\")\n")
+        val withCheck = real + ("LegacyMigration.kt" to migration + "\ncheck(staging.exists()) { \"Staging is gone\" }\n")
+
+        assertEquals(listOf("LegacyMigration.kt: a MigrationException carries a string literal"), englishOnlyReasons(withLiteral))
+        assertEquals(listOf("LegacyMigration.kt: a failed check carries its own message"), englishOnlyReasons(withCheck))
+    }
+
+    @Test
+    fun `a failed migration carries its reason in three languages and reads in English in a log`() {
+        withTempFiles { filesDir ->
+            val manager = LegacyMigration(filesDir)
+            val missingDb = archive(filesDir, file("vibe-tavern/settings.json", "{}"))
+            val error = try {
+                manager.prepare(missingDb)
+                throw AssertionError("Expected migration operation to fail")
+            } catch (expected: MigrationException) {
+                expected
+            }
+
+            // The exception's own message is the English; the launcher resolves the language
+            // of the reason where it builds the line that shows it (MainActivity).
+            assertEquals("Archive does not contain vibe-tavern/vibe-tavern.db", error.message)
+            assertEquals("Archive does not contain vibe-tavern/vibe-tavern.db", error.reason.get("en"))
+            assertEquals("Архив не содержит vibe-tavern/vibe-tavern.db", error.reason.get("ru"))
+            assertEquals("归档中不包含 vibe-tavern/vibe-tavern.db", error.reason.get("zh"))
+        }
+    }
+
+    private fun migrationSources(): Map<String, String> =
+        listOf("MigrationReasons.kt", "LegacyMigration.kt", "MainActivity.kt").associateWith(::migrationSource)
+
+    private fun migrationSource(name: String): String =
+        File(repoRoot, "mobile/android/app/src/main/java/com/vibetavern/launcher/$name").readText()
+
+    /**
+     * What the sweep refuses: a `MigrationException` built from a string literal — an
+     * English-only reason come back — and, inside the migration, a failed check carrying a
+     * message of its own, which reaches the screen the way a thrown reason does.
+     */
+    private fun englishOnlyReasons(sources: Map<String, String>): List<String> = buildList {
+        for ((name, source) in sources) {
+            if (Regex("MigrationException\\(\\s*\"").containsMatchIn(source)) add("$name: a MigrationException carries a string literal")
+            if (name == "LegacyMigration.kt" && Regex("\\b(check|require|error)\\(.*\\)\\s*\\{\\s*\"").containsMatchIn(source)) {
+                add("$name: a failed check carries its own message")
+            }
+        }
     }
 
     private fun archive(filesDir: File, vararg entries: FixtureEntry, name: String = "migration.tar.gz"): File {

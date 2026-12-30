@@ -54,6 +54,12 @@
  * position of the NEW library — an environment override is per-machine
  * state, never library content.
  *
+ * THE TARGET, AT THE CLAIM: a target that came to hold entries between
+ * the preview and the operation is refused before the staging begins
+ * (DS-7b) — the publication's own occupied guard, run early through the
+ * ONE read (target-occupancy.ts), the publication keeping its check as
+ * the last guard for the window between the claim and the rename.
+ *
  * THE PUBLICATION: only after counts, sizes and digests answer — the
  * staged file re-read against the bytes as streamed (a torn write or a
  * flipped byte refuses), the source re-read against the same reference
@@ -86,7 +92,7 @@
  * same material, only before publication.
  */
 
-import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
+import { mkdir, rmdir, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { conflict, DomainError, validation } from "../../shared/errors.js";
 import { renameWithRetry } from "@vibe-tavern/db";
@@ -110,6 +116,7 @@ import {
 } from "./copy-journal.js";
 import { getActivePortableComposition } from "./portable-composition-guard.js";
 import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "./target-inspection.js";
+import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail } from "./target-occupancy.js";
 import {
 	identityForLibraryToken,
 	mintLibraryIdentity,
@@ -118,6 +125,7 @@ import {
 } from "../../server/data-directory/selection-store.js";
 import { readLibraryIdentity, writeLibraryStamp } from "../../server/data-directory/library-stamp.js";
 import { anchorRecordToBootedRoot } from "../../server/data-directory/switch-activation.js";
+import { getCurrentVersion } from "../../server/updater.js";
 
 // ─── The stable reason codes ──────────────────────────────────────────────────
 
@@ -440,6 +448,22 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			);
 		}
 
+		// ── DS-7b: the publication's own occupied guard, run under the
+		// reservation — a target that came to hold entries between the
+		// preview and this operation refuses HERE, before a single byte is
+		// staged, with the publication's own code and wording (one spelling,
+		// target-occupancy.ts). It answers BEFORE the unchanged-recheck on
+		// purpose: that recheck refuses every non-empty answer as
+		// target_changed_after_preview, so an occupied target could never
+		// reach a later check with its own code. An empty or absent target
+		// goes on, and the publication keeps its own check as the last
+		// guard — a foreign file that lands in the window below is still
+		// refused there.
+		const occupancyAtClaim = await readTargetOccupancy(targetReal);
+		if (occupancyAtClaim.kind === "occupied") {
+			return refused("target_occupied", targetOccupiedDetail(occupancyAtClaim.entryCount));
+		}
+
 		// The source's identity: the stamp rides the copy (content), and a
 		// confirmation reuses the library's own token — mint only where the
 		// source has none; a newer build's unreadable stamp is never
@@ -450,13 +474,16 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			return refused("newer_stamp_unreadable", "the source library's stamp was written by a newer Vibe Tavern and cannot be read — never re-stamped, never copied blind");
 		}
 		let confirmedIdentity: LibraryIdentity;
-		let stampToWrite: string | null = null;
+		// Whether the identity was MINTED by this operation — the record
+		// anchor's fact below: only a mint writes the stamp into the SOURCE
+		// (an existing stamp is never rewritten), while the staged copy's
+		// stamp is always the publication's own write (DS-3b).
+		let mintedToken: string | null = null;
 		if (identityRead.status === "reusable") {
 			confirmedIdentity = identityForLibraryToken(identityRead.libraryToken);
 		} else {
-			const minted = mintLibraryIdentity();
-			confirmedIdentity = minted;
-			stampToWrite = minted.libraryToken;
+			confirmedIdentity = mintLibraryIdentity();
+			mintedToken = confirmedIdentity.libraryToken;
 		}
 
 		// The drained moment's DB stamp — the late-write reference.
@@ -577,27 +604,23 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		const recheckedAtPublish = await recheckTarget("the publication boundary");
 		if (recheckedAtPublish !== null) return recheckedAtPublish;
 		if (cancelRequested()) return { status: "cancelled" };
-		if (stampToWrite !== null) {
-			// The minted identity lands INSIDE the staged tree before the
-			// rename: the library's identity is library content, and the
-			// publication is one atomic move.
-			await writeLibraryStamp(paths.staging, stampToWrite);
-		}
+		// The confirmed identity lands INSIDE the staged tree before the
+		// rename: the publication is the copy's own write (DS-3b) — the
+		// library's token (reused or minted) and THIS build's version; the
+		// stamp is library content, the publication is one atomic move, and
+		// the source's own stamp is never touched.
+		await writeLibraryStamp(paths.staging, confirmedIdentity.libraryToken, getCurrentVersion());
 
 		// ── 8. The publication — same volume, never over foreign contents.
 		await recordCopyPhase(targetReal, operationId, { phase: "publishing" });
-		const occupied = await stat(targetReal).then(
-			() => true,
-			(error: NodeJS.ErrnoException) => {
-				if (error.code === "ENOENT") return false;
-				throw error;
-			},
-		);
-		if (occupied) {
-			const entries = await readdir(targetReal);
-			if (entries.length > 0) {
-				return refused("target_occupied", `the target holds ${entries.length} entr${entries.length === 1 ? "y" : "ies"} that are not this operation's — never replaced`);
-			}
+		// The occupied guard, through the ONE read (target-occupancy.ts) the
+		// claim-time refusal (DS-7b) already ran: the last guard — a foreign
+		// file that landed in the window since the claim is refused here.
+		const occupancyAtPublish = await readTargetOccupancy(targetReal);
+		if (occupancyAtPublish.kind === "occupied") {
+			return refused("target_occupied", targetOccupiedDetail(occupancyAtPublish.entryCount));
+		}
+		if (occupancyAtPublish.kind === "empty") {
 			// An empty target directory is the preview's ordinary answer —
 			// cleared, and the rename below is the atomic publication. A
 			// foreign file that lands in the window answers the rename's
@@ -609,7 +632,7 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") {
-				return refused("target_occupied", `the publication rename refused to replace the target (${code}) — foreign contents are never overwritten`);
+				return refused("target_occupied", publicationRenameOccupiedDetail(code));
 			}
 			throw error;
 		}
@@ -637,7 +660,7 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			const anchor = await anchorRecordToBootedRoot(settingsFile, {
 				dataDir: sourceDataDir,
 				identity: confirmedIdentity,
-				mintedToken: stampToWrite,
+				mintedToken,
 			});
 			if (anchor.state === "untouched") {
 				log(`[copy] the record could not be anchored to the booted root (${anchor.reason}) — the staging refusal carries the fact`);

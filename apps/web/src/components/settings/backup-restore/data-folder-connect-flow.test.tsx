@@ -11,8 +11,10 @@
  * - the pick drives the native dialog and the picked folder opens the ONE
  *   open preview stage (the CONNECT inspection, the preview's facts, the
  *   confirm of the CONNECT binding, the staged frame);
- * - a cancelled, unavailable, or errored chooser performs no work — no
- *   inspection, both locations untouched (the plan's cancellation line);
+ * - a cancelled or errored chooser performs no work — no inspection, both
+ *   locations untouched (the plan's cancellation line); an unavailable one
+ *   stands the local pick frame up (DS-13.6), which inspects only the typed
+ *   path;
  * - an empty folder's «Move here» hands the folder to the caller's move
  *   journey entry (the corrections' item 4) and closes the stage;
  * - the refusal frame shows the cause and the way back to this journey's
@@ -78,10 +80,10 @@ function connectInspected(overrides: Record<string, unknown> = {}): Record<strin
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
-/** The one fetch boundary: the four routes the journey can ask (it never
- *  polls or cancels — the staged switch completes inside its confirm), each
- *  answering what the test set (or failing loudly when unset — dom-env's
- *  failOnNetwork guard would). */
+/** The one fetch boundary: the five routes the journey can ask (it never
+ *  polls; the staged frame's switch cancel joined at DS-13.6 — unset, it
+ *  fails loudly like any unexpected ask), each answering what the test set
+ *  (or failing loudly when unset — dom-env's failOnNetwork guard would). */
 let capabilityRoute: Route | null = null;
 let nativeDialogRoute: Route | null = null;
 let inspectRoute: Route | null = null;
@@ -235,7 +237,7 @@ describe("DataFolderConnectFlow", () => {
 		expect(view.baseElement.textContent).toBe("");
 	});
 
-	it("an unavailable chooser performs no work either", async () => {
+	it("an unavailable chooser stands the local pick frame up — no work until a typed path is confirmed (DS-13.6)", async () => {
 		const dialog: { release: ((body: Record<string, unknown>) => void) | null } = { release: null };
 		nativeDialogRoute = () =>
 			new Promise<Response>((resolve) => {
@@ -250,9 +252,11 @@ describe("DataFolderConnectFlow", () => {
 		await waitFor(() => expect(dialog.release).not.toBeNull());
 		if (dialog.release === null) throw new Error("the dialog ask never went out");
 		dialog.release({ available: false });
-		await act(async () => {});
+		// The frame replaces the missing dialog (this journey's own title);
+		// on its own it performs no work — nothing is inspected until the
+		// user types and confirms (the frame's own tests drive that hand-off).
+		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_open_pick_title"));
 		expect(inspectCount).toBe(0);
-		expect(view.baseElement.textContent).toBe("");
 	});
 
 	it("a chooser route that fails performs no work and stays closed", async () => {

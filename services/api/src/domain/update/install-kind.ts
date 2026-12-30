@@ -4,14 +4,19 @@
  * Moved here from update-orchestrator.ts (DS-1, the data-directory switch
  * plan) so the update orchestrator AND the location policy
  * (server/data-directory/location-policy.ts) share ONE classifier without an
- * updater → paths → updater import cycle: this module imports nothing from
- * inside the repository, so server/updater.ts and server/standalone-paths.ts
- * can both read it. The orchestrator and api/adapters/system-adapter.ts keep
+ * updater → paths → updater import cycle: this module imports no services
+ * module, so server/updater.ts and server/standalone-paths.ts can both read
+ * it. The one repo-internal import is downward (DS-3b): the kinds'
+ * `InstallKind` type is DERIVED from the contract's
+ * `DATA_DIRECTORY_INSTALL_KINDS` (api-contracts is a leaf below it) — the
+ * list is written once, in the contract, and can no longer drift from the
+ * classifier. The orchestrator and api/adapters/system-adapter.ts keep
  * importing it — never a second classification.
  */
 
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { DataDirectoryInstallKind } from "@vibe-tavern/api-contracts";
 
 declare const VIBE_TAVERN_VERSION: string | undefined;
 declare const VIBE_TAVERN_INSTALL_KIND: string | undefined;
@@ -55,7 +60,12 @@ const DECLARED_INSTALL_KIND: string | undefined =
  * The Android native build declares `android` for the same reason: its binary
  * is inside the APK's read-only nativeLibraryDir and cannot be swapped.
  */
-export type InstallKind = "standalone" | "inno-setup" | "docker" | "npm" | "android" | "dev";
+/** The install kinds — the contract's ONE list (`DATA_DIRECTORY_INSTALL_
+ *  KINDS`, api-contracts), derived here since DS-3b: this module no longer
+ *  writes its own copy, and a kind added or renamed in the contract moves
+ *  the classifier's type with it (the literals below that name a kind are
+ *  compiler-checked against this union). */
+export type InstallKind = DataDirectoryInstallKind;
 
 const INNO_MARKER_FILENAME = ".vibe-tavern-install";
 

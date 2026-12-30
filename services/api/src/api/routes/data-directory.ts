@@ -4,6 +4,7 @@ import {
 	dataDirectoryInspectRequestSchema,
 	dataDirectoryOperationRequestSchema,
 	dataDirectoryRecoveryActionRequestSchema,
+	dataDirectoryRemoveOverrideRequestSchema,
 } from "@vibe-tavern/api-contracts";
 import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 import { validation } from "../../shared/errors.js";
@@ -92,6 +93,10 @@ export const DATA_DIRECTORY_CONFIRM_PATH = "/api/data-directory/confirm";
 export const DATA_DIRECTORY_OPERATION_STATUS_PATH = "/api/data-directory/operations/status";
 export const DATA_DIRECTORY_OPERATION_CANCEL_PATH = "/api/data-directory/operations/cancel";
 export const DATA_DIRECTORY_SWITCH_CANCEL_PATH = "/api/data-directory/switch/cancel";
+/** The remove-override action (DS-12.4): the block's remove-variable
+ *  button, behind the same gate — the order it serves (record first, then
+ *  the variable out of the USER environment) lives with the adapter. */
+export const DATA_DIRECTORY_OVERRIDE_REMOVE_PATH = "/api/data-directory/override/remove";
 
 /** One JSON-body read + strict parse for the POST routes — the recovery
  *  action route's own discipline (a path key is refused on the wire, the
@@ -128,7 +133,13 @@ async function parseStrict<T>(
 export function createDataDirectoryActionRoutes(
 	surface: Pick<
 		DataDirectoryRuntimeApi,
-		"readCapability" | "inspectDataDirectory" | "confirmDataDirectory" | "readOperationStatus" | "cancelOperation" | "cancelPendingSwitch"
+		| "readCapability"
+		| "inspectDataDirectory"
+		| "confirmDataDirectory"
+		| "readOperationStatus"
+		| "cancelOperation"
+		| "cancelPendingSwitch"
+		| "removeOverrideVariable"
 	>,
 ) {
 	// The capability route is deliberately OUTSIDE the 403 gate below: its
@@ -162,6 +173,13 @@ export function createDataDirectoryActionRoutes(
 		.post(DATA_DIRECTORY_SWITCH_CANCEL_PATH, async (c) => {
 			const request = await parseStrict(c, (json) => dataDirectoryOperationRequestSchema.safeParse(json), "switch cancel");
 			return c.json(await surface.cancelPendingSwitch(request), 200, { "Cache-Control": "no-store" });
+		})
+		.post(DATA_DIRECTORY_OVERRIDE_REMOVE_PATH, async (c) => {
+			// The request is the strict EMPTY object — the action is bound to
+			// this installation's own override, never to a path; any key is
+			// refused on the wire before the surface is asked.
+			const request = await parseStrict(c, (json) => dataDirectoryRemoveOverrideRequestSchema.safeParse(json), "override remove");
+			return c.json(await surface.removeOverrideVariable(request), 200, { "Cache-Control": "no-store" });
 		});
 	return new Hono().route("/", capability).route("/", gated);
 }

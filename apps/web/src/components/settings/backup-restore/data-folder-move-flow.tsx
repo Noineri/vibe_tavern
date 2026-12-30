@@ -27,7 +27,9 @@
  *   honored it.
  * - Terminal outcomes: completed → the staged switch's frame (the ONE
  *   StagedSwitchFrame export; the app closes by itself — the corrections'
- *   item 2); stopped → `settings_data_move_stopped_title`, both folders
+ *   item 2; DS-13.6 adds its «Cancel the switch» button — the switch cancel
+ *   by the operation id, any settled outcome re-reading the capability and
+ *   closing the panel); stopped → `settings_data_move_stopped_title`, both folders
  *   unchanged; failed → the title with the agreed cause, its hint, and the
  *   untouched/partial-remains fact, with `settings_data_try_again` (a fresh
  *   inspection of the same folder) and `close`.
@@ -78,10 +80,10 @@ import { formatGroupedNumber } from "../../../lib/format-grouped-number.js";
 import { Icons } from "../../shared/icons.js";
 import { Modal } from "../../shared/Modal.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
+import { DataFolderPickFrame } from "./data-folder-pick-frame.js";
 import { RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { compactActionCls } from "./section-chrome.js";
 import {
-	INSPECTION_REFUSAL_KEYS,
 	OpenPreviewStage,
 	STAGE_PANEL_CLS,
 	StageRefusalBody,
@@ -151,16 +153,22 @@ const MOVE_STEP_KEYS: Readonly<Record<(typeof MOVE_STEP_ORDER)[number], Paramete
 	switching: "settings_data_move_step_switching",
 };
 
-/** The failed title's {cause} slot — the five agreed causes; a station code
- *  (a coordination refusal at operation time) has no agreed sentence, so
- *  the slot rides empty rather than an invented word (the empty-fact
- *  precedent), and the state goes to the report's owner questions. */
+/** The failed title's {cause} slot — the five agreed causes, and since
+ *  DS-13.5 the copy walk's own unmappable offender and the staging
+ *  conflict's unreadable newer stamp (the operation's own mints — their
+ *  agreed sentences ride the slot, `unmappable_path`'s {path} through
+ *  refusalSentenceParams at the title); a station code (a coordination
+ *  refusal at operation time) has no agreed sentence, so the slot rides
+ *  empty rather than an invented word (the empty-fact precedent), and the
+ *  state goes to the report's owner questions. */
 export const MOVE_FAILURE_CAUSE_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
 	disk_full: "settings_data_move_cause_disk_full",
 	drive_removed: "settings_data_move_cause_drive_removed",
 	files_changed: "settings_data_move_cause_files_changed",
 	checksum: "settings_data_move_cause_checksum",
 	access: "settings_data_move_cause_access",
+	unmappable_path: "settings_data_refused_unmappable_path",
+	newer_stamp_unreadable: "settings_data_refused_newer_stamp",
 };
 
 /** The failed screen's hint sentence, when its cause has one — the
@@ -202,6 +210,10 @@ type MoveRunning = Extract<DataDirectoryOperationStatusAnswer, { status: "runnin
 /** The journey's stages. */
 type MoveFlowState =
 	| { readonly kind: "idle" }
+	/** The native chooser answered unavailable (DS-13.6): the local pick
+	 *  frame — this journey's own title, a path field on the shared
+	 *  TextInput, the confirm that inspects the typed path. */
+	| { readonly kind: "pick" }
 	/** A refused inspection or confirm — the refusal frame. `retry` names
 	 *  the way forward the code's sentence offers: `settings_data_choose_another`
 	 *  re-opens the picker, `settings_data_check_again` re-inspects the same
@@ -217,9 +229,12 @@ type MoveFlowState =
 	 *  itself); `pendingChoiceRefusal` names the copy-published-but-not-staged
 	 *  edge — no agreed sentence exists for that state's own line (the
 	 *  contract station-marks it), so the refusal's own sentence rides and
-	 *  the state goes to the report's owner questions. */
+	 *  the state goes to the report's owner questions. `operationId` rides
+	 *  from the poll's closure — the staged frame's cancel sends the switch
+	 *  cancel by it (DS-13.6). */
 	| {
 			readonly kind: "completed";
+			readonly operationId: string;
 			readonly pendingLocation: string | null;
 			readonly pendingChoiceRefusal: DataDirectoryRefusal | null;
 	  }
@@ -247,9 +262,13 @@ interface DataFolderMoveFlowProps {
 	/** The finalizing hold — the section counts it into its leave guard
 	 *  (the restore staging holds' shape). */
 	readonly onFinalizingChange: (active: boolean) => void;
+	/** The staged frame's settled cancel (DS-13.6) — the section's capability
+	 *  re-read bump; the completed panel closes right after it. Optional:
+	 *  without it the cancel still closes the panel. */
+	readonly onSwitchCancelled?: () => void;
 }
 
-export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingChange }: DataFolderMoveFlowProps) {
+export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingChange, onSwitchCancelled }: DataFolderMoveFlowProps) {
 	const { t, locale } = useT();
 	const [state, setState] = useState<MoveFlowState>({ kind: "idle" });
 	// Whether VIBE_TAVERN_DATA_DIR sets the data folder — the preview's
@@ -305,6 +324,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 			if (answer.status === "completed") {
 				setState({
 					kind: "completed",
+					operationId,
 					pendingLocation: answer.pendingLocation,
 					pendingChoiceRefusal: answer.pendingChoiceRefusal,
 				});
@@ -388,8 +408,14 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 			toast.error(t("settings_data_location_failed"));
 			return;
 		}
-		if (!("path" in picked)) return;
-		await inspectFolder(picked.path);
+		if ("path" in picked) {
+			await inspectFolder(picked.path);
+			return;
+		}
+		// The dialog is unavailable on this launch (DS-13.6): the local pick
+		// frame stands in — its own title, a typed path inspected. A chooser
+		// that cancelled or errored still performs no work (the fall-through).
+		if ("available" in picked) setState({ kind: "pick" });
 	};
 
 	// The section's pending request, consumed once.
@@ -440,6 +466,22 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 		clearStoredMove();
 		setState({ kind: "idle" });
 	};
+
+	// The dialog-unavailable pick frame (DS-13.6): the typed path is
+	// inspected; cancel leaves with nothing done — the cancelled chooser's
+	// own law.
+	if (state.kind === "pick") {
+		return (
+			<DataFolderPickFrame
+				titleKey="settings_data_move_pick_title"
+				onConfirm={(folderPath) => {
+					setState({ kind: "idle" });
+					void inspectFolder(folderPath);
+				}}
+				onCancel={() => setState({ kind: "idle" })}
+			/>
+		);
+	}
 
 	// Idle renders nothing — the section's flow slot is empty until the
 	// block's action (or part 3's hand-off) opens a stage.
@@ -511,8 +553,10 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 
 	// The completed panel: the ONE staged frame (the app closes by itself —
 	// the corrections' item 2). The copy-published-but-not-staged edge has
-	// no agreed sentence of its own (the contract station-marks it): the
-	// refusal's own mapped sentence rides, no invented words beside it.
+	// its own agreed sentence (DS-13.5): settings_data_move_switch_not_recorded
+	// renders ALONE — no sentence of the refusal's own code beside it (the
+	// staging conflict's mint and the wire-only coordination codes alike;
+	// the unwritable fallback is gone).
 	if (state.kind === "completed") {
 		return (
 			<div className="flex items-start gap-2.5 rounded-md bg-s2 px-3 py-2.5">
@@ -521,10 +565,21 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 				</span>
 				<div className="min-w-0 flex-1">
 					{state.pendingLocation !== null ? (
-						<StagedSwitchFrame path={state.pendingLocation} override={override ?? false} />
+						<StagedSwitchFrame
+							path={state.pendingLocation}
+							override={override ?? false}
+							operationId={state.operationId}
+							onCancelled={() => {
+								// The cancel settled (DS-13.6) — the section re-reads the
+								// capability or the status, and the panel closes: the
+								// block's ordinary state again.
+								onSwitchCancelled?.();
+								dismissTerminal();
+							}}
+						/>
 					) : state.pendingChoiceRefusal !== null ? (
 						<div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">
-							{t(INSPECTION_REFUSAL_KEYS[state.pendingChoiceRefusal.code] ?? "settings_data_open_refused_unwritable", refusalSentenceParams(state.pendingChoiceRefusal))}
+							{t("settings_data_move_switch_not_recorded")}
 						</div>
 					) : null}
 				</div>
@@ -565,7 +620,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 				</span>
 				<div className="min-w-0 flex-1">
 					<div className="break-words text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-						{t("settings_data_move_failed_title", { cause: causeKey === undefined ? "" : t(causeKey) })}
+						{t("settings_data_move_failed_title", { cause: causeKey === undefined ? "" : t(causeKey, refusalSentenceParams(state.refusal)) })}
 					</div>
 					{hint !== null && <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">{t(hint.key, hint.params)}</div>}
 					<div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
@@ -630,6 +685,7 @@ export function DataFolderMoveFlow({ request, onRequestConsumed, onFinalizingCha
 					// has nothing more to poll (the connect staging completes
 					// inside its confirm).
 				}}
+				onSwitchCancelled={onSwitchCancelled}
 			/>
 		);
 	}

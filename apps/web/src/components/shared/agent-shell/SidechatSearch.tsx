@@ -3,6 +3,7 @@ import { Virtuoso } from "react-virtuoso";
 import type { SidechatSearchResult } from "@vibe-tavern/api-contracts";
 import { useT, type TFunc } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
+import { isTextComposing } from "../../../lib/is-text-composing.js";
 import { SearchInput } from "../SearchInput.js";
 import { ScrollArea } from "../scroll-area.js";
 import { Icons } from "../icons.js";
@@ -82,7 +83,7 @@ export function SidechatSearch({ search, onClose }: { search: Search; onClose: (
   return (
     <section aria-label={t("sidechat_search_title")} className="flex min-h-0 max-h-[45%] shrink flex-col gap-1.5 overflow-hidden border-b border-border bg-surface px-2 py-2"
       onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing || search.composing || event.keyCode === 229) return;
+        if (isTextComposing(event) || search.composing) return;
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); }
       }}>
       <div className="flex shrink-0 items-center gap-1.5">
@@ -92,7 +93,7 @@ export function SidechatSearch({ search, onClose }: { search: Search; onClose: (
           onChange={(event) => search.setQuery(event.target.value)}
           onCompositionStart={() => search.setComposing(true)} onCompositionEnd={() => search.setComposing(false)}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || search.composing || event.keyCode === 229) return;
+            if (isTextComposing(event) || search.composing) return;
             if (event.key === "Enter") {
               event.preventDefault(); event.stopPropagation();
               if (canActivate && search.results[0]) search.selectHit(search.results[0]);
