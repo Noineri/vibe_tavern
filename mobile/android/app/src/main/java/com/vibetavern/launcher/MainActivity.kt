@@ -88,6 +88,11 @@ class MainActivity : AppCompatActivity() {
     private var extractingPayload = false
     private var serverActionStops = false
 
+    // The progress line's last message as its source — the tr(...) call that painted it —
+    // so a language switch repaints the line with every other static text
+    // (applyLaunchTexts). A null leaves nothing remembered, as after the no-message call.
+    private var progressMessage: (() -> String)? = null
+
     private val serverUrl = ServerService.BASE_URL
 
     private val downloadReceiver = object : android.content.BroadcastReceiver() {
@@ -222,7 +227,7 @@ class MainActivity : AppCompatActivity() {
         apkUpdateManager.cleanupStaleDownload()
         applyLaunchTexts()
         configureMigrationUi()
-        setProgress(tr("Checking migration state…", "Проверяю состояние миграции…", "正在检查迁移状态…"), visible = true)
+        setProgress(visible = true) { tr("Checking migration state…", "Проверяю состояние миграции…", "正在检查迁移状态…") }
         recoverMigrationState()
         observeLauncherDownload(installWhenReady = false)
         if (!automaticUpdateCheckStarted && !apkUpdateManager.hasTrackedDownload()) {
@@ -249,16 +254,15 @@ class MainActivity : AppCompatActivity() {
                 configureMigrationUi()
                 if (recoveryError != null) {
                     setServerState(ServerUiState.STOPPED)
-                    setProgress(
+                    setProgress(visible = false) {
                         tr(
                             "Could not recover the previous migration: ${failureText(recoveryError)}. Restart the launcher to retry.",
                             "Не удалось восстановить предыдущую миграцию: ${failureText(recoveryError)}. Перезапустите лаунчер для повторной попытки.",
                             "无法恢复上一次迁移：${failureText(recoveryError)}。请重启启动器以重试。",
-                        ),
-                        visible = false,
-                    )
+                        )
+                    }
                 } else {
-                    setProgress(null, visible = false)
+                    setProgress(visible = false, message = null)
                     refreshServerStatus(showChecking = true)
                     ensurePayloadExtracted()
                 }
@@ -316,7 +320,7 @@ class MainActivity : AppCompatActivity() {
     private fun copyMigrationCommand() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("vt-migration-command", MIGRATION_COMMAND))
-        setProgress(tr("Migration command copied. Run it in Termux, then choose the archive.", "Команда миграции скопирована. Выполните её в Termux, затем выберите архив.", "迁移命令已复制。请在 Termux 中运行它，然后选择归档。"), visible = false)
+        setProgress(visible = false) { tr("Migration command copied. Run it in Termux, then choose the archive.", "Команда миграции скопирована. Выполните её в Termux, затем выберите архив.", "迁移命令已复制。请在 Termux 中运行它，然后选择归档。") }
     }
 
     private fun chooseMigrationArchive() {
@@ -333,7 +337,7 @@ class MainActivity : AppCompatActivity() {
         migrationInProgress = true
         configureMigrationUi()
         setServerState(ServerUiState.STOPPED)
-        setProgress(tr("Validating and importing migration archive…", "Проверяю и импортирую архив миграции…", "正在校验并导入迁移归档…"), visible = true)
+        setProgress(visible = true) { tr("Validating and importing migration archive…", "Проверяю и импортирую архив миграции…", "正在校验并导入迁移归档…") }
         migrationJob = mainScope.launch(Dispatchers.IO) {
             var prepared: LegacyMigration.PreparedImport? = null
             var cachedArchive: File? = null
@@ -379,7 +383,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("✅ Migration complete. Your native server is ready; Termux data was not changed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись.", "✅ 迁移完成。您的原生服务器已就绪；Termux 数据未更改。"), visible = false)
+                    setProgress(visible = false) { tr("✅ Migration complete. Your native server is ready; Termux data was not changed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись.", "✅ 迁移完成。您的原生服务器已就绪；Termux 数据未更改。") }
                     refreshServerStatus(showChecking = false)
                 }
             } catch (error: Exception) {
@@ -388,7 +392,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("❌ Migration failed: ${failureText(error)}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${failureText(error)}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${failureText(error)}。原有原生数据已恢复。${readLogTail(8_000)}"), visible = false)
+                    setProgress(visible = false) { tr("❌ Migration failed: ${failureText(error)}. Existing native data was restored. ${readLogTail(8_000)}", "❌ Миграция не удалась: ${failureText(error)}. Прежние нативные данные восстановлены. ${readLogTail(8_000)}", "❌ 迁移失败：${failureText(error)}。原有原生数据已恢复。${readLogTail(8_000)}") }
                     refreshServerStatus(showChecking = false)
                 }
             } finally {
@@ -403,7 +407,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean(PREF_MIGRATION_DETAILS_SHOWN, false)
             .apply()
         configureMigrationUi()
-        setProgress(tr("Migration skipped. Termux data was not changed; you can start a fresh native server.", "Миграция пропущена. Данные Termux не изменялись; можно запустить новый нативный сервер.", "已跳过迁移。Termux 数据未更改；您可以启动全新的原生服务器。"), visible = false)
+        setProgress(visible = false) { tr("Migration skipped. Termux data was not changed; you can start a fresh native server.", "Миграция пропущена. Данные Termux не изменялись; можно запустить новый нативный сервер.", "已跳过迁移。Termux 数据未更改；您可以启动全新的原生服务器。") }
         refreshServerStatus(showChecking = false)
     }
 
@@ -466,6 +470,10 @@ class MainActivity : AppCompatActivity() {
             "Совет: если веб-интерфейс лагает после сворачивания, отключите оптимизацию батареи для Vibe Tavern.",
             "提示：如果切换应用后网页界面卡顿，请允许 Vibe Tavern 忽略电池优化。",
         )
+        // The progress line joins the pass: the remembered message re-resolves in the
+        // chosen language, and nothing remembered — a fresh activity — leaves the line
+        // alone. Only the text repaints; the visibility stays as setProgress left it.
+        progressMessage?.let { progressText.text = it() }
         updateLauncherActionUi()
         updateVersionStatus()
     }
@@ -503,11 +511,15 @@ class MainActivity : AppCompatActivity() {
                 extractPayloadFromAssets { copied, total ->
                     if (copied == 1 || copied == total || copied % 25 == 0) {
                         runOnUiThread {
-                            progressText.text = tr(
-                                "Extracting bundled server files… $copied/$total",
-                                "Извлекаю встроенные файлы сервера… $copied/$total",
-                                "正在解压内置的服务器文件… ${copied}/${total}",
-                            )
+                            // Through setProgress so the remembered source tracks the
+                            // ticking count — a switch re-resolves it.
+                            setProgress(visible = true) {
+                                tr(
+                                    "Extracting bundled server files… $copied/$total",
+                                    "Извлекаю встроенные файлы сервера… $copied/$total",
+                                    "正在解压内置的服务器文件… ${copied}/${total}",
+                                )
+                            }
                         }
                     }
                 }
@@ -515,20 +527,19 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     extractingPayload = false
                     updateVersionStatus()
-                    setProgress(tr("✅ Server files are ready.", "✅ Файлы сервера готовы.", "✅ 服务器文件已就绪。"), visible = false)
+                    setProgress(visible = false) { tr("✅ Server files are ready.", "✅ Файлы сервера готовы.", "✅ 服务器文件已就绪。") }
                     refreshServerStatus(showChecking = false)
                 }
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {
                     extractingPayload = false
-                    setProgress(
+                    setProgress(visible = false) {
                         tr(
                             "❌ Could not extract server files: ${failureText(error)}. Try Start again.",
                             "❌ Не удалось извлечь файлы сервера: ${failureText(error)}. Повторите Start.",
                             "❌ 无法解压服务器文件：${failureText(error)}。请再次点击“启动服务器”。",
-                        ),
-                        visible = false,
-                    )
+                        )
+                    }
                     setServerState(ServerUiState.STOPPED)
                 }
             }
@@ -579,7 +590,7 @@ class MainActivity : AppCompatActivity() {
     private fun setPayloadExtractionUi() {
         setServerState(ServerUiState.EXTRACTING)
         openBtn.isEnabled = false
-        setProgress(tr("Extracting bundled server files…", "Извлекаю встроенные файлы сервера…", "正在解压内置的服务器文件…"), visible = true)
+        setProgress(visible = true) { tr("Extracting bundled server files…", "Извлекаю встроенные файлы сервера…", "正在解压内置的服务器文件…") }
     }
 
     private fun handleServerAction() {
@@ -588,7 +599,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchServer() {
         if (migrationBlocksStart()) {
-            setProgress(tr("Import old Termux data or choose Start fresh before starting the native server.", "Импортируйте старые данные Termux или выберите «Начать заново» перед запуском нативного сервера.", "请先导入旧的 Termux 数据或选择“改为全新开始”，再启动原生服务器。"), visible = false)
+            setProgress(visible = false) { tr("Import old Termux data or choose Start fresh before starting the native server.", "Импортируйте старые данные Termux или выберите «Начать заново» перед запуском нативного сервера.", "请先导入旧的 Termux 数据或选择“改为全新开始”，再启动原生服务器。") }
             return
         }
         if (extractingPayload) {
@@ -601,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         }
         nativeStartRequested = true
         maybeOfferBatteryOptimizationExemption()
-        setProgress(tr("🚀 Starting native server…", "🚀 Запускаю нативный сервер…", "🚀 正在启动原生服务器…"), visible = true)
+        setProgress(visible = true) { tr("🚀 Starting native server…", "🚀 Запускаю нативный сервер…", "🚀 正在启动原生服务器…") }
         setServerState(ServerUiState.WARMING)
         ServerService.start(this)
         startPolling()
@@ -610,11 +621,11 @@ class MainActivity : AppCompatActivity() {
     private fun stopServer() {
         pollingJob?.cancel()
         nativeStartRequested = false
-        setProgress(tr("⏹ Stopping native server…", "⏹ Останавливаю нативный сервер…", "⏹ 正在停止原生服务器…"), visible = true)
+        setProgress(visible = true) { tr("⏹ Stopping native server…", "⏹ Останавливаю нативный сервер…", "⏹ 正在停止原生服务器…") }
         ServerService.stop(this)
         mainScope.launch {
             delay(500)
-            setProgress(tr("🛑 Server stopped", "🛑 Сервер остановлен", "🛑 服务器已停止"), visible = false)
+            setProgress(visible = false) { tr("🛑 Server stopped", "🛑 Сервер остановлен", "🛑 服务器已停止") }
             refreshServerStatus(showChecking = false)
         }
     }
@@ -637,19 +648,18 @@ class MainActivity : AppCompatActivity() {
                 )
                 withContext(Dispatchers.Main) {
                     when (verdict) {
-                        PollingVerdict.READY -> setProgress(
-                            tr("✅ Server is ready. Tap Open to use Vibe Tavern.", "✅ Сервер готов. Нажмите «Открыть», чтобы перейти в Vibe Tavern.", "✅ 服务器已就绪。点击“在浏览器中打开”即可使用 Vibe Tavern。"),
-                            visible = false,
-                        )
-                        PollingVerdict.FOREIGN -> setProgress(
-                            tr("⚠️ An old Termux server is using port 8787.", "⚠️ Старый сервер Termux использует порт 8787.", "⚠️ 旧的 Termux 服务器正在使用端口 8787。"),
-                            visible = false,
-                        )
-                        PollingVerdict.PROCESS_EXITED -> setProgress(
-                            tr("❌ Native server exited. Copy the server log or open Help.", "❌ Нативный сервер завершился. Скопируйте журнал сервера или откройте справку.", "❌ 原生服务器已退出。请复制服务器日志或打开帮助。"),
-                            visible = false,
-                        )
-                        PollingVerdict.WARMING -> progressText.text = tr("Warming up… ${seconds}s", "Запуск… ${seconds}с", "正在预热… ${seconds} 秒")
+                        PollingVerdict.READY -> setProgress(visible = false) {
+                            tr("✅ Server is ready. Tap Open to use Vibe Tavern.", "✅ Сервер готов. Нажмите «Открыть», чтобы перейти в Vibe Tavern.", "✅ 服务器已就绪。点击“在浏览器中打开”即可使用 Vibe Tavern。")
+                        }
+                        PollingVerdict.FOREIGN -> setProgress(visible = false) {
+                            tr("⚠️ An old Termux server is using port 8787.", "⚠️ Старый сервер Termux использует порт 8787.", "⚠️ 旧的 Termux 服务器正在使用端口 8787。")
+                        }
+                        PollingVerdict.PROCESS_EXITED -> setProgress(visible = false) {
+                            tr("❌ Native server exited. Copy the server log or open Help.", "❌ Нативный сервер завершился. Скопируйте журнал сервера или откройте справку.", "❌ 原生服务器已退出。请复制服务器日志或打开帮助。")
+                        }
+                        // Through setProgress so the remembered source tracks the ticking
+                        // text — a switch re-resolves it with the current count.
+                        PollingVerdict.WARMING -> setProgress(visible = true) { tr("Warming up… ${seconds}s", "Запуск… ${seconds}с", "正在预热… ${seconds} 秒") }
                         PollingVerdict.TIMED_OUT -> Unit
                     }
                     setServerState(
@@ -671,10 +681,9 @@ class MainActivity : AppCompatActivity() {
                 seconds++
             }
             withContext(Dispatchers.Main) {
-                setProgress(
-                    tr("⚠️ Native server did not become ready. Copy the log or open Help.", "⚠️ Нативный сервер не стал готов. Скопируйте журнал или откройте справку.", "⚠️ 原生服务器未能就绪。请复制日志或打开帮助。"),
-                    visible = false,
-                )
+                setProgress(visible = false) {
+                    tr("⚠️ Native server did not become ready. Copy the log or open Help.", "⚠️ Нативный сервер не стал готов. Скопируйте журнал или откройте справку.", "⚠️ 原生服务器未能就绪。请复制日志或打开帮助。")
+                }
                 setServerState(ServerUiState.FAILED)
             }
         }
@@ -734,11 +743,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setProgress(message: String?, visible: Boolean) {
+    // The message arrives as its source, not as a painted string: the field keeps it, so
+    // a language switch re-renders the line in the chosen language (applyLaunchTexts), and
+    // the tr(...) calls stay the one place a message picks its words. Null means no
+    // message — nothing remembered, the line hidden when blank, as before. The source is
+    // the last parameter so every call site passes it as Kotlin's trailing lambda.
+    private fun setProgress(visible: Boolean, message: (() -> String)?) {
+        progressMessage = message
         progressBar.visibility = if (visible) View.VISIBLE else View.GONE
         progressBar.isIndeterminate = true
-        progressText.visibility = if (message.isNullOrBlank()) View.GONE else View.VISIBLE
-        progressText.text = message.orEmpty()
+        val text = message?.invoke().orEmpty()
+        progressText.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+        progressText.text = text
     }
 
     private fun openBrowserWhenReady() {
@@ -746,10 +762,9 @@ class MainActivity : AppCompatActivity() {
             val ready = ServerService.apiReady()
             withContext(Dispatchers.Main) {
                 if (!ready) {
-                    setProgress(
-                        tr("⏳ Server is not API-ready yet. Wait for the ready status before opening the browser.", "⏳ Сервер ещё не готов для API. Дождитесь статуса готовности перед открытием браузера.", "⏳ 服务器的 API 尚未就绪。请等待就绪状态后再打开浏览器。"),
-                        visible = false,
-                    )
+                    setProgress(visible = false) {
+                        tr("⏳ Server is not API-ready yet. Wait for the ready status before opening the browser.", "⏳ Сервер ещё не готов для API. Дождитесь статуса готовности перед открытием браузера.", "⏳ 服务器的 API 尚未就绪。请等待就绪状态后再打开浏览器。")
+                    }
                     refreshServerStatus(showChecking = false)
                     return@withContext
                 }
@@ -764,10 +779,9 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("vt-server-log", log))
-                setProgress(
-                    tr("Server log copied to clipboard.", "Журнал сервера скопирован в буфер обмена.", "服务器日志已复制到剪贴板。"),
-                    visible = false,
-                )
+                setProgress(visible = false) {
+                    tr("Server log copied to clipboard.", "Журнал сервера скопирован в буфер обмена.", "服务器日志已复制到剪贴板。")
+                }
             }
         }
     }
@@ -789,14 +803,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearServerLog() {
         val cleared = ServerService.requestLogClear(this)
-        setProgress(
+        setProgress(visible = false) {
             if (cleared) {
                 tr("Server log cleared.", "Журнал сервера очищен.", "服务器日志已清空。")
             } else {
                 tr("Could not clear the server log.", "Не удалось очистить журнал сервера.", "无法清空服务器日志。")
-            },
-            visible = false,
-        )
+            }
+        }
     }
 
     private fun maybeRequestNotificationPermission() {
@@ -886,7 +899,7 @@ class MainActivity : AppCompatActivity() {
     private fun copyServerUrl() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Vibe Tavern URL", serverUrl))
-        setProgress(tr("Copied: $serverUrl", "Скопировано: $serverUrl", "已复制：${serverUrl}"), visible = false)
+        setProgress(visible = false) { tr("Copied: $serverUrl", "Скопировано: $serverUrl", "已复制：${serverUrl}") }
     }
 
     private fun confirmUninstall() {
