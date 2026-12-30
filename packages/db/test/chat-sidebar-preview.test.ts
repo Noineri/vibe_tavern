@@ -41,11 +41,11 @@ describe('sidebar preview candidates', () => {
     ]).run();
     const before = await store.getChatListSummaries();
     expect(await store.getSidebarPreviewCandidates(['first', 'second', 'coauthor', 'missing'])).toEqual([
-      { chatId: 'first', characterId: 'one', branchId: 'fork', messageId: 'chosen', text: 'selected text' },
-      { chatId: 'second', characterId: 'two', branchId: 'second-root', messageId: 'fallback', text: 'fallback' },
+      { chatId: 'first', characterId: 'one', promptPresetId: null, role: 'assistant', branchId: 'fork', messageId: 'chosen', text: 'selected text' },
+      { chatId: 'second', characterId: 'two', promptPresetId: null, role: 'user', branchId: 'second-root', messageId: 'fallback', text: 'fallback' },
     ]);
     expect(await store.getSidebarPreviewCandidates(['first', 'second'], 'one')).toEqual([
-      { chatId: 'first', characterId: 'one', branchId: 'fork', messageId: 'chosen', text: 'selected text' },
+      { chatId: 'first', characterId: 'one', promptPresetId: null, role: 'assistant', branchId: 'fork', messageId: 'chosen', text: 'selected text' },
     ]);
     expect(await store.getSidebarPreviewCandidates([])).toEqual([]);
     expect(await store.getChatListSummaries()).toEqual(before);

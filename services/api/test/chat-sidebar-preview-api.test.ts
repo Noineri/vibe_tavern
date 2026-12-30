@@ -50,6 +50,11 @@ describe("sidebar preview API", () => {
     stores.db.insert(regexPresets).values({ id: "display", name: "Display", findRegex: "secret", markdownOnly: 1, createdAt: timestamp, updatedAt: timestamp }).run();
     stores.db.insert(regexLinks).values({ regexPresetId: "display", targetType: "character", targetId: "one" }).run();
     expect(await (await request({ chatIds: ["first", "foreign"] })).json()).toEqual({ previews: [{ chatId: "foreign", branchId: "other-root", messageId: "other-message", text: "foreign" }] });
+    // A display rule for assistant output has no effect on a user message.
+    stores.db.$client.run("UPDATE messages SET role = 'user', author_type = 'user' WHERE id = 'message'");
+    expect(await (await request({ chatIds: ["first"] })).json()).toEqual({
+      previews: [{ chatId: "first", branchId: "root", messageId: "message", text: emoji.repeat(160) }],
+    });
     for (const body of [{ chatIds: [] }, { chatIds: ["first", "first"] }, { chatIds: ["x".repeat(257)] }, { chatIds: Array.from({ length: 65 }, (_, index) => String(index)) }, { chatIds: ["first"], extra: true }]) {
       const invalid = await request(body);
       expect(invalid.status).toBe(400);

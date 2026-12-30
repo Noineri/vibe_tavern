@@ -2,7 +2,8 @@ import { and, count, eq, isNull, max, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { chatBranches, chats, messages } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
-import { mapRowBranch, type Chat, type ChatBranch } from './chat-store.js';
+import { mapRowBranch } from './chat-row-mappers.js';
+import type { Chat, ChatBranch } from './chat-store.js';
 
 // ─── Sidebar chat-list aggregate (LC-2) ───────────────────────────────────────
 //
@@ -95,6 +96,8 @@ export async function getChatListSummaries(db: AppDb): Promise<Map<string, ChatL
 export interface SidebarPreviewCandidate {
   chatId: string;
   characterId: string;
+  promptPresetId: string | null;
+  role: 'user' | 'assistant';
   branchId: string;
   messageId: string;
   text: string;
@@ -116,6 +119,7 @@ export async function getSidebarPreviewCandidates(
   // cannot reveal an older substitute. Variant order matches getVariants().
   return db.all<SidebarPreviewCandidate>(sql`
     SELECT target.id AS chatId, target.character_id AS characterId,
+      target.prompt_preset_id AS promptPresetId, candidate.role AS role,
       candidate.branch_id AS branchId, candidate.id AS messageId,
       coalesce((SELECT variant.content FROM message_variants AS variant
         WHERE variant.message_id = candidate.id AND variant.is_selected = 1

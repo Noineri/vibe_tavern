@@ -12,15 +12,13 @@ import {
   type ChatListSummary,
   type SidebarPreviewCandidate,
 } from './chat-list-queries.js';
+import { mapChatRow, mapRowBranch } from './chat-row-mappers.js';
 import { copyForkPromptTraces } from './chat-store-fork-trace-copy.js';
 import { replaceChatTrackerSetup, updateChatInsightsConfig, updateChatObjectiveState } from './chat-tracker-setup.js';
 import {
   normalizeSceneTrackerConfig,
   applySceneTrackerConfigPatch,
   rekeySceneRecordJson,
-  normalizeAutoSummaryConfig,
-  normalizeInsightsConfig,
-  normalizeObjectiveState,
   type AutoSummaryConfig,
   type ChatMode,
   type InsightsConfig,
@@ -138,7 +136,7 @@ export class ChatStore {
 
   async getById(id: string): Promise<Chat | null> {
     const row = await this.db.select().from(chats).where(eq(chats.id, id)).get();
-    return row ? this.mapRow(row) : null;
+    return row ? mapChatRow(row) : null;
   }
 
   async listByCharacter(characterId: string): Promise<Chat[]> {
@@ -147,7 +145,7 @@ export class ChatStore {
       .from(chats)
       .where(eq(chats.characterId, characterId))
       .all();
-    return rows.map((row) => this.mapRow(row));
+    return rows.map(mapChatRow);
   }
 
   /** Chats for a character filtered by mode (e.g. co-author chats for the
@@ -158,7 +156,7 @@ export class ChatStore {
       .from(chats)
       .where(and(eq(chats.characterId, characterId), eq(chats.mode, mode)))
       .all();
-    return rows.map((row) => this.mapRow(row));
+    return rows.map(mapChatRow);
   }
 
   async listByPreset(promptPresetId: string): Promise<Chat[]> {
@@ -167,12 +165,12 @@ export class ChatStore {
       .from(chats)
       .where(eq(chats.promptPresetId, promptPresetId))
       .all();
-    return rows.map((row) => this.mapRow(row));
+    return rows.map(mapChatRow);
   }
 
   async listAll(): Promise<Chat[]> {
     const rows = await this.db.select().from(chats).orderBy(desc(chats.updatedAt)).all();
-    return rows.map((row) => this.mapRow(row));
+    return rows.map(mapChatRow);
   }
 
   async updateTitle(id: string, title: string): Promise<Chat> {
@@ -183,7 +181,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after title update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async delete(id: string): Promise<void> {
@@ -198,7 +196,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after archive`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async unarchive(id: string): Promise<Chat> {
@@ -209,7 +207,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after unarchive`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async updateSummary(id: string, summary: string): Promise<Chat> {
@@ -220,7 +218,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after summary update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async setMessageHistoryLimit(id: string, limit: number): Promise<Chat> {
@@ -231,7 +229,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after limit update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async updateMemorySettings(id: string, input: { messageHistoryLimit?: number; autoSummaryConfig?: AutoSummaryConfig }): Promise<Chat> {
@@ -245,13 +243,13 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after memory settings update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async updateInsightsConfig(id: string, input: { insightsConfig?: InsightsConfig }): Promise<Chat> {
     const [row] = await updateChatInsightsConfig(this.db, id, input.insightsConfig, this.clock.now());
     if (!row) throw new Error(`Chat '${id}' not found after insights config update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /**
@@ -284,7 +282,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after scene tracker config update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /** Replace both Tracker setup columns in one write so applying a portable
@@ -292,14 +290,14 @@ export class ChatStore {
   async replaceTrackerSetup(id: string, insightsConfig: InsightsConfig, objectiveState: ObjectiveState): Promise<Chat> {
     const [row] = await replaceChatTrackerSetup(this.db, id, insightsConfig, objectiveState, this.clock.now());
     if (!row) throw new Error(`Chat '${id}' not found after tracker setup replacement`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /** Replace the chat's Objective Tracker state wholesale (INSIGHTS_PLAN). The service computes the full next state and writes it atomically. */
   async updateInsightsObjectiveState(id: string, input: { insightsObjectiveState?: ObjectiveState }): Promise<Chat> {
     const [row] = await updateChatObjectiveState(this.db, id, input.insightsObjectiveState, this.clock.now());
     if (!row) throw new Error(`Chat '${id}' not found after objective state update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /**
@@ -325,7 +323,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after persona update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async setPromptPreset(id: string, promptPresetId: string): Promise<Chat> {
@@ -336,7 +334,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after prompt preset update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   async setSelectedGreetingIndex(id: string, index: number): Promise<Chat> {
@@ -347,7 +345,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after greeting index update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /** Co-author only (CE-C1): replace the chat's pinned Level-1 context
@@ -362,7 +360,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after coauthor context links update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /** Co-author only: sets the active module ID for this chat. Null = autodetect/fallback. */
@@ -374,7 +372,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after coauthor module update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   /** Per-chat dynamic prompt — content edited via the advanced prompt canvas. */
@@ -386,7 +384,7 @@ export class ChatStore {
       .where(eq(chats.id, id))
       .returning();
     if (!row) throw new Error(`Chat '${id}' not found after dynamicPrompt update`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   // ─── Branches ──────────────────────────────────────────────────────────────
@@ -432,7 +430,7 @@ export class ChatStore {
       .where(eq(chats.id, chatId))
       .returning();
     if (!row) throw new Error(`Chat '${chatId}' not found after branch activation`);
-    return this.mapRow(row);
+    return mapChatRow(row);
   }
 
   // DICE-B12: an optional closure that copies bound Dice rolls onto the new
@@ -847,99 +845,5 @@ export class ChatStore {
       .set({ scriptStateJson: JSON.stringify(state) })
       .where(eq(chats.id, chatId))
       .run();
-  }
-
-  // ─── Row mappers ──────────────────────────────────────────────────────────
-
-  // ─── mapRow helpers ──────────────────────────────────────────────────────────
-
-  private mapRow(row: typeof chats.$inferSelect): Chat {
-    return {
-      id: row.id,
-      characterId: row.characterId,
-      personaId: row.personaId,
-      title: row.title,
-      summary: row.summary,
-      messageHistoryLimit: row.messageHistoryLimit,
-      autoSummaryConfig: normalizeAutoSummaryConfig(safeParseJson(row.autoSummaryConfigJson)),
-      insightsConfig: normalizeInsightsConfig(safeParseJson(row.insightsConfigJson)),
-      insightsObjectiveState: normalizeObjectiveState(safeParseJson(row.insightsObjectiveStateJson)),
-      status: row.status as Chat['status'],
-      mode: row.mode as Chat['mode'],
-      selectedGreetingIndex: row.selectedGreetingIndex,
-      activeBranchId: row.activeBranchId,
-      promptPresetId: row.promptPresetId,
-      scriptState: safeParseScriptState(row.scriptStateJson),
-      coauthorContextLinks: parseContextLinks(row.coauthorContextLinksJson),
-      coauthorModuleId: row.coauthorModuleId,
-      dynamicPrompt: row.dynamicPrompt,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-
-
-}
-
-/** Row mapper for chat_branches — module-level so the sibling list-query
- *  module (chat-list-queries.ts) maps identical rows to the same ChatBranch
- *  shape (size-ratchet extraction kept it out of the class). */
-export function mapRowBranch(row: typeof chatBranches.$inferSelect): ChatBranch {
-  return {
-    id: row.id,
-    chatId: row.chatId,
-    parentBranchId: row.parentBranchId,
-    forkedFromMessageId: row.forkedFromMessageId,
-    label: row.label,
-    loreActivationState: safeParseJson(row.loreActivationStateJson),
-    createdAt: row.createdAt,
-  };
-}
-
-function safeParseJson(text: string): Record<string, unknown> {
-  try {
-    return JSON.parse(text || '{}');
-  } catch {
-    return {};
-  }
-}
-
-/** Parse the co-author pinned-context column. Never throws — falls back to [].
- *  CE-C1: the column now stores a typed `CoauthorContextLink[]`, but legacy
- *  rows (CA-13) hold a bare `string[]` of lorebook ids; lift those to
- *  `[{targetType:"lorebook",targetId}]` so pre-existing chats keep their
- *  bound lorebooks without a migration. Malformed entries are dropped. */
-function parseContextLinks(text: string): CoauthorContextLink[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text || '[]');
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const out: CoauthorContextLink[] = [];
-  for (const entry of parsed) {
-    // Legacy CA-13 row: bare lorebook id string.
-    if (typeof entry === 'string') {
-      if (entry) out.push({ targetType: 'lorebook', targetId: entry });
-      continue;
-    }
-    // CE-C1 typed link.
-    if (entry && typeof entry === 'object'
-      && (entry.targetType === 'character' || entry.targetType === 'persona'
-        || entry.targetType === 'lorebook' || entry.targetType === 'script')
-      && typeof entry.targetId === 'string') {
-      out.push({ targetType: entry.targetType, targetId: entry.targetId });
-    }
-  }
-  return out;
-}
-
-function safeParseScriptState(text: string): Record<string, Record<string, unknown>> {
-  try {
-    return JSON.parse(text || '{}');
-  } catch {
-    return {};
   }
 }

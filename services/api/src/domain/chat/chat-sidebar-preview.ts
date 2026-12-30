@@ -1,3 +1,5 @@
+import { REGEX_PLACEMENT, type RegexPreset } from "@vibe-tavern/domain";
+import { filterRegexPresets } from "@vibe-tavern/prompt-pipeline";
 import type { SidebarChatPreviewRequest, SidebarChatPreviewResponse } from "@vibe-tavern/api-contracts";
 import type { StoreContainer } from "@vibe-tavern/db";
 
@@ -16,21 +18,19 @@ export async function getSidebarChatPreviews(
   request: SidebarChatPreviewRequest,
 ): Promise<SidebarChatPreviewResponse> {
   const candidates = await stores.chats.getSidebarPreviewCandidates(request.chatIds, request.characterId);
-  const scopeRules = new Map<string, Promise<boolean>>();
+  const scopeRules = new Map<string, RegexPreset[]>();
   const previews: SidebarChatPreviewResponse["previews"] = [];
   for (const candidate of candidates) {
-    const chat = await stores.chats.getById(candidate.chatId);
-    if (!chat || chat.characterId !== candidate.characterId) continue;
-    const scopeKey = JSON.stringify([chat.characterId, chat.promptPresetId ?? null]);
-    let hasDisplayRules = scopeRules.get(scopeKey);
-    if (!hasDisplayRules) {
-      hasDisplayRules = stores.regex.resolveActiveRegexPresets({
-        characterId: chat.characterId,
-        presetId: chat.promptPresetId ?? null,
-      }).then((rules) => rules.some((rule) => !rule.disabled && rule.markdownOnly));
-      scopeRules.set(scopeKey, hasDisplayRules);
+    const { characterId, promptPresetId, role } = candidate;
+    const scopeKey = JSON.stringify([characterId, promptPresetId]);
+    let rules = scopeRules.get(scopeKey);
+    if (!rules) {
+      rules = await stores.regex.resolveActiveRegexPresets({ characterId, presetId: promptPresetId });
+      scopeRules.set(scopeKey, rules);
     }
-    if (await hasDisplayRules) continue;
+    // Depth is unknown without the transcript. Keep every possible depth for this role.
+    const placement = role === "user" ? REGEX_PLACEMENT.UserInput : REGEX_PLACEMENT.AiOutput;
+    if (filterRegexPresets(rules, { placement }).some((rule) => rule.markdownOnly)) continue;
     const text = projectPlainText(candidate.text);
     if (!text) continue;
     previews.push({ chatId: candidate.chatId, branchId: candidate.branchId, messageId: candidate.messageId, text });
