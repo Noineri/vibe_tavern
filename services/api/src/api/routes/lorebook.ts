@@ -60,7 +60,10 @@ export function createLorebookRoutes(runtime: LorebookRuntimeApi) {
     // Entries bulk (BC-22): the PATH parameter is the scope key — explicit
     // scope keys only, nothing inferred from an "active" editor. A body that
     // names a different book is refused with ZERO writes (the typed conflict
-    // arm) before any admission.
+    // arm) before any admission. The arm's `detail` sentence (below) is a
+    // diagnostic for logs and debugging — English, possibly with raw IDs;
+    // never user-facing copy: clients render the conflict code through
+    // locale keys.
     .post("/api/lorebooks/:lorebookId/entries/bulk", zValidator("json", schemas.bulkLoreEntryActionRequestSchema), async (c) => {
       const body = c.req.valid("json");
       const pathBookId = c.req.param("lorebookId");

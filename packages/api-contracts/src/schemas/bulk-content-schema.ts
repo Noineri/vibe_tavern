@@ -38,7 +38,10 @@ import { BULK_CONTENT_OUTCOME, LORE_ENTRY_ROLE, tallyBulkContentOutcomes } from 
  *     request list, and the runner re-asserts set equality per chunk (BC-13).
  *   - A request-level conflict — zero writes performed because the scope was
  *     rejected or a busy lane holds the chat (e.g. an active generation run)
- *     — is a separate response arm and carries NO per-item results.
+ *     — is a separate response arm and carries NO per-item results. Its
+ *     optional `detail` is a diagnostic sentence for logs and debugging,
+ *     never user-facing copy (clients render the conflict code through
+ *     locale keys).
  */
 
 /** Internal chunk size of one bulk request — never a user-selection limit. */
@@ -295,7 +298,12 @@ export type BulkContentConflictCode = z.infer<typeof bulkContentConflictCodeSche
 /** The conflict arm's fields, shared by the standalone schema and the union. */
 const bulkRequestConflictFields = {
   conflict: bulkContentConflictCodeSchema,
-  /** Optional UI-safe sentence slot — never a raw internal error string. */
+  /**
+   * Optional diagnostic sentence for logs and debugging — English, possibly
+   * with raw IDs. NEVER user-facing copy: clients do not display it
+   * verbatim; they render the `conflict` code through locale keys in every
+   * shipped locale (EN, RU, zh-CN).
+   */
   detail: z.string().min(1).max(512).optional(),
 };
 

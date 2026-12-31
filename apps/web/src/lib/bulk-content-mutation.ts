@@ -1,6 +1,7 @@
 import {
   BULK_CONTENT_MAX_IDS,
   bulkContentIdSchema,
+  bulkContentResponseSchema,
   type BulkContentCleanupWarning,
   type BulkContentConflictCode,
   type BulkContentCounts,
@@ -36,11 +37,14 @@ import { tallyBulkContentOutcomes } from "@vibe-tavern/domain";
  * `send` sends ONE chunk of at most `BULK_CONTENT_MAX_IDS` IDs and resolves
  *        with that chunk's wire body (`BulkContentResponse`). Build it on the
  *        hono RPC client (the apiFetch choke point in api/client.ts) plus
- *        `unwrapRpc` (api/unwrap.ts), and parse the body with
- *        `bulkContentResponseSchema` before returning it — a bare `fetch` to
- *        /api is blocked by scripts/check-bare-api-fetch.ts. A send that
- *        REJECTS (network error, RpcError, lost response) is the ambiguous
- *        outcome below; it must never swallow the failure and invent a body.
+ *        `unwrapRpc` (api/unwrap.ts); parsing the body with
+ *        `bulkContentResponseSchema` there is good practice but optional —
+ *        THIS runner validates every body against that schema itself, so a
+ *        host that skipped the parse cannot slip a malformed body through
+ *        (a bare `fetch` to /api is still blocked by
+ *        scripts/check-bare-api-fetch.ts). A send that REJECTS (network
+ *        error, RpcError, lost response) stays the ambiguous outcome below:
+ *        it must never swallow a transport failure and invent a body.
  * `rereadScope` used ONLY after an ambiguous outcome: handed the submitted
  *        IDs whose fate is unknown, resolves with the subset the reread could
  *        settle from the live scope (the rest stay unresolved, for an
@@ -63,12 +67,16 @@ import { tallyBulkContentOutcomes } from "@vibe-tavern/domain";
  *              re-derive them. `conflict` is present iff a request-level
  *              conflict stopped the run (zero writes for that chunk); the
  *              IDs of that chunk and every later one ride `notSubmittedIds`.
- * "ambiguous"  a chunk failed without a usable response (send rejected, a
- *              body outside the response union, or a body violating the
+ * "ambiguous"  a chunk failed without a trustworthy response: send
+ *              rejected, a body that fails this runner's own
+ *              `bulkContentResponseSchema` validation (an unknown status,
+ *              a malformed item, a failed row without a reason, counts
+ *              that disagree with the items), or a body violating the
  *              per-chunk request/response ID-set equality this runner
- *              re-asserts — Zod cannot check equality across two documents).
- *              The run STOPPED; it never retries on its own, because an
- *              unapproved retry could repeat a write that already landed.
+ *              re-asserts (Zod cannot check equality across two
+ *              documents). The run STOPPED; it never retries on its own,
+ *              because an unapproved retry could repeat a write that
+ *              already landed.
  *              `rereadScope` ran ONCE: `resolvedIds` are settled (the live
  *              scope is their truth), `unresolvedIds` are unknown, and every
  *              later chunk rides `notSubmittedIds`.
@@ -112,7 +120,9 @@ export type BulkContentScopeToken = string;
 /**
  * Sends ONE chunk of at most `BULK_CONTENT_MAX_IDS` IDs and resolves with
  * that chunk's wire body. Rejects on any transport failure — a rejection is
- * the ambiguous outcome, never a fabricated body.
+ * the ambiguous outcome, never a fabricated body. The declared return type is
+ * a claim, not a guarantee: the runner re-validates every body against
+ * `bulkContentResponseSchema`, so the claim is enforced at runtime.
  */
 export type BulkContentSendFn = (chunkIds: readonly string[]) => Promise<BulkContentResponse>;
 
@@ -242,27 +252,6 @@ function sameSelection(a: readonly string[], b: readonly string[]): boolean {
   return a === b || (a.length === b.length && a.every((id, index) => id === b[index]));
 }
 
-/**
- * Defensive shape net at the seam the host controls: `send` is typed as
- * `BulkContentResponse`, but a host that swallowed a parse failure could hand
- * back anything at runtime. A body outside the discriminated union is exactly
- * as unusable as a rejected request → the ambiguous path. Typed `unknown` on
- * purpose: the host's claim must survive a runtime probe without throwing.
- */
-function isUsableResponse(value: unknown): value is BulkContentResponse {
-  if (value === null || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  if (record.status === "done") {
-    const result: unknown = record.result;
-    if (result === null || typeof result !== "object") return false;
-    return Array.isArray((result as { results?: unknown }).results);
-  }
-  if (record.status === "conflict") {
-    return record.conflict === "scope" || record.conflict === "busy";
-  }
-  return false;
-}
-
 /** Derive the report buckets ONCE; every list preserves input ID order. The
  *  counts are the domain tally (`tallyBulkContentOutcomes`, BC-14) — never
  *  re-derived here; only the per-outcome ID lists and the warnings map are
@@ -365,18 +354,27 @@ async function executeRun(
         // already landed. The one reread decides what is safe to report.
         return await finishAmbiguousRun(request, items, chunkIds, frozenIds.slice(offset + chunkIds.length));
       }
-      if (!isUsableResponse(response)) {
-        // A body outside the response union is just as unusable — the
-        // defensive net for a host that failed to parse and returned junk.
+      // The response net: EVERY body is validated against the wire schema
+      // here, not trusted from the host's parse (the declared
+      // `BulkContentResponse` type is a claim — a host that skipped the
+      // parse can hand back anything at runtime). A body an envelope-shape
+      // check would have accepted — a well-formed envelope with a malformed
+      // item, a failed row without a reason, counts that disagree with the
+      // items — would land in `items` and be counted in NO bucket, so the
+      // host's tally would under-report; a failed parse is therefore exactly
+      // as unusable as a rejected send → the same ambiguous path.
+      const parsed = bulkContentResponseSchema.safeParse(response);
+      if (!parsed.success) {
         return await finishAmbiguousRun(request, items, chunkIds, frozenIds.slice(offset + chunkIds.length));
       }
-      if (response.status === "conflict") {
+      const body = parsed.data;
+      if (body.status === "conflict") {
         // Request-level conflict: zero writes for this chunk. Stop the run;
         // this chunk and every later one were never submitted by this run.
         const conflict: BulkContentCompletedResult["conflict"] =
-          response.detail !== undefined
-            ? { code: response.conflict, detail: response.detail }
-            : { code: response.conflict };
+          body.detail !== undefined
+            ? { code: body.conflict, detail: body.detail }
+            : { code: body.conflict };
         return gateStale(request, () => ({
           status: "completed",
           ...buildTally(items),
@@ -391,7 +389,7 @@ async function executeRun(
       // untrustworthy per ID, so the whole chunk goes ambiguous (writes may
       // have landed; the reread settles what it can).
       const itemsById = new Map<string, BulkContentItemResult>();
-      for (const item of response.result.results) itemsById.set(item.id, item);
+      for (const item of body.result.results) itemsById.set(item.id, item);
       const missing = chunkIds.filter((id) => !itemsById.has(id));
       if (itemsById.size !== chunkIds.length || missing.length > 0) {
         return await finishAmbiguousRun(request, items, chunkIds, frozenIds.slice(offset + chunkIds.length));

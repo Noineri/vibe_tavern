@@ -139,9 +139,12 @@ export class LorebookAdapter implements LorebookRuntimeApi {
 	 * key, so the path value drives the store call. The store scope-checks
 	 * every ID against that book inside the write transaction (BC-21): a
 	 * foreign ID refuses the whole request with zero writes, surfaced here as
-	 * the typed conflict arm with a UI-safe detail sentence — the store's
-	 * `foreignEntryId` field folds into `detail` because the wire conflict
-	 * schema is strict over exactly `conflict` + `detail`. The `setRole` arm
+	 * the typed conflict arm with a diagnostic `detail` sentence — English,
+	 * possibly with raw IDs; it feeds logs and debugging, never user-facing
+	 * copy (clients render the conflict code through locale keys). The
+	 * store's `foreignEntryId` field folds into `detail` because the wire
+	 * conflict schema is strict over exactly `conflict` + `detail`. The
+	 * `setRole` arm
 	 * dispatches to the store's role-only bulk method (BLR-1: writes only
 	 * `role` + the ordinary updatedAt; disabled entries included; entries
 	 * already at the role report "unchanged" with no write); the union's

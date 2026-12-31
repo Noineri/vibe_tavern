@@ -99,7 +99,9 @@ export interface LoreBulkResult {
 
 /** The zero-write refusal for a foreign entry — the contract's `conflict`
  *  arm with code "scope". `foreignEntryId` names the first offender so the
- *  wire can build its UI-safe `detail` sentence. */
+ *  wire can build its `detail` diagnostic sentence — English, possibly with
+ *  raw IDs; for logs and debugging, never user-facing copy (clients render
+ *  the conflict code through locale keys). */
 export interface LoreBulkScopeConflict {
   status: 'conflict';
   conflict: 'scope';

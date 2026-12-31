@@ -178,6 +178,16 @@ function expectExactCoverage(calls: ParkedSendCall[], ids: readonly string[]): v
   for (const id of ids) expect(sentSet.has(id)).toBe(true);
 }
 
+/**
+ * Resolve a parked send with a body that violates the wire schema. The send
+ * seam's TYPE claims a valid `BulkContentResponse`; a host that skipped the
+ * schema parse breaks that claim at runtime — the single cast here is the
+ * simulated lie the runner's own response net exists to catch.
+ */
+function resolveSchemaViolatingBody(call: ParkedSendCall, body: unknown): void {
+  call.deferred.resolve(body as BulkContentResponse);
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("runBulkContentMutation", () => {
@@ -422,6 +432,112 @@ describe("runBulkContentMutation", () => {
     // even though the body itself could not be trusted.
     expect(resultB.resolvedIds).toEqual(["b1"]);
     expect(resultB.unresolvedIds).toEqual(["b2"]);
+  });
+
+  test('a done body with a malformed item (outcome "deleted") is ambiguous: one reread, no further send, later chunks not submitted', async () => {
+    // A well-formed envelope around ONE malformed item: `outcome: "deleted"`
+    // is outside the outcome enum. The results cover the chunk's ID set, so
+    // the per-chunk ID-set re-assertion cannot be what fires — the body must
+    // fail the runner's `bulkContentResponseSchema` validation itself (the
+    // row would otherwise land in `items` and be counted in no bucket).
+    const ids = makeIds(300);
+    const chunk1 = ids.slice(0, MAX);
+    const { send, calls } = createParkedSend();
+    const reread = createRecordedReread(async () => []);
+    const run = runBulkContentMutation(makeRequest({ ids, send, rereadScope: reread.rereadScope }));
+
+    await settleUntil(() => calls.length >= 1, "chunk 1 sent");
+    resolveSchemaViolatingBody(calls[0], {
+      status: "done",
+      result: {
+        results: [
+          { id: chunk1[0], outcome: "deleted" },
+          ...chunk1.slice(1).map((id) => ({ id, outcome: "applied" })),
+        ],
+        counts: { applied: MAX, unchanged: 0, alreadyAbsent: 0, failed: 0 },
+      },
+    });
+
+    const result = expectAmbiguous(await run);
+    expect(calls.length).toBe(1);
+    expect(reread.calls.length).toBe(1);
+    expect(reread.calls[0]).toEqual(chunk1);
+    expect(result.items).toEqual([]);
+    expect(result.resolvedIds).toEqual([]);
+    expect(result.unresolvedIds).toEqual(chunk1);
+    expect(result.notSubmittedIds).toEqual(ids.slice(MAX));
+    expect(result.counts).toEqual({ applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 });
+  });
+
+  test("a failed row without a reason code is ambiguous: one reread, no further send, later chunks not submitted", async () => {
+    // Otherwise schema-valid, except the failed row omits its REQUIRED reason
+    // code (the item refinement "a failed row requires a reason code"): a
+    // failure with no renderable cause must not reach the host's tally.
+    const ids = makeIds(600);
+    const chunk2 = ids.slice(MAX, 2 * MAX);
+    const { send, calls } = createParkedSend();
+    const reread = createRecordedReread(async () => chunk2.slice(0, 50));
+    const run = runBulkContentMutation(makeRequest({ ids, send, rereadScope: reread.rereadScope }));
+
+    await settleUntil(() => calls.length >= 1, "chunk 1 sent");
+    calls[0].deferred.resolve(doneBody(calls[0].ids, allApplied));
+    await settleUntil(() => calls.length >= 2, "chunk 2 sent");
+    resolveSchemaViolatingBody(calls[1], {
+      status: "done",
+      result: {
+        results: [
+          ...chunk2.slice(1).map((id) => ({ id, outcome: "applied" })),
+          { id: chunk2[0], outcome: "failed" },
+        ],
+        counts: { applied: MAX - 1, unchanged: 0, alreadyAbsent: 0, failed: 1 },
+      },
+    });
+
+    const result = expectAmbiguous(await run);
+    expect(calls.length).toBe(2);
+    expect(reread.calls.length).toBe(1);
+    expect(reread.calls[0]).toEqual(chunk2);
+    expect(result.items.map((item) => item.id)).toEqual(ids.slice(0, MAX));
+    expect(result.resolvedIds).toEqual(chunk2.slice(0, 50));
+    expect(result.unresolvedIds).toEqual(chunk2.slice(50));
+    expect(result.notSubmittedIds).toEqual(ids.slice(2 * MAX));
+    expect(result.counts).toEqual({ applied: MAX, unchanged: 0, alreadyAbsent: 0, failed: 0 });
+  });
+
+  test("counts that disagree with the per-item tally are ambiguous (the domain tally decides end to end)", async () => {
+    // Every ITEM is schema-valid (the failed row carries its reason); only
+    // the counts lie: `applied` claims all three rows while the per-outcome
+    // tally is 2 applied + 1 failed. A naive item-count check would accept
+    // this body — the counts-equals-tally refinement runs the domain's
+    // `tallyBulkContentOutcomes` (BC-14), and this test proves that
+    // refinement end to end on the web side.
+    const ids = ["c1", "c2", "c3"];
+    const { send, calls } = createParkedSend();
+    const reread = createRecordedReread(async () => []);
+    const run = runBulkContentMutation(makeRequest({ ids, send, rereadScope: reread.rereadScope }));
+
+    await settleUntil(() => calls.length >= 1, "the single chunk sent");
+    resolveSchemaViolatingBody(calls[0], {
+      status: "done",
+      result: {
+        results: [
+          { id: "c1", outcome: "applied" },
+          { id: "c2", outcome: "applied" },
+          { id: "c3", outcome: "failed", reason: "constraint" },
+        ],
+        counts: { applied: 3, unchanged: 0, alreadyAbsent: 0, failed: 0 },
+      },
+    });
+
+    const result = expectAmbiguous(await run);
+    expect(calls.length).toBe(1);
+    expect(reread.calls.length).toBe(1);
+    expect(reread.calls[0]).toEqual(ids);
+    expect(result.items).toEqual([]);
+    expect(result.resolvedIds).toEqual([]);
+    expect(result.unresolvedIds).toEqual(ids);
+    expect(result.notSubmittedIds).toEqual([]);
+    expect(result.counts).toEqual({ applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 });
   });
 
   test("a stale owner hands back a result that cannot be ingested", async () => {
