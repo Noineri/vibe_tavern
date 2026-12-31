@@ -75,7 +75,7 @@
 
 ### 在任何平台上通过 Bun 安装（推荐）
 
-安装 [Bun](https://bun.com) **1.4.4 或更高版本**，然后运行：
+安装 [Bun](https://bun.com) **1.5.0 或更高版本**，然后运行：
 
 ```bash
 bun install -g vibe-tavern
