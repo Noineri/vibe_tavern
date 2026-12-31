@@ -1,11 +1,23 @@
 /**
  * Create-backup service (DATA_BACKUP_RESTORE_PLAN BR-3, wave 2).
  *
- * Builds a streaming `.vtbackup` archive: a zip whose root mirrors the data
+ * Builds a `.vtbackup` archive: a zip whose root mirrors the data
  * dir — `manifest.json` at the root, a consistent DB snapshot as
  * `vibe-tavern.db` at the root, every included data-dir file at its relative
- * path with forward slashes. Packing is pull-driven (one chunk per stream
- * pull), so memory stays bounded on a ~900 MB install.
+ * path with forward slashes.
+ *
+ * THE WRITER IS Bun.Archive (the owner's decision of 2026-12-31, measured in
+ * agent-work/bun-15/bench: the retired fflate pump took 56.1 s at a 158 MiB
+ * peak on a 2.97 GB / 9 444-file synthetic library; Bun.Archive.write takes
+ * 11.7 s at a 243 MiB peak, and the repo's own validator accepts its zip).
+ * Memory stays bounded the way the measurement showed: entries are read as
+ * they are packed — the hash pass reads one chunk at a time, and
+ * `Bun.Archive.write` streams every entry from its disk file into the zip
+ * without holding a whole entry, let alone the tree. The zip is written to a
+ * reserved temp file first; the returned stream then reads THAT file out and
+ * removes it on every exit path (complete, error, cancel). (Bun 1.5's API
+ * has no streaming-output form — `blob()`/`bytes()` would hold the whole
+ * archive in memory — so the temp-file hop is the one bounded shape.)
  *
  * Pipeline, in the plan's order:
  *   1. snapshot — `vacuumIntoWithRetry` (the shared update-db-snapshot core)
@@ -19,21 +31,36 @@
  *      cell bytes in the page's free space — the rebuild is what removes
  *      them, whatever the manifest's flags say);
  *   5. pack — walk the data dir (exclusions pruned, symlinks recorded), read
- *      every entry once while hashing it into the zip, then write
- *      `manifest.json` last (it needs every other entry's checksum).
+ *      every entry once while hashing it for the manifest (the pack
+ *      progress share rides this pass, OF-13), then let Bun.Archive write
+ *      the zip with `manifest.json` last (it needs every other entry's
+ *      checksum, so it is built after the pass and packed last).
+ *
+ * Per-entry compression: the retired pump chose store/deflate by file
+ * extension (STORED_MEDIA_EXTENSIONS); Bun.Archive decides per entry —
+ * deflate for anything that shrinks, store for a file of up to 1 MiB that
+ * would not get smaller (its documented auto-store rule; measured +1.1%
+ * zip size on the bench library, for the 4.8x speedup). The same entries,
+ * the same names, the same layout ride either way.
  *
  * Data safety:
  *   - The live DB is only ever opened READ-ONLY (inside the snapshot core).
  *     Every modifying statement runs on the temp snapshot copy through a
  *     connection opened on the copy's own path.
- *   - The temp snapshot lives at `<dataDir>/backups/.tmp-vtbackup-<stamp>-<rand>.db`:
- *     inside the already-excluded `backups/` folder AND carrying a `.tmp-`
- *     prefix name, so a crashed leftover can never re-enter a backup through
+ *   - Both temp files live directly in `<dataDir>/backups/` carrying a
+ *     `.tmp-` prefix name — the snapshot `.tmp-vtbackup-<stamp>-<rand>.db`,
+ *     the archive `.tmp-vtbackup-<stamp>-<rand>.zip` — inside the
+ *     already-excluded `backups/` folder AND excluded by the prefix at any
+ *     depth, so a crashed leftover can never re-enter a backup through
  *     either exclusion layer; it is the same sensitivity class as the
- *     updater's pre-update snapshots that already live there. The path is
- *     reserved unique (an existing file is never overwritten) and removed on
- *     EVERY exit path — pre-phase failure, pack error, success, and a
- *     consumer that cancels the stream.
+ *     updater's pre-update snapshots that already live there. Each path is
+ *     reserved unique (an existing file is never overwritten). The temp
+ *     snapshot is removed as soon as the zip carries its bytes; the temp
+ *     archive is removed on EVERY exit path — pack error, success, and a
+ *     consumer that cancels the stream. (A process killed mid-download can
+ *     leave the temp archive behind, exactly as one killed mid-pump could
+ *     leave the temp snapshot — the `.tmp-` name keeps it out of every
+ *     listing either way.)
  *   - The walker never follows a symbolic link and never archives one as a
  *     link; every skipped link is recorded in the manifest, so a backup is
  *     never silently incomplete.
@@ -53,7 +80,6 @@
 import { Database } from "bun:sqlite";
 import { mkdir, open, readdir, rm, stat, type FileHandle } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
-import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
 import { BACKUP_TABLE_CLASSES, DATA_DIR_EXCLUSIONS, SECRET_COLUMNS, type DataDirExclusion } from "./backup-inventory.js";
 import {
 	BACKUP_FORMAT_VERSION,
@@ -66,22 +92,9 @@ import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
 
 // ─── Packing constants ───────────────────────────────────────────────────────
 
-/** Bytes read per pack step; also the stream's backpressure granularity. */
+/** Bytes read per pack step (the hash pass) and per stream chunk; also the
+ *  stream's backpressure granularity. */
 const PACK_CHUNK_BYTES = 256 * 1024;
-
-/**
- * Media the archive STORES instead of deflating: these formats are already
- * compressed, and deflating them burns CPU for no gain. Everything else —
- * the DB snapshot, JSON/JSONL text, anything unknown — deflates.
- */
-const STORED_MEDIA_EXTENSIONS: ReadonlySet<string> = new Set([
-	// images
-	"png", "jpg", "jpeg", "gif", "webp", "avif", "bmp",
-	// audio
-	"mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus",
-	// video
-	"mp4", "webm", "mov",
-]);
 
 /** The archive name the DB snapshot always travels under (cross-unit contract). */
 export const SNAPSHOT_ARCHIVE_NAME = "vibe-tavern.db";
@@ -178,13 +191,6 @@ export function liveDbDataDirRelative(dataDir: string, liveDbPath: string | unde
 	const relativePath = relative(resolve(dataDir), resolve(liveDbPath)).split(sep).join("/");
 	if (relativePath.length === 0 || relativePath.startsWith("..")) return null;
 	return relativePath;
-}
-
-function isStoredEntry(relativePath: string): boolean {
-	const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
-	const dot = base.lastIndexOf(".");
-	if (dot <= 0) return false;
-	return STORED_MEDIA_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
 }
 
 // ─── Data-dir walk ───────────────────────────────────────────────────────────
@@ -373,18 +379,17 @@ export async function scrubSnapshotCopy(
 	}
 }
 
-// ─── The pack pump ───────────────────────────────────────────────────────────
+// ─── The pack (Bun.Archive writer) ───────────────────────────────────────────
 
 /**
- * One entry the pack streams. Exported with the pump for the automatic
- * db-only backup (BR-3b), whose list carries only the DB snapshot.
+ * One entry the pack streams. Exported with the packing core for the
+ * automatic backup (BR-3b/OF-4), whose list carries the DB snapshot, the
+ * file-only content roots' files and the portraits.
  */
 export interface PackedEntry {
 	/** Archive name — data-dir-relative, forward slashes. */
 	readonly path: string;
 	readonly absolutePath: string;
-	/** True → ZipPassThrough (stored); false → ZipDeflate. */
-	readonly stored: boolean;
 }
 
 export interface ManifestMeta {
@@ -398,219 +403,145 @@ export interface ManifestMeta {
 }
 
 /**
- * The pull-driven driver behind the archive stream: each `pull` advances the
- * pack by one chunk (read a file slice → hash it → push it into fflate) and
- * enqueues whatever compressed bytes fflate emitted synchronously. One
- * fresh buffer per read step, so pass-through chunks enqueued into the
- * stream are never backed by reused memory.
- *
- * `onEntryDone` — OF-13's share (the restore-point packing's done/total):
- * after each packed entry completes, the entry loop's own count. The
- * invocation is guarded — a throwing observer can neither break the pack
- * nor change the archive (the progress record stays observational;
+ * The checksum pass behind the manifest: every packed entry is read once, in
+ * one bounded chunk at a time, hashing SHA-256 and counting the bytes. This
+ * is also OF-13's share (the restore-point packing's done/total): after each
+ * entry's checksum is known, the pass's own count (the zip write that
+ * follows has no per-entry hook — the share is the pass's real loop count,
+ * never an estimate; the write is the mechanical remainder of the pack).
+ * The invocation is guarded — a throwing observer can neither break the
+ * pass nor change the archive (the progress record stays observational;
  * restore-progress.ts).
- *
- * Exported for the automatic db-only backup (BR-3b), which packs the same
- * pump with a one-entry list and writes the stream to a file.
  */
-export class BackupArchivePump {
-	private readonly packed: readonly PackedEntry[];
-	private readonly skippedEntries: readonly BackupManifestSkippedEntry[];
-	private readonly tempSnapshotPath: string;
-	private readonly meta: ManifestMeta;
-	private readonly onEntryDone?: (done: number, total: number) => void;
-	private readonly zip: Zip;
-	private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-	private phase: "entries" | "manifest" | "finalizing" | "done" = "entries";
-	private entryIndex = 0;
-	private handle: FileHandle | null = null;
-	private hasher: Bun.CryptoHasher | null = null;
-	private written = 0;
-	private entryStream: ZipDeflate | ZipPassThrough | null = null;
-	private completed: BackupManifestEntry[] = [];
-	private sawZipFinal = false;
-	private zipError: Error | null = null;
-	private emittedThisStep = false;
-	private cancelled = false;
-	private closed = false;
-	private errored = false;
-
-	constructor(
-		packed: readonly PackedEntry[],
-		skippedEntries: readonly BackupManifestSkippedEntry[],
-		tempSnapshotPath: string,
-		meta: ManifestMeta,
-		onEntryDone?: (done: number, total: number) => void,
-	) {
-		this.packed = packed;
-		this.skippedEntries = skippedEntries;
-		this.tempSnapshotPath = tempSnapshotPath;
-		this.meta = meta;
-		this.onEntryDone = onEntryDone;
-		this.zip = new Zip((err, data, final) => {
-			if (err !== null) {
-				this.zipError = err;
-				return;
-			}
-			if (data.length > 0 && this.controller !== null && !this.cancelled && !this.closed && !this.errored) {
-				this.controller.enqueue(data);
-				this.emittedThisStep = true;
-			}
-			if (final) this.sawZipFinal = true;
-		});
-	}
-
-	stream(): ReadableStream<Uint8Array> {
-		return new ReadableStream<Uint8Array>(
-			{
-				pull: (controller) => this.pull(controller),
-				cancel: () => this.cancel(),
-			},
-			{ highWaterMark: 8 },
-		);
-	}
-
-	private async pull(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
-		this.controller = controller;
+async function hashPackedEntries(
+	packed: readonly PackedEntry[],
+	onEntryDone?: (done: number, total: number) => void,
+): Promise<readonly BackupManifestEntry[]> {
+	const completed: BackupManifestEntry[] = [];
+	for (const [index, entry] of packed.entries()) {
+		const handle = await open(entry.absolutePath, "r");
+		const hasher = new Bun.CryptoHasher("sha256");
+		let written = 0;
 		try {
-			let emitted = false;
-			while (!emitted && !this.sawZipFinal && this.zipError === null && !this.cancelled) {
-				await this.step();
-				emitted = this.emittedThisStep;
-				this.emittedThisStep = false;
+			for (;;) {
+				// One fresh buffer per read step — a chunk is never backed by
+				// reused memory.
+				const buffer = new Uint8Array(PACK_CHUNK_BYTES);
+				const read = await handle.read(buffer, 0, buffer.byteLength, null);
+				if (read.bytesRead === 0) break;
+				hasher.update(buffer.subarray(0, read.bytesRead));
+				written += read.bytesRead;
 			}
-			if (this.cancelled) return;
-			if (this.zipError !== null) {
-				const failure = this.zipError;
-				this.zipError = null;
-				throw failure;
-			}
-			if (this.sawZipFinal && this.phase === "done") {
-				this.closed = true;
-				await this.cleanup();
-				controller.close();
-			}
-		} catch (error) {
-			this.errored = true;
-			await this.cleanup();
-			if (!this.cancelled) {
-				controller.error(error instanceof Error ? error : new Error(String(error)));
-			}
+		} finally {
+			await handle.close();
 		}
-	}
-
-	private async cancel(): Promise<void> {
-		this.cancelled = true;
-		await this.cleanup();
-	}
-
-	/** Idempotent — closes a half-read entry, kills the zip, removes the temp
-	 *  snapshot. Every terminal path (success, error, cancel) ends here. */
-	private async cleanup(): Promise<void> {
-		const handle = this.handle;
-		this.handle = null;
-		if (handle !== null) await handle.close();
-		this.zip.terminate();
-		await rm(this.tempSnapshotPath, { force: true });
-	}
-
-	private async step(): Promise<void> {
-		if (this.phase === "entries") {
-			if (this.entryIndex >= this.packed.length) {
-				this.phase = "manifest";
-				return;
-			}
-			if (this.entryStream === null) {
-				await this.beginEntry();
-			}
-			const handle = this.handle;
-			const hasher = this.hasher;
-			const entryStream = this.entryStream;
-			if (handle === null || hasher === null || entryStream === null) {
-				throw new Error("pack step reached without an open entry");
-			}
-			const buffer = new Uint8Array(PACK_CHUNK_BYTES);
-			const read = await handle.read(buffer, 0, buffer.byteLength, null);
-			if (read.bytesRead > 0) {
-				const chunk = buffer.subarray(0, read.bytesRead);
-				hasher.update(chunk);
-				this.written += read.bytesRead;
-				entryStream.push(chunk, false);
-				return;
-			}
-			await this.finishEntry();
-			return;
-		}
-		if (this.phase === "manifest") {
-			this.packManifest();
-			this.phase = "finalizing";
-			return;
-		}
-		if (this.phase === "finalizing") {
-			// Emits the central directory synchronously; ondata sets sawZipFinal.
-			this.zip.end();
-			this.phase = "done";
-		}
-	}
-
-	private async beginEntry(): Promise<void> {
-		const entry = this.packed[this.entryIndex];
-		if (entry === undefined) throw new Error("pack advanced past the last entry");
-		this.handle = await open(entry.absolutePath, "r");
-		this.hasher = new Bun.CryptoHasher("sha256");
-		this.written = 0;
-		this.entryStream = entry.stored ? new ZipPassThrough(entry.path) : new ZipDeflate(entry.path, { level: 6 });
-		this.zip.add(this.entryStream);
-	}
-
-	private async finishEntry(): Promise<void> {
-		const entryStream = this.entryStream;
-		const hasher = this.hasher;
-		const entry = this.packed[this.entryIndex];
-		if (entryStream === null || hasher === null || entry === undefined) {
-			throw new Error("finishing an entry that was never opened");
-		}
-		entryStream.push(new Uint8Array(0), true);
-		this.completed.push({ path: entry.path, size: this.written, sha256: hasher.digest("hex") });
-		const handle = this.handle;
-		this.handle = null;
-		if (handle !== null) await handle.close();
-		this.entryStream = null;
-		this.hasher = null;
-		this.written = 0;
-		this.entryIndex += 1;
-		// OF-13: the entry loop's own count, guarded (a throwing observer can
-		// neither break the pack nor change the archive).
-		const onEntryDone = this.onEntryDone;
-		if (onEntryDone !== undefined) {
+		completed.push({ path: entry.path, size: written, sha256: hasher.digest("hex") });
+		const observer = onEntryDone;
+		if (observer !== undefined) {
 			try {
-				onEntryDone(this.entryIndex, this.packed.length);
+				observer(index + 1, packed.length);
 			} catch {
 				// Observational only — the pack goes on.
 			}
 		}
 	}
+	return completed;
+}
 
-	/** Written last: every other entry's checksum is known by now. */
-	private packManifest(): void {
-		const manifest: BackupManifest = {
-			formatVersion: BACKUP_FORMAT_VERSION,
-			kind: this.meta.kind,
-			vtVersion: this.meta.vtVersion,
-			lastMigrationCreatedAt: this.meta.migration.lastMigrationCreatedAt,
-			appliedMigrationCount: this.meta.migration.appliedMigrationCount,
-			createdAt: this.meta.createdAt,
-			sourcePlatform: this.meta.sourcePlatform,
-			secretsIncluded: this.meta.secretsIncluded,
-			tracesIncluded: this.meta.tracesIncluded,
-			entries: [...this.completed],
-			skippedEntries: [...this.skippedEntries],
-		};
-		const bytes = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
-		const stream = new ZipDeflate("manifest.json", { level: 6 });
-		this.zip.add(stream);
-		stream.push(bytes, true);
+/**
+ * The ONE packing core (the writer Bun.Archive took over, owner decision of
+ * 2026-12-31): hash every packed entry for the manifest, build the manifest
+ * (written LAST — every other entry's checksum is known by then), and let
+ * `Bun.Archive.write` stream the zip to `destination`. Every entry is read
+ * from its disk file as it is packed — nothing holds a whole entry, let
+ * alone the whole tree's bytes (the bench's 243 MiB peak over a 2.97 GB
+ * library is the bound this shape keeps). Bun decides the per-entry
+ * compression: deflate for anything that shrinks, store for a file of up to
+ * 1 MiB that would not get smaller (its documented auto-store rule; the
+ * retired extension list's job has moved there).
+ *
+ * Exported for the automatic backup (OF-4), which packs the same list the
+ * same way straight to its temp archive file — one packing core, never a
+ * fork.
+ */
+export interface PackBackupArchiveInput {
+	readonly packed: readonly PackedEntry[];
+	readonly skippedEntries: readonly BackupManifestSkippedEntry[];
+	readonly meta: ManifestMeta;
+	/** The zip file to write (the caller owns its reservation and removal). */
+	readonly destination: string;
+	/** OF-13's share (see {@link hashPackedEntries}). */
+	readonly onEntryDone?: (done: number, total: number) => void;
+}
+
+export async function packBackupArchive(input: PackBackupArchiveInput): Promise<void> {
+	const entries = await hashPackedEntries(input.packed, input.onEntryDone);
+	const manifest: BackupManifest = {
+		formatVersion: BACKUP_FORMAT_VERSION,
+		kind: input.meta.kind,
+		vtVersion: input.meta.vtVersion,
+		lastMigrationCreatedAt: input.meta.migration.lastMigrationCreatedAt,
+		appliedMigrationCount: input.meta.migration.appliedMigrationCount,
+		createdAt: input.meta.createdAt,
+		sourcePlatform: input.meta.sourcePlatform,
+		secretsIncluded: input.meta.secretsIncluded,
+		tracesIncluded: input.meta.tracesIncluded,
+		entries: [...entries],
+		skippedEntries: [...input.skippedEntries],
+	};
+	// The record's insertion order is the archive's entry order: the sorted
+	// packed list, then the manifest last. (The reserved root name cannot
+	// collide — the walker refuses a user manifest.json at the data-dir root.)
+	// Entries ride as Bun.file references — read from disk as they are
+	// packed, never held whole; the manifest is bytes, copied right away.
+	const files: Record<string, Bun.BunFile | Uint8Array> = {};
+	for (const entry of input.packed) {
+		files[entry.path] = Bun.file(entry.absolutePath);
 	}
+	files["manifest.json"] = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
+	await Bun.Archive.write(input.destination, files, { format: "zip" });
+}
+
+/**
+ * The finished archive's stream: reads the written zip file in bounded
+ * chunks and removes it on every exit path (complete, error, cancel) — the
+ * temp archive is this stream's own to clean, exactly as the retired pump's
+ * stream owned the temp snapshot's removal.
+ */
+function finishedArchiveStream(archivePath: string): ReadableStream<Uint8Array> {
+	let handle: FileHandle | null = null;
+	let removed = false;
+	const cleanup = async (): Promise<void> => {
+		const open = handle;
+		handle = null;
+		if (open !== null) await open.close();
+		if (!removed) {
+			removed = true;
+			await rm(archivePath, { force: true });
+		}
+	};
+	return new ReadableStream<Uint8Array>(
+		{
+			pull: async (controller) => {
+				try {
+					if (handle === null) handle = await open(archivePath, "r");
+					const buffer = new Uint8Array(PACK_CHUNK_BYTES);
+					const read = await handle.read(buffer, 0, buffer.byteLength, null);
+					if (read.bytesRead > 0) {
+						controller.enqueue(buffer.subarray(0, read.bytesRead));
+						return;
+					}
+					await cleanup();
+					controller.close();
+				} catch (error) {
+					await cleanup();
+					controller.error(error instanceof Error ? error : new Error(String(error)));
+				}
+			},
+			cancel: () => cleanup(),
+		},
+		{ highWaterMark: 8 },
+	);
 }
 
 /**
@@ -622,9 +553,8 @@ export function buildPackedList(dataDir: string, walkedFiles: readonly string[],
 	const packed: PackedEntry[] = walkedFiles.map((relativePath) => ({
 		path: relativePath,
 		absolutePath: join(dataDir, ...relativePath.split("/")),
-		stored: isStoredEntry(relativePath),
 	}));
-	packed.push({ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false });
+	packed.push({ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath });
 	packed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 	return packed;
 }
@@ -648,17 +578,17 @@ export interface CreateBackupInput {
 	readonly vtVersion: string;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
-	/** OF-13: the pack pump's entry share — done/total after each packed
-	 *  entry. Defaults to absent (no observer); the restore-point write
-	 *  wires the staging share reporter in. */
+	/** OF-13: the pack's entry share — done/total after each packed entry's
+	 *  checksum is known (the hash pass's own count). Defaults to absent (no
+	 *  observer); the restore-point write wires the staging share reporter in. */
 	readonly onPackProgress?: (done: number, total: number) => void;
 }
 
 export interface CreatedVtBackup {
 	/**
-	 * The archive bytes, produced as they are consumed: backpressured per
-	 * chunk, memory bounded, the temp snapshot removed on completion, on an
-	 * error, and when the consumer cancels.
+	 * The finished archive's bytes, read out of the written zip file as they
+	 * are consumed: backpressured per chunk, memory bounded, the temp archive
+	 * removed on completion, on an error, and when the consumer cancels.
 	 */
 	readonly archive: ReadableStream<Uint8Array>;
 	/** Content type for a download response. */
@@ -670,26 +600,43 @@ export interface CreatedVtBackup {
 	readonly suggestedFilename: string;
 }
 
-/** Reserve a unique temp snapshot path; an existing file is never overwritten.
- *  Exported for the automatic db-only backup (BR-3b), which snapshots through
- *  the same reserved, double-excluded temp path discipline. */
-export async function freeTempSnapshotPath(backupsDir: string, createdAt: Date): Promise<string> {
+/** Reserve a unique temp path under `backups/`: a `.tmp-` prefix name the
+ *  exclusions drop at any depth, inside the already-excluded folder — an
+ *  existing file is never overwritten. The ONE reservation loop behind both
+ *  temp shapes (the snapshot copy and the archive zip). */
+async function freeTempPath(backupsDir: string, createdAt: Date, suffix: string): Promise<string> {
 	const stamp = createdAt.toISOString().replace(/[:.]/g, "-");
 	for (let attempt = 0; attempt < 8; attempt++) {
-		const candidate = join(backupsDir, `.tmp-vtbackup-${stamp}-${crypto.randomUUID().slice(0, 8)}.db`);
+		const candidate = join(backupsDir, `.tmp-vtbackup-${stamp}-${crypto.randomUUID().slice(0, 8)}${suffix}`);
 		const exists = await stat(candidate).then(
 			() => true,
 			() => false,
 		);
 		if (!exists) return candidate;
 	}
-	throw new Error("Could not reserve a free temp snapshot path under the backups folder.");
+	throw new Error(`Could not reserve a free temp path under the backups folder.`);
+}
+
+/** Reserve a unique temp snapshot path; an existing file is never overwritten.
+ *  Exported for the automatic backup (BR-3b), which snapshots through
+ *  the same reserved, double-excluded temp path discipline. */
+export async function freeTempSnapshotPath(backupsDir: string, createdAt: Date): Promise<string> {
+	return freeTempPath(backupsDir, createdAt, ".db");
+}
+
+/** Reserve a unique temp ARCHIVE path (the zip the pack writes before the
+ *  returned stream reads it out); an existing file is never overwritten —
+ *  the same reserved, double-excluded temp path discipline as the snapshot's. */
+export async function freeTempArchivePath(backupsDir: string, createdAt: Date): Promise<string> {
+	return freeTempPath(backupsDir, createdAt, ".zip");
 }
 
 /**
- * Create a full-install backup. The async pre-phase (snapshot, scrub, walk)
- * runs to completion first, so its failures throw before any byte streams;
- * packing then happens lazily as the returned stream is pulled.
+ * Create a full-install backup. The whole build (snapshot, scrub, walk,
+ * hash pass, the Bun.Archive zip write) runs to completion first, so every
+ * failure throws from this call — before any byte of the archive streams;
+ * the returned stream then reads the finished zip out, removing the temp
+ * archive when it is done, on an error, or when the consumer cancels.
  */
 export async function createVtBackup(input: CreateBackupInput): Promise<CreatedVtBackup> {
 	const dataDir = resolve(input.dataDir);
@@ -703,6 +650,7 @@ export async function createVtBackup(input: CreateBackupInput): Promise<CreatedV
 	const backupsDir = join(dataDir, "backups");
 	await mkdir(backupsDir, { recursive: true });
 	const tempSnapshotPath = await freeTempSnapshotPath(backupsDir, createdAt);
+	const tempArchivePath = await freeTempArchivePath(backupsDir, createdAt);
 
 	try {
 		// 1. Snapshot — the shared core opens the live DB read-only and produces
@@ -713,16 +661,17 @@ export async function createVtBackup(input: CreateBackupInput): Promise<CreatedV
 		// journal facts from the same copy.
 		const migration = await scrubSnapshotCopy(tempSnapshotPath, input.secretsIncluded, input.tracesIncluded);
 
-		// 4. Walk the data dir and hand the pack to the stream. The walk learns
-		// the resolved live DB path so the database leaves the archive by its
-		// RESOLVED path (the snapshot replaces it), whatever its file name.
+		// 4. Walk the data dir and pack. The walk learns the resolved live DB
+		// path so the database leaves the archive by its RESOLVED path (the
+		// snapshot replaces it), whatever its file name.
 		const walked = await walkDataDir(dataDir, dbPath);
 		const packed = buildPackedList(dataDir, walked.files, tempSnapshotPath);
-		const pump = new BackupArchivePump(
+		// 5. The one Bun.Archive packing core — the zip lands at the reserved
+		// temp path, manifest last, every entry streamed from disk.
+		await packBackupArchive({
 			packed,
-			walked.skippedEntries,
-			tempSnapshotPath,
-			{
+			skippedEntries: walked.skippedEntries,
+			meta: {
 				kind: "full",
 				vtVersion: input.vtVersion,
 				createdAt: createdAt.toISOString(),
@@ -731,16 +680,23 @@ export async function createVtBackup(input: CreateBackupInput): Promise<CreatedV
 				tracesIncluded: input.tracesIncluded,
 				migration,
 			},
-			input.onPackProgress,
-		);
+			destination: tempArchivePath,
+			onEntryDone: input.onPackProgress,
+		});
+		// The zip carries the snapshot's bytes now — the temp copy's job is
+		// done (this is the pump's former cleanup, moved to the moment the
+		// bytes are safely inside the archive).
+		await rm(tempSnapshotPath, { force: true });
 		const stamp = createdAt.toISOString().replace(/:/g, "-");
 		return {
-			archive: pump.stream(),
+			archive: finishedArchiveStream(tempArchivePath),
 			contentType: "application/zip",
 			suggestedFilename: `vibe-tavern-${stamp}.vtbackup`,
 		};
 	} catch (error) {
-		// Pre-phase failure: the temp snapshot is ours alone — remove it.
+		// Pre-phase, hash-pass or zip-write failure: both temps are ours alone
+		// (a path never created is a no-op removal).
+		await rm(tempArchivePath, { force: true });
 		await rm(tempSnapshotPath, { force: true });
 		throw error;
 	}

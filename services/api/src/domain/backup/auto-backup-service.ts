@@ -29,9 +29,10 @@
  *
  * Reuse, never fork: the snapshot core (`vacuumIntoWithRetry`), the scrub
  * (`scrubSnapshotCopy` with the fixed automatic posture — secrets included,
- * traces emptied + VACUUMed), the pack pump (`BackupArchivePump`), the
- * packed-list builder (`buildPackedList`) and the temp-snapshot discipline
- * (`freeTempSnapshotPath`) all come from the BR-3 create-backup service;
+ * traces emptied + VACUUMed), the ONE Bun.Archive packing core
+ * (`packBackupArchive`), the packed-list builder (`buildPackedList`) and the
+ * temp-snapshot discipline (`freeTempSnapshotPath`) all come from the BR-3
+ * create-backup service;
  * the file walk is the ONE exclusion-aware walker scoped to the file roots
  * (`walkDataDirRoots`). The manifest kind is `db-and-files` — restoring one
  * swaps the database and the roots' own content, and moves a local root
@@ -57,9 +58,9 @@
 import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-	BackupArchivePump,
 	buildPackedList,
 	freeTempSnapshotPath,
+	packBackupArchive,
 	scrubSnapshotCopy,
 	walkDataDirRoots,
 	type ManifestMeta,
@@ -212,14 +213,15 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 		// 2. …scrub the COPY with the automatic posture: keys stay, traces go
 		// (and the copy is VACUUMed, which releases their pages).
 		const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
-		// 3. …pack through the shared pump: the snapshot plus every file of
-		// the file-only content roots (OF-4, the owner's decision of
-		// 2026-12-13 — the copy is a whole install without media and traces:
-		// the user themes and the file-backed skill libraries ride beside the
-		// database), walked with the ONE exclusion-aware walker scoped to
-		// MERGE_FILE_ROOT_PATHS, and written to the temp file; the pump
-		// removes the temp snapshot on its own exit paths (complete, error,
-		// cancel).
+		// 3. …pack through the ONE Bun.Archive packing core: the snapshot plus
+		// every file of the file-only content roots (OF-4, the owner's
+		// decision of 2026-12-13 — the copy is a whole install without media
+		// and traces: the user themes and the file-backed skill libraries ride
+		// beside the database), walked with the ONE exclusion-aware walker
+		// scoped to MERGE_FILE_ROOT_PATHS, written straight to the temp
+		// archive file (Bun.Archive streams every entry from its disk file —
+		// memory bounded as in the bench). The zip carries the snapshot's
+		// bytes now, so the temp copy is removed here.
 		const walked = await walkDataDirRoots(input.dataDir, MERGE_FILE_ROOT_PATHS, input.dbPath);
 		const packed = [...buildPackedList(input.dataDir, walked.files, tempSnapshotPath), ...await packPortraits(input.dataDir, tempSnapshotPath, input.dbPath)];
 		const meta: ManifestMeta = {
@@ -231,8 +233,8 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 			tracesIncluded: false,
 			migration,
 		};
-		const pump = new BackupArchivePump(packed, walked.skippedEntries, tempSnapshotPath, meta);
-		await writeArchiveToFile(pump.stream(), tempArchivePath);
+		await packBackupArchive({ packed, skippedEntries: walked.skippedEntries, meta, destination: tempArchivePath });
+		await rm(tempSnapshotPath, { force: true });
 		// The write is complete — only now does the archive get its real name.
 		await rename(tempArchivePath, finalPath);
 	} catch (error) {
@@ -248,7 +250,7 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 		try {
 			await rm(tempSnapshotPath, { force: true });
 		} catch {
-			// Already removed by the pump's own exit path.
+			// Already removed right after the pack, or never created.
 		}
 		throw error;
 	}
@@ -266,13 +268,14 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 }
 
 /**
- * Consume the pack stream into the temp archive file. On any failure the
- * half-open file is closed and the reader cancelled (the pump's cancel is
- * its cleanup — it removes the temp snapshot whether or not the stream ever
- * pulled) before the error propagates to the caller's cleanup.
+ * Consume an archive stream into a file. On any failure the half-open file
+ * is closed and the reader cancelled (the stream's own cleanup runs — the
+ * create side's temp-archive removal rides it) before the error propagates
+ * to the caller's cleanup.
  *
- * Exported for the replace-restore staging (BR-6), which writes its
- * restore-point archive through the same writer — never a forked writer.
+ * Exported for the replace-restore staging (BR-6) and the storage
+ * reconcile gate, which write the create side's archive stream through the
+ * same writer — never a forked writer.
  */
 export async function writeArchiveToFile(archive: ReadableStream<Uint8Array>, destination: string): Promise<void> {
 	const reader = archive.getReader();

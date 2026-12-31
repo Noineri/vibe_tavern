@@ -16,19 +16,30 @@
  * and the test:file wrapper's private TEMP root own teardown.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { strToU8, zipSync } from "fflate";
 import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
-import { BackupArchivePump, SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
+import { SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
+import { BACKUP_FORMAT_VERSION } from "../src/domain/backup/backup-manifest.js";
 import { vacuumIntoWithRetry } from "../src/domain/update/update-db-snapshot.js";
 import { listRestorableArchives } from "../src/domain/backup/restorable-archive-list.js";
 
 const NOW = new Date("2026-12-14T12:00:00.000Z");
 const VT_VERSION = "1.5.2-test";
+
+/** SHA-256 of bytes (the backup-create.test.ts one-liner; a local copy so
+ *  the retired-writer bytes are computed the way the old pump computed them). */
+function sha(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+function encode(value: string): Uint8Array {
+	return new TextEncoder().encode(value);
+}
 
 /** One minimal template-backed install; the store client stays OPEN — the
  *  automatic backup snapshots through `vacuumIntoWithRetry` like production
@@ -62,28 +73,37 @@ async function putAutoBackupSinceOF4(install: Awaited<ReturnType<typeof makeInst
 	expect(outcome.status).toBe("written");
 }
 
-/** A REAL before-OF-4 automatic copy: the shared pack pump's one-entry list
- *  under the old `db-only` kind — the exact construction
- *  pending-restore.test.ts stages its legacy archive with. */
+/** A REAL before-OF-4 automatic copy: the RETIRED writer's db-only shape —
+ *  one scrubbed snapshot entry plus a db-only manifest, built with fflate
+ *  the way the retired `BackupArchivePump` wrote its one-entry list (the
+ *  pump was removed when Bun.Archive took the writer's job; pre-OF-4
+ *  installs carry exactly these bytes, and this is the same construction
+ *  pending-restore.test.ts stages its legacy archive with). */
 async function putAutoBackupBeforeOF4(install: Awaited<ReturnType<typeof makeInstall>>, name: string): Promise<void> {
 	await mkdir(install.backupsDir, { recursive: true });
 	const tempSnapshotPath = join(install.backupsDir, `.tmp-legacy-snapshot-${randomUUID()}.db`);
 	await vacuumIntoWithRetry(install.dbPath, tempSnapshotPath);
 	try {
 		const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
-		const pump = new BackupArchivePump([{ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false }], [], tempSnapshotPath, {
+		const snapshotBytes = new Uint8Array(await readFile(tempSnapshotPath));
+		const manifest = {
+			formatVersion: BACKUP_FORMAT_VERSION,
 			kind: "db-only",
 			vtVersion: VT_VERSION,
+			lastMigrationCreatedAt: migration.lastMigrationCreatedAt,
+			appliedMigrationCount: migration.appliedMigrationCount,
 			createdAt: NOW.toISOString(),
 			sourcePlatform: process.platform,
 			secretsIncluded: true,
 			tracesIncluded: false,
-			migration,
-		});
-		await writeArchiveToFile(pump.stream(), join(install.backupsDir, name));
+			entries: [{ path: SNAPSHOT_ARCHIVE_NAME, size: snapshotBytes.byteLength, sha256: sha(snapshotBytes) }],
+			skippedEntries: [],
+		};
+		const bytes = zipSync({ [SNAPSHOT_ARCHIVE_NAME]: snapshotBytes, "manifest.json": encode(`${JSON.stringify(manifest, null, 2)}\n`) });
+		await writeFile(join(install.backupsDir, name), bytes);
 	} finally {
-		// The pump's own exit paths remove the temp snapshot; this is the belt
-		// for a failure before the stream ever pulled.
+		// The retired pump's exit paths removed the temp snapshot; this is the
+		// belt for a failure anywhere above.
 		await rm(tempSnapshotPath, { force: true });
 	}
 }

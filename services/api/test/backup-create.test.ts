@@ -22,7 +22,9 @@
  * data-dir file stay byte-identical; no excluded entry enters the archive;
  * manifest sizes and SHA-256 verify against the extracted files; every entry
  * name passes the repo's one path-safety check; temp paths are removed on
- * every exit path; DB/text entries deflate while image/audio entries store;
+ * every exit path; compressible entries deflate while Bun's auto-store keeps
+ * small incompressible ones (the Bun.Archive writer's rule — the retired
+ * store-by-extension list is gone, so big media deflates too);
  * the keys-on run carries the secrets and says so in the manifest.
  *
  * BR-6b/A rework: the live database leaves every archive by its RESOLVED
@@ -32,6 +34,7 @@
  * outside the data dir changes nothing.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { unlinkSync } from "node:fs";
 import { mkdir, mkdtemp, stat, writeFile, readFile, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -517,21 +520,31 @@ describe("backup with both checkboxes off", () => {
 		}
 	});
 
-	it("deflates DB and text entries, stores image and audio entries", () => {
+	it("deflates compressible entries; Bun's auto-store keeps small incompressible ones", () => {
+		// The Bun.Archive writer (the owner's 2026-12-31 decision, measured in
+		// agent-work/bun-15/bench): every entry that shrinks rides deflate;
+		// a file of up to 1 MiB that would NOT get smaller is stored. The
+		// retired STORED_MEDIA_EXTENSIONS rule is gone — big media now deflates
+		// (bench: +1.1% zip size for the 4.8x speedup), tiny noise stays
+		// stored, tiny text that deflate cannot shrink stays stored too.
 		const byName = new Map(runOff.entries.map((e) => [e.name, e]));
+		// Compressible → deflate:
 		expect(byName.get("vibe-tavern.db")?.method).toBe(8);
 		expect(byName.get("characters/mira.json")?.method).toBe(8);
-		expect(byName.get("characters/deep/note.txt")?.method).toBe(8);
-		expect(byName.get("summaries/chat-1.jsonl")?.method).toBe(8);
+		expect(byName.get("characters/huge-lore.json")?.method).toBe(8);
+		// Small incompressible → store (Bun's ≤1 MiB auto-store):
 		expect(byName.get("assets/avatar.png")?.method).toBe(0);
 		expect(byName.get("assets/voice-clip.mp3")?.method).toBe(0);
+		expect(byName.get("characters/deep/note.txt")?.method).toBe(0);
+		expect(byName.get("summaries/chat-1.jsonl")?.method).toBe(0);
 		// BR-3b rework: the multi-chunk fixtures ride the same paths their real
-		// counterparts take — stored media pass-through, deflated text — and
-		// both exceed four 256 KB pack chunks.
-		expect(byName.get("assets/random-media.png")?.method).toBe(0);
-		expect(byName.get("characters/huge-lore.json")?.method).toBe(8);
-		expect(byName.get("assets/random-media.png")?.uncompressedSize ?? 0).toBeGreaterThanOrEqual(1_048_576);
+		// counterparts take — and both exceed four 256 KB pack chunks in the
+		// checksum pass. The >1 MiB noise file DEFLATES: Bun's auto-store
+		// covers only files of up to 1 MiB, so the old stored-media rule's
+		// big-media case rides the compressed path now.
+		expect(byName.get("assets/random-media.png")?.method).toBe(8);
 		expect(byName.get("characters/huge-lore.json")?.uncompressedSize ?? 0).toBeGreaterThanOrEqual(1_048_576);
+		expect(byName.get("assets/random-media.png")?.uncompressedSize ?? 0).toBeGreaterThanOrEqual(1_048_576);
 	});
 
 	it("records the skipped symbolic link in the manifest instead of archiving it", () => {
@@ -636,17 +649,35 @@ describe("the pack pump's entry share (OF-13)", () => {
 });
 
 describe("temp cleanup on every exit path", () => {
-	it("removes the temp snapshot when a source file disappears mid-archive", async () => {
+	it("removes the temp files when a source file disappears mid-pack", async () => {
 		// A file recorded by the walk but deleted before the pack reaches it —
-		// the real "data dir mutated during a long backup" failure.
+		// the real "data dir mutated during a long backup" failure. The
+		// Bun.Archive writer runs the walk and the checksum pass inside
+		// createVtBackup, so the delete is interleaved at the pack share's
+		// first report (a SYNC unlink — the file is gone before the pass
+		// continues; "scripts/…" sorts after "assets/…", so the pass meets
+		// the vanished path deterministically). The retired pump surfaced
+		// this failure as a stream error; the new writer throws it from the
+		// create call itself — before any archive byte streams.
 		await mkdir(join(dataDir, "scripts"), { recursive: true });
 		await writeFile(join(dataDir, "scripts", "doomed.json"), '{"gone":"soon"}', "utf-8");
-		const created = await createVtBackup({ dataDir, dbPath, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
-		await rm(join(dataDir, "scripts", "doomed.json"));
 
+		let deleted = false;
 		let captured: unknown = null;
 		try {
-			await consumeStream(created.archive);
+			await createVtBackup({
+				dataDir,
+				dbPath,
+				vtVersion: VT_VERSION,
+				secretsIncluded: false,
+				tracesIncluded: false,
+				onPackProgress: () => {
+					if (!deleted) {
+						deleted = true;
+						unlinkSync(join(dataDir, "scripts", "doomed.json"));
+					}
+				},
+			});
 		} catch (err) {
 			captured = err;
 		}
@@ -657,7 +688,7 @@ describe("temp cleanup on every exit path", () => {
 		expect(leftovers).toEqual([]);
 	});
 
-	it("removes the temp snapshot when the consumer cancels the stream early", async () => {
+	it("removes the temp archive when the consumer cancels the stream early", async () => {
 		const created = await createVtBackup({ dataDir, dbPath, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
 		const reader = created.archive.getReader();
 		await reader.read();
