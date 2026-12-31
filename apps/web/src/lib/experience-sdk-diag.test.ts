@@ -16,7 +16,9 @@
  *
  * Deterministic time (owner ruling 2026-11-12, the TQ12-F04 follow-up): the
  * flush cadence is driven by jest fake timers. The harness/handshake is built
- * under REAL timers (its settle rides a real 0ms macrotask); each test then
+ * under REAL timers, and its settle PARKS on the bridge's one-shot `ready`
+ * event (the handshake's terminal state) rather than a fixed macrotask count
+ * — see createHarness; each test then
  * installs fakes, dispatches its vt-loop:* events (arming the SDK's own
  * setTimeout), and advances past DIAG_FLUSH_MS. Port delivery is settled
  * with setImmediate turns — a macrotask OUTSIDE the faked timer queue,
@@ -64,9 +66,23 @@ async function createHarness(): Promise<SdkHarness> {
   const sdk = (fakeWindow as { VibeExperience?: { connect: SdkHarness["connect"] } }).VibeExperience;
   if (sdk === undefined) throw new Error("SDK did not publish VibeExperience");
 
+  // Park on the handshake's terminal event instead of a fixed macrotask
+  // count: the hello→ready exchange rides MessageChannel port hops, and under
+  // full-suite parallel load a single real setTimeout(0) turn can return
+  // before the frame has bound its nonce and port — diagFlush's not-wired
+  // path (experience-sdk.ts) would then defer a final sample onto a REAL
+  // 750ms retry that no test wait covers (the 2026-12-31 full-suite flake:
+  // "round finish" expected 1 final sample, received 0). `ready` fires once,
+  // after the SDK bound BOTH nonce and hostPort, so awaiting it pins every
+  // precondition diagFlush checks at dispatch time.
+  let resolveReady: () => void = () => {};
+  const handshakeReady = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
   const bridge = new ExperienceHostBridge({
     sessionId: "test-session",
     initialRevision: 0,
+    onReady: () => resolveReady(),
     onAction: () => {},
     onLoopDiag: (diag) => samples.push(diag),
   });
@@ -94,7 +110,7 @@ async function createHarness(): Promise<SdkHarness> {
   sdk.connect(() => {});
   harness.deliverWindowMessage({ kind: "port", port: channel.port2 });
   bridge.sendHello();
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await handshakeReady;
   return harness;
 }
 
