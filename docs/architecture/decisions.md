@@ -1134,3 +1134,31 @@ The preview has no asset-file facts and may ask for a chat whose only difference
 **Evidence:** `scripts/smoke-windows-zip.ts` and `scripts/smoke-windows-zip-matrix.ts` on the built archive; a run on a real USB flash drive and an upgrade of a real v1.5.1 installation (the plan's execution log, 2026-12-28).
 
 **Revisit trigger:** a second user on one machine sharing one library; a library larger than any single volume.
+
+## AD-041: A Bulk Action's Refusal Answers 200 with a Typed Body
+
+**Context:** The bulk content actions (`BULK_CONTENT_ACTIONS_PLAN`, release 1.5.2) can refuse a whole request before any write: the selection names an entry of another book, the body's book disagrees with the route's, and in later waves a generation run holds the chat or a selection would remove a character's last RP chat.
+Every other refusal in the API answers 4xx with an `{ error }` body.
+The web client's `unwrapRpc` throws on any non-OK response, and the batch runner treats a rejected request as an ambiguous outcome whose fate must be reread.
+The owner kept this decision on 2027-01-01 and asked that it stay recorded as revisitable.
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| 4xx with the typed body | A refusal is an HTTP error | `unwrapRpc` turns it into a thrown error; every host must read and parse the body before reacting to the status, and one that forgets shows a generic "Request failed" instead of the explanation |
+| 4xx with `{ error }` like the other routes | Match the house shape | The refusal is not a string: it carries a conflict code and the IDs that stayed unsubmitted, and a string loses what the UI needs |
+| **200 with the typed body** | A refusal is an outcome of the action, a sibling of the per-item `failed` rows | The bulk endpoints are an exception to the API's status convention; tools and logs read a refusal as a success |
+
+**Decision:** Both bulk endpoints answer a well-formed request with HTTP 200 and the discriminated body of `bulkContentResponseSchema`: the `done` arm carries one outcome per input ID; the `conflict` arm states that the request performed zero writes and names its code (`scope` or `busy`).
+Malformed input stays a 400 from the validator.
+The conflict's `detail` is a diagnostic sentence for logs, English and possibly with raw IDs: clients never display it and render the code through locale keys in every shipped locale (EN, RU, zh-CN).
+The batch runner's rule follows: only a transport failure or a body outside the schema is ambiguous; a typed conflict stops the run and keeps the unsubmitted IDs for an explicit retry.
+
+**Trade-off:** DevTools, access logs and status-based metrics count a refused bulk request as a success until the body is read.
+A status-based generic error handler never fires for it, which is also the guarantee that the explanation reaches the user.
+
+**Evidence:** `services/api/test/lorebook-bulk-actions.test.ts` (the typed scope conflict with zero writes through the real router), `apps/web/src/lib/bulk-content-mutation.test.ts` (a conflict stops the run and reports the unsubmitted chunks; a rejected send is the ambiguous outcome), `apps/web/src/api/unwrap.ts` (any non-OK response throws).
+
+**Revisit trigger:** refusals must be counted or alerted by status-based means; an external API client or published API documentation needs conventional statuses; a shared typed-error helper arrives for other endpoints and makes aligning cheap.
+
+**Cost to switch:** Change the status in each bulk route, add one helper beside `unwrapRpc` that reads and parses a typed body before treating a non-OK response as a failure, use it in every bulk host, and update the status assertions and the runner's header (a non-typed rejection is the ambiguous outcome).
+About one small unit while the hosts are few.
