@@ -38,6 +38,28 @@ describe("final test report", () => {
 		}
 	});
 
+	test("names each suite's first JUnit blocker on its bounded summary line", () => {
+		const report = formatTestReport([
+			{ name: "api", exitCode: 1, durationMs: 1, stdout: "", stderr: "", blocking: [
+				{ file: "test/api.test.ts", name: "suite > failing case", message: "failure" },
+				{ file: "test/later.test.ts", name: "later case", message: "failure" },
+			] },
+			{ name: "db", exitCode: 1, durationMs: 2, stdout: "", stderr: "", fileLevel: [
+				{ file: "test/hook.test.ts", message: "hook crash" },
+			] },
+			{ name: "web", exitCode: 0, durationMs: 3, stdout: "", stderr: "" },
+		]);
+		expect(report).toContain("FAIL  api  1ms — test/api.test.ts · suite > failing case");
+		expect(report).toContain("FAIL  db   2ms — test/hook.test.ts · (file-level)");
+		expect(report).toContain("PASS  web  3ms");
+		const long = formatTestReport([{ name: "api", exitCode: 1, durationMs: 1, stdout: "", stderr: "", blocking: [
+			{ file: "a".repeat(500), name: `case\n${"b".repeat(500)}`, message: "failure" },
+		] }]);
+		const summary = long.split("\n").find((line) => line.startsWith("FAIL  api"));
+		expect(summary?.length).toBeLessThan(450);
+		expect(summary).toContain("case b");
+	});
+
 	test("shows failed output without successful runner noise", () => {
 		// Given
 		const successfulNoise = ["passing noise", "later passing noise"];

@@ -261,6 +261,16 @@ function formatFailure(result: TestSuiteResult): string {
 	return [`--- ${result.name} ---`, ...output].join("\n\n");
 }
 
+function suiteBlockerSummary(result: TestSuiteResult): string {
+	const named = result.blocking?.find((failure) => failure.name !== "");
+	const fileLevel = result.fileLevel?.[0];
+	if (!named && !fileLevel) return "";
+	const singleLine = (text: string, maximum: number) => stripTerminalControls(text.replace(/\s+/g, " ")).slice(0, maximum);
+	const file = singleLine(named?.file ?? fileLevel?.file ?? "", 180);
+	const name = singleLine(named?.name ?? "(file-level)", 220);
+	return ` — ${file} · ${name}`;
+}
+
 /**
  * `wallClockMs` is the elapsed time of the whole run. Suites run several at a
  * time, so the sum of their durations overstates it — pass the measured elapsed
@@ -283,7 +293,8 @@ export function formatTestReport(results: readonly TestSuiteResult[], wallClockM
 	lines.push("Test summary", "");
 	for (const result of results) {
 		const status = result.exitCode === 0 ? "PASS" : "FAIL";
-		lines.push(`${status}  ${result.name.padEnd(nameWidth)}  ${formatDuration(result.durationMs)}`);
+		const blocker = result.exitCode === 0 ? "" : suiteBlockerSummary(result);
+		lines.push(`${status}  ${result.name.padEnd(nameWidth)}  ${formatDuration(result.durationMs)}${blocker}`);
 	}
 	// The quarantine block rides on the results themselves rather than being
 	// pattern-lifted from suite output (RUNNER_SUMMARY_PATTERNS): a suite can
