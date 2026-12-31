@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LORE_ENTRY_ROLE } from "@vibe-tavern/domain";
 
 /**
  * The shared request/result contract for every bulk content action
@@ -8,13 +9,12 @@ import { z } from "zod";
  * request from these pieces instead of inventing shapes.
  *
  * Composed here (this unit): lorebook delete / enable / disable, and lore
- * entry delete / enable / disable — one book per entry request, the book is
- * the scope key so entries of two books are never mixed.
+ * entry delete / enable / disable plus the entry-only `setRole` (BLR-1 — one
+ * role of the three on selected entries of one book) — one book per entry
+ * request, the book is the scope key so entries of two books are never mixed.
  * Composed by later units (same pieces, new strict objects — NOT defined
  * here): chat messages (chat ID + branch ID + message IDs), characters
  * (character IDs), whole chats (chat IDs).
- * The `setRole` lore action is NOT part of this family yet — BLR-1 adds it
- * right after Wave 2 (plan row BLR-1_entry_role_action).
  *
  * Bounds and semantics:
  *   - `BULK_CONTENT_MAX_IDS` is the internal chunk size of ONE request, not a
@@ -63,9 +63,31 @@ export const bulkContentIdListSchema = z
   .max(BULK_CONTENT_MAX_IDS)
   .refine((ids) => new Set(ids).size === ids.length);
 
-/** The actions the lore scopes accept. `setRole` joins later (BLR-1). */
-export const bulkContentActionSchema = z.enum(["delete", "enable", "disable"]);
+/** The three actions BOTH lore scopes accept (books and entries). The one
+ *  derivation of the shared values — the entry-only `setRole` below extends
+ *  it, never re-lists it. */
+const BULK_CONTENT_ACTION_VALUES = ["delete", "enable", "disable"] as const;
+
+/** The book-scope actions. `setRole` is deliberately NOT here — the plan's
+ *  constraint: "Set role is entry-only." */
+export const bulkContentActionSchema = z.enum(BULK_CONTENT_ACTION_VALUES);
 export type BulkContentAction = z.infer<typeof bulkContentActionSchema>;
+
+/** The entry-scope actions: the shared three plus `setRole` (BLR-1). */
+export const bulkLoreEntryActionSchema = z.enum([...BULK_CONTENT_ACTION_VALUES, "setRole"] as const);
+export type BulkLoreEntryAction = z.infer<typeof bulkLoreEntryActionSchema>;
+
+/** The three prompt roles a bulk `setRole` may target — the domain constant's
+ *  values verbatim (`LORE_ENTRY_ROLE`, the same three `LoreEntryEditor`
+ *  offers). The single-entry PATCH keeps its deliberately loose string role
+ *  (`lorebook-schema.ts`); the batch action admits ONLY these, so an invalid
+ *  role rejects the whole chunk before any write (BLR-1). */
+export const bulkLoreEntryRoleSchema = z.enum([
+  LORE_ENTRY_ROLE.system,
+  LORE_ENTRY_ROLE.user,
+  LORE_ENTRY_ROLE.assistant,
+]);
+export type BulkLoreEntryRole = z.infer<typeof bulkLoreEntryRoleSchema>;
 
 /**
  * Action/enabled pairing: a flag action must state the flag it applies and it
@@ -107,8 +129,19 @@ export type BulkLorebookActionRequest = z.infer<typeof bulkLorebookActionRequest
  * One entry-scoped chunk inside ONE book: the book ID is the explicit scope
  * key, so entries of two books are never mixed on one request. The wire layer
  * cross-checks it against the route's `:lorebookId` before admitting rows.
+ *
+ * BLR-1 made the request a discriminated union on `action` (the wire shape
+ * BC-11 accepted is arm 1 verbatim): the shared delete/enable/disable arm
+ * pairs its `enabled` flag exactly as before, and the entry-only `setRole`
+ * arm carries ONE role of the three and nothing else. Strictness is the
+ * requirement's door — each arm refuses every field it does not name, so an
+ * invalid role, an `enabled` flag on `setRole`, a role on a flag action, an
+ * unknown key, a duplicate or an over-limit ID list rejects the whole chunk
+ * before any write. The union also hands the wire layer a TS-discriminable
+ * `action`, so the adapter narrows the `setRole` arm's REQUIRED role with no
+ * cast — the same guarantee Zod's cross-arm refinement alone cannot type.
  */
-export const bulkLoreEntryActionRequestSchema = z
+const bulkLoreEntryFlagActionRequestSchema = z
   .object({
     lorebookId: bulkContentIdSchema,
     action: bulkContentActionSchema,
@@ -117,6 +150,20 @@ export const bulkLoreEntryActionRequestSchema = z
   })
   .strict()
   .superRefine((request, ctx) => refineActionEnabledPairing(request.action, request.enabled, ctx));
+
+const bulkLoreEntrySetRoleRequestSchema = z
+  .object({
+    lorebookId: bulkContentIdSchema,
+    action: z.literal("setRole"),
+    entryIds: bulkContentIdListSchema,
+    role: bulkLoreEntryRoleSchema,
+  })
+  .strict();
+
+export const bulkLoreEntryActionRequestSchema = z.discriminatedUnion("action", [
+  bulkLoreEntryFlagActionRequestSchema,
+  bulkLoreEntrySetRoleRequestSchema,
+]);
 export type BulkLoreEntryActionRequest = z.infer<typeof bulkLoreEntryActionRequestSchema>;
 
 // ─── Per-item outcomes ───────────────────────────────────────────────────────

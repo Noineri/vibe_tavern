@@ -4,7 +4,7 @@ import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import type { ContentStore } from '../content-store.js';
 import { STORAGE_FOLDERS } from '../file-store.js';
-import type { CharacterFilterEntry } from '@vibe-tavern/domain';
+import type { CharacterFilterEntry, LoreEntryRole } from '@vibe-tavern/domain';
 import { LOREBOOK_DEFAULTS } from '@vibe-tavern/domain';
 import { applyCoauthorLoreDraftTx } from './coauthor-lore-apply.js';
 import {
@@ -28,7 +28,7 @@ import {
   entryToCreateData,
   mergeCaseFormsKeys,
 } from './lore-entry-fields.js';
-import { bulkMutateEntriesTx, bulkSetLorebooksEnabledTx } from './lorebook-bulk-actions.js';
+import { bulkMutateEntriesTx, bulkSetLorebooksEnabledTx, bulkSetEntriesRoleTx } from './lorebook-bulk-actions.js';
 import type { LoreBulkEntryAction, LoreBulkResult, LoreEntryBulkActionResult } from './lorebook-bulk-actions.js';
 
 // ─── Input types ──────────────────────────────────────────────────────────────
@@ -530,6 +530,10 @@ export class LorebookStore {
    *  the same transaction as the write, one outcome per input ID. */
   async bulkMutateEntries(lorebookId: string, action: LoreBulkEntryAction, entryIds: ReadonlyArray<string>): Promise<LoreEntryBulkActionResult> {
     return bulkMutateEntriesTx(this.db, lorebookId, action, entryIds, this.clock.now());
+  }
+  /** BLR-1: set ONE prompt role on selected entries of ONE book — same preflight, outcome and counts semantics as bulkMutateEntries (see lorebook-bulk-actions.ts); writes only `role` + the ordinary updatedAt, disabled entries included. */
+  async bulkSetEntriesRole(lorebookId: string, role: LoreEntryRole, entryIds: ReadonlyArray<string>): Promise<LoreEntryBulkActionResult> {
+    return bulkSetEntriesRoleTx(this.db, lorebookId, role, entryIds, this.clock.now());
   }
 
   /** Enable / disable whole books — ONLY `enabled` moves; entries and links

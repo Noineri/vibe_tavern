@@ -132,18 +132,26 @@ export class LorebookAdapter implements LorebookRuntimeApi {
 		this.stores.lorebooks.deleteEntry(entryId);
 
 	/**
-	 * Delete / enable / disable selected entries of ONE book (BC-22; request is
-	 * BC-11's `bulkLoreEntryActionRequestSchema`). The route already proved the
-	 * body's `lorebookId` equals the path's scope key, so the path value drives
-	 * the store call. The store scope-checks every ID against that book inside
-	 * the write transaction (BC-21): a foreign ID refuses the whole request
-	 * with zero writes, surfaced here as the typed conflict arm with a UI-safe
-	 * detail sentence — the store's `foreignEntryId` field folds into `detail`
-	 * because the wire conflict schema is strict over exactly `conflict` +
-	 * `detail`. The client parses the body status-independently.
+	 * Delete / enable / disable selected entries of ONE book, or set ONE prompt
+	 * role on them (BC-22 + BLR-1; request is BC-11's
+	 * `bulkLoreEntryActionRequestSchema`, a discriminated union on `action`).
+	 * The route already proved the body's `lorebookId` equals the path's scope
+	 * key, so the path value drives the store call. The store scope-checks
+	 * every ID against that book inside the write transaction (BC-21): a
+	 * foreign ID refuses the whole request with zero writes, surfaced here as
+	 * the typed conflict arm with a UI-safe detail sentence — the store's
+	 * `foreignEntryId` field folds into `detail` because the wire conflict
+	 * schema is strict over exactly `conflict` + `detail`. The `setRole` arm
+	 * dispatches to the store's role-only bulk method (BLR-1: writes only
+	 * `role` + the ordinary updatedAt; disabled entries included; entries
+	 * already at the role report "unchanged" with no write); the union's
+	 * discriminated `action` narrows that arm's REQUIRED role with no cast.
+	 * The client parses the body status-independently.
 	 */
 	bulkMutateLoreEntries = async (lorebookId: string, body: BulkLoreEntryActionRequest): Promise<BulkContentResponse> => {
-		const result = await this.stores.lorebooks.bulkMutateEntries(lorebookId, body.action, body.entryIds);
+		const result = body.action === "setRole"
+			? await this.stores.lorebooks.bulkSetEntriesRole(lorebookId, body.role, body.entryIds)
+			: await this.stores.lorebooks.bulkMutateEntries(lorebookId, body.action, body.entryIds);
 		if (result.status === "conflict") {
 			return {
 				status: "conflict",

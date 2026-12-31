@@ -23,6 +23,15 @@
  *     an honest all-absent no-op, and with real entries it surfaces as the
  *     scope conflict through their own lorebookId (the wire unit preflights
  *     the book row if it wants a cleaner refusal).
+ *   - The role action (BLR-1, `bulkSetEntriesRoleTx`) moves ONLY each entry's
+ *     `role` column plus the ordinary update stamp `updateEntry` writes
+ *     (updatedAt); placement, depth, ordering, activation, enabled flags,
+ *     content, the parent book and all bindings stay exactly as they were —
+ *     DISABLED entries accept the role too (the column is orthogonal to
+ *     activation, exactly the flag action's precedent). The role is the
+ *     domain's three-value `LoreEntryRole` (LORE_ENTRY_ROLE); the wire
+ *     contract already refused every other string, and the store keeps the
+ *     typed seam rather than re-validating a loose string.
  *   - Book flag requests move ONLY each book's `enabled` column — entries and
  *     links are untouched by design (a disabled book still gates its entries
  *     through the activation read, which filters on that same column).
@@ -45,11 +54,16 @@
  */
 import { eq, inArray } from 'drizzle-orm';
 import { lorebooks, loreEntries } from '../db-schema.js';
+import type { LoreEntryRole } from '@vibe-tavern/domain';
 import type { AppDb } from '../db-connection.js';
 
-/** The entry actions the store executes — BC-11 `bulkContentActionSchema`
- *  values; `setRole` joins in BLR-1. Book DELETE is deliberately not a store
- *  action (see the module header). */
+/** The flag/delete entry actions the store executes — BC-11
+ *  `bulkContentActionSchema` values. `setRole` is deliberately NOT in this
+ *  union: it carries a required role parameter, so BLR-1 dispatches it to
+ *  its own method (`bulkSetEntriesRoleTx`) behind a typed seam — the
+ *  `bulkSetLorebooksEnabledTx` precedent for a parametrized single-column
+ *  write. Book DELETE is deliberately not a store action (see the module
+ *  header). */
 export type LoreBulkEntryAction = 'delete' | 'enable' | 'disable';
 
 /** Per-item outcome discriminants — BC-11 `bulkContentOutcomeSchema` minus
@@ -190,6 +204,76 @@ export async function bulkMutateEntriesTx(
           .where(eq(loreEntries.id, id))
           .run();
       }
+    }
+    return { status: 'done', result: { results, counts: tally(results) } };
+  });
+}
+
+/**
+ * Set ONE prompt role on several entries of ONE book — the BLR-1 store seam
+ * behind `LorebookStore.bulkSetEntriesRole`.
+ *
+ * Same transaction shape as `bulkMutateEntriesTx`: the one-book ownership
+ * preflight shares the write transaction (a foreign ID refuses the whole
+ * request with zero writes), one PK-addressed statement per applied ID, and a
+ * mid-batch failure rolls every earlier write back. The write moves ONLY
+ * `role` and the ordinary update stamp (`updatedAt` — the fields `updateEntry`
+ * sets today); a row already at the target role is "unchanged" and is not
+ * written at all. The role column is stored raw (the field spec's `raw`
+ * coerce) and the value is the domain's `LoreEntryRole`, so the row and the
+ * activation read (`listAllActiveForChat`) agree with what the single-entry
+ * PATCH writes for the same value — the very next assembly on the same
+ * runtime reads it with no resync step (SU-5/B: the row is the whole entry).
+ */
+export async function bulkSetEntriesRoleTx(
+  db: AppDb,
+  lorebookId: string,
+  role: LoreEntryRole,
+  entryIds: ReadonlyArray<string>,
+  now: string,
+): Promise<LoreEntryBulkActionResult> {
+  const uniqueIds = [...new Set(entryIds)];
+  if (uniqueIds.length === 0) {
+    return { status: 'done', result: { results: [], counts: tally([]) } };
+  }
+  return db.transaction((tx): LoreEntryBulkActionResult => {
+    const rows = tx
+      .select({ id: loreEntries.id, lorebookId: loreEntries.lorebookId, role: loreEntries.role })
+      .from(loreEntries)
+      .where(inArray(loreEntries.id, uniqueIds))
+      .all();
+
+    // Scope check (plan: "a foreign ID rejects the request without any
+    // mutation") over the transaction's OWN reads, before the first write.
+    const foreign = rows.find((row) => row.lorebookId !== lorebookId);
+    if (foreign) {
+      return { status: 'conflict', conflict: 'scope', foreignEntryId: foreign.id };
+    }
+
+    const byId = new Map(rows.map((row) => [row.id, row] as const));
+    const results: LoreBulkItemResult[] = [];
+    const writeIds: string[] = [];
+    for (const id of uniqueIds) {
+      const row = byId.get(id);
+      if (row === undefined) {
+        results.push({ id, outcome: 'already-absent' });
+        continue;
+      }
+      if (row.role === role) {
+        // Already at the target role: no write at all — not even updatedAt.
+        results.push({ id, outcome: 'unchanged' });
+        continue;
+      }
+      results.push({ id, outcome: 'applied' });
+      writeIds.push(id);
+    }
+
+    for (const id of writeIds) {
+      tx
+        .update(loreEntries)
+        .set({ role, updatedAt: now })
+        .where(eq(loreEntries.id, id))
+        .run();
     }
     return { status: 'done', result: { results, counts: tally(results) } };
   });

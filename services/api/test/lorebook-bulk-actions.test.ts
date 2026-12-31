@@ -21,14 +21,25 @@
  * Storage fact (SU-5/B, newer than the plan text): lorebooks have NO file
  * mirror — cleanup warnings are database-level only (BC-11); no test and no
  * wire path may assert or produce a file-sync warning.
+ *
+ * BLR-1 (the entry `setRole` action) extends the entries/bulk endpoint here:
+ * one role of the three on selected entries of one book, the strict doors the
+ * contract owns, a chunk-bounded 257-selection as two sequential requests,
+ * and the very next prompt assembly on the SAME runtime reading the new role
+ * (StaticPromptResolver over the same stores — the lore-insertion-order.test.ts
+ * fixture shape; the env's provider profile resolver returns null and no
+ * provider exists, so a provider or network call would fail loudly).
  */
 import { describe, expect, it, beforeAll, afterAll } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { brandId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { setTokenCountFn } from "@vibe-tavern/prompt-pipeline";
+import { StaticPromptResolver } from "../src/domain/prompt/prompt-resolver.js";
+import { RegexHookService } from "../src/domain/regex/regex-hook-service.js";
 import { createLorebookRoutes } from "../src/api/routes/lorebook.js";
 import { LorebookAdapter } from "../src/api/adapters/lorebook-adapter.js";
 import type { StoreContainer, LorebookRow, LoreEntryRow } from "@vibe-tavern/db";
@@ -587,18 +598,317 @@ describe("POST /api/lorebooks/:lorebookId/entries/bulk", () => {
 			});
 			expect(oversized.status).toBe(400);
 
-			const flagMismatch = await postBulkEntries(env.app, book.id, {
+		const flagMismatch = await postBulkEntries(env.app, book.id, {
+			lorebookId: book.id,
+			action: "disable",
+			entryIds: [entry.id],
+			enabled: true,
+		});
+		expect(flagMismatch.status).toBe(400);
+
+		// Zero writes behind the doors.
+		expect((await env.stores.lorebooks.listEntries(book.id)).length).toBe(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
+// ── BLR-1: the entry setRole action ──────────────────────────────────────────
+
+describe("POST /api/lorebooks/:lorebookId/entries/bulk — setRole (BLR-1)", () => {
+	it("sets one role on a mixed-role selection; disabled entries included; unchanged counted; unselected rows, the parent book and the loose per-entry PATCH untouched", async () => {
+		const env = await createEnv();
+		try {
+			const book = await env.stores.lorebooks.createLorebook({ name: "Role Book", scopeType: "global", enabled: false });
+			// Mixed roles: default (no role → 'system'), assistant, user (already
+			// at the target) and an unselected row that must not move at all.
+			const e1 = await env.stores.lorebooks.createEntry(book.id, { keys: ["a"], content: "alpha" });
+			const e2 = await env.stores.lorebooks.createEntry(book.id, { keys: ["b"], content: "beta", role: "assistant", enabled: false });
+			const e3 = await env.stores.lorebooks.createEntry(book.id, { keys: ["c"], content: "gamma", role: "user" });
+			const untouched = await env.stores.lorebooks.createEntry(book.id, { keys: ["d"], content: "delta", role: "assistant" });
+			const before = await env.stores.lorebooks.listEntries(book.id);
+
+			const { status, body } = await postBulkEntries(env.app, book.id, {
 				lorebookId: book.id,
-				action: "disable",
+				action: "setRole",
+				entryIds: [e1.id, e2.id, e3.id],
+				role: "user",
+			});
+			expect(status).toBe(200);
+			const done = assertDone(body, "bulk setRole");
+			expect(done.result.results).toEqual([
+				{ id: e1.id, outcome: "applied" },
+				{ id: e2.id, outcome: "applied" },
+				{ id: e3.id, outcome: "unchanged" },
+			]);
+			expect(done.result.counts).toEqual({ applied: 2, unchanged: 1, alreadyAbsent: 0, failed: 0 });
+
+			// Only the role moved: the disabled entry took the role and stayed
+			// disabled; the unselected entry kept its seeded role.
+			const after = await env.stores.lorebooks.listEntries(book.id);
+			expect(after.map((e) => [e.id, e.role, e.enabled])).toEqual([
+				[e1.id, "user", true],
+				[e2.id, "user", false],
+				[e3.id, "user", true],
+				[untouched.id, "assistant", true],
+			]);
+			// Every other field identical: compare the full stored rows minus the
+			// role column (the applied/unchanged stamp contrast is the db suite's
+			// mutable-clock pin — here the real clock cannot prove it race-free).
+			const beforeById = new Map(before.map((e) => [e.id, e] as const));
+			for (const row of after) {
+				const seeded = beforeById.get(row.id);
+				if (!seeded) throw new Error(`row ${row.id} was not seeded`);
+				const { role: _role, updatedAt: _updatedAt, ...invariant } = row;
+				const { role: _seedRole, updatedAt: _seedUpdatedAt, ...seedInvariant } = seeded;
+				expect(invariant).toEqual(seedInvariant);
+			}
+			// The parent book's own flag is untouched by entry-scoped actions.
+			expect((await env.stores.lorebooks.getLorebook(book.id))?.enabled).toBe(false);
+
+			// The existing per-entry API keeps its LOOSE string role (BLR-1 must
+			// not tighten it), and the two paths coexist on the same book.
+			const patchRes = await env.app.request(`/api/lorebooks/${book.id}/entries/${untouched.id}`, {
+				method: "PATCH",
+				headers: jsonHeaders,
+				body: JSON.stringify({ role: "user" }),
+			});
+			expect(patchRes.status).toBe(200);
+			const patched = (await patchRes.json()) as LoreEntryRow;
+			expect(patched.role).toBe("user");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("validation doors: an invalid role, setRole without a role, setRole with an enabled flag, a role on delete, an unknown field and a 257-ID list are 400s with zero writes", async () => {
+		const env = await createEnv();
+		try {
+			const book = await env.stores.lorebooks.createLorebook({ name: "Role Doors Book", scopeType: "global" });
+			const entry = await env.stores.lorebooks.createEntry(book.id, { keys: ["a"], content: "a", role: "system" });
+
+			const invalidRole = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
 				entryIds: [entry.id],
+				role: "supervisor",
+			});
+			expect(invalidRole.status).toBe(400);
+
+			const noRole = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: [entry.id],
+			});
+			expect(noRole.status).toBe(400);
+
+			const withEnabled = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: [entry.id],
+				role: "user",
 				enabled: true,
 			});
-			expect(flagMismatch.status).toBe(400);
+			expect(withEnabled.status).toBe(400);
 
-			// Zero writes behind the doors.
+			const roleOnDelete = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "delete",
+				entryIds: [entry.id],
+				role: "user",
+			});
+			expect(roleOnDelete.status).toBe(400);
+
+			const unknownField = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: [entry.id],
+				role: "user",
+				extra: 1,
+			});
+			expect(unknownField.status).toBe(400);
+
+			const oversized = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: Array.from({ length: 257 }, (_, i) => `entry_role_ghost_${i}`),
+				role: "user",
+			});
+			expect(oversized.status).toBe(400);
+
+			// Zero writes behind every door.
+			expect((await env.stores.lorebooks.getEntry(entry.id))?.role).toBe("system");
 			expect((await env.stores.lorebooks.listEntries(book.id)).length).toBe(1);
 		} finally {
 			await env.cleanup();
 		}
 	});
+
+	it("a foreign entry ID rejects the whole request with zero writes (typed scope conflict)", async () => {
+		const env = await createEnv();
+		try {
+			const bookA = await env.stores.lorebooks.createLorebook({ name: "Role Foreign Home", scopeType: "global" });
+			const bookB = await env.stores.lorebooks.createLorebook({ name: "Role Foreign Other", scopeType: "global" });
+			const domestic = await env.stores.lorebooks.createEntry(bookA.id, { keys: ["d"], content: "domestic", role: "system" });
+			const foreign = await env.stores.lorebooks.createEntry(bookB.id, { keys: ["f"], content: "foreign", role: "system" });
+
+			// The domestic ID alone would be writable — the foreign one still stops
+			// the whole request before ANY write.
+			const { status, body } = await postBulkEntries(env.app, bookA.id, {
+				lorebookId: bookA.id,
+				action: "setRole",
+				entryIds: [domestic.id, foreign.id],
+				role: "user",
+			});
+			expect(status).toBe(200);
+			const conflict = assertConflict(body, "foreign entry setRole");
+			expect(conflict.conflict).toBe("scope");
+			expect(conflict.detail).toContain(foreign.id);
+			expect((body as { results?: unknown }).results).toBeUndefined();
+			expect((body as { result?: unknown }).result).toBeUndefined();
+
+			// Zero writes, both sides.
+			expect((await env.stores.lorebooks.getEntry(domestic.id))?.role).toBe("system");
+			expect((await env.stores.lorebooks.getEntry(foreign.id))?.role).toBe("system");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a 257-entry selection lands as two sequential requests (256 plus 1) with correct totals", async () => {
+		const env = await createEnv();
+		try {
+			const book = await env.stores.lorebooks.createLorebook({ name: "Chunked Role Book", scopeType: "global" });
+			const ids: string[] = [];
+			for (let i = 0; i < 257; i++) {
+				// Explicit sortOrder: skips the max-sortOrder probe per create.
+				const entry = await env.stores.lorebooks.createEntry(book.id, {
+					keys: [`k${i}`],
+					content: `c${i}`,
+					sortOrder: i,
+					role: "system",
+				});
+				ids.push(entry.id);
+			}
+
+			// One 257-ID request never reaches the store: the chunk cap is the door.
+			const oversized = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: ids,
+				role: "assistant",
+			});
+			expect(oversized.status).toBe(400);
+
+			// The runner's split: 256 then 1, strictly sequential.
+			const first = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: ids.slice(0, 256),
+				role: "assistant",
+			});
+			expect(first.status).toBe(200);
+			const firstDone = assertDone(first.body, "first 256-ID setRole chunk");
+			expect(firstDone.result.counts).toEqual({ applied: 256, unchanged: 0, alreadyAbsent: 0, failed: 0 });
+
+			const second = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: ids.slice(256),
+				role: "assistant",
+			});
+			expect(second.status).toBe(200);
+			const secondDone = assertDone(second.body, "last 1-ID setRole chunk");
+			expect(secondDone.result.counts).toEqual({ applied: 1, unchanged: 0, alreadyAbsent: 0, failed: 0 });
+
+			// Every row of the 257-entry selection ended at the target role —
+			// 256 + 1 applied across the two chunks.
+			const entries = await env.stores.lorebooks.listEntries(book.id);
+			expect(entries).toHaveLength(257);
+			expect(entries.every((e) => e.role === "assistant")).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("the NEXT assembly on the same runtime reads the new role — no restart, no provider or network call", async () => {
+		const env = await createEnv();
+		try {
+			// The lore-insertion-order.test.ts fixture shape: no provider is
+			// registered and the env's provider profile resolver returns null,
+			// so any provider or network call on this path would fail loudly —
+			// completing with the roles read back proves the assembly read only
+			// the stores.
+			const persona = await env.stores.personas.getDefault();
+			if (!persona) throw new Error("default persona was not created");
+			const character = await env.stores.characters.create({ name: "Role Keeper", firstMessage: "Hello" });
+			const chat = await env.stores.chats.createChat({
+				characterId: character.id,
+				personaId: persona.id,
+				title: "Role assembly",
+				promptPresetId: null,
+				mode: "rp",
+			});
+			const book = await env.stores.lorebooks.createLorebook({ name: "Assembly Book", scopeType: "global" });
+			// Constant entries activate without scanning; distinct priorities
+			// give a deterministic assembly order to re-assert after the role
+			// write (a role edit must not move an entry — build-lore-layers keeps
+			// role and placement independent).
+			const seeded = [
+				{ title: "lore-high", priority: 900, role: "system" },
+				{ title: "lore-mid", priority: 500, role: "user" },
+				{ title: "lore-low", priority: 100, role: "assistant" },
+			];
+			const storedEntries: LoreEntryRow[] = [];
+			for (const spec of seeded) {
+				storedEntries.push(await env.stores.lorebooks.createEntry(book.id, {
+					title: spec.title,
+					content: spec.title,
+					keys: [],
+					constant: true,
+					priority: spec.priority,
+					role: spec.role,
+				}));
+			}
+
+			const resolver = new StaticPromptResolver(env.stores, new RegexHookService(env.stores));
+			const scan = {
+				chatId: brandId<ChatId>(chat.id),
+				branchId: brandId<ChatBranchId>(chat.activeBranchId),
+				recentText: "",
+				scanMessages: [],
+			};
+			const before = await resolver.listActiveLoreEntries(scan);
+			expect(before.entries.map((e) => [e.title, e.role])).toEqual([
+				["lore-high", "system"],
+				["lore-mid", "user"],
+				["lore-low", "assistant"],
+			]);
+
+			// The bulk endpoint writes the roles; the SAME stores object (same
+			// runtime, nothing restarted) feeds the very next assembly.
+			const { status, body } = await postBulkEntries(env.app, book.id, {
+				lorebookId: book.id,
+				action: "setRole",
+				entryIds: storedEntries.map((e) => e.id),
+				role: "user",
+			});
+			expect(status).toBe(200);
+			const done = assertDone(body, "assembly setRole");
+			expect(done.result.counts).toEqual({ applied: 2, unchanged: 1, alreadyAbsent: 0, failed: 0 });
+
+			const after = await resolver.listActiveLoreEntries(scan);
+			// The next assembly carries the new role on every selected entry…
+			expect(after.entries.map((e) => [e.title, e.role])).toEqual([
+				["lore-high", "user"],
+				["lore-mid", "user"],
+				["lore-low", "user"],
+			]);
+			// …and no entry moved: same set, same insertion order.
+			expect(after.entries.map((e) => e.id)).toEqual(before.entries.map((e) => e.id));
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
 });

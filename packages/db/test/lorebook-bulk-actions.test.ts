@@ -1,8 +1,8 @@
 /**
  * BC-21 — bulk lore mutations on the real store (BULK_CONTENT_ACTIONS_PLAN.md
- * Wave 2). Every fixture is a real SQLite DB built through `createDb` (the
- * TS-1 template) with its own unique temp root; the preload's closeAllDbs
- * sweep owns cleanup.
+ * Wave 2), extended by BLR-1's entry role action. Every fixture is a real
+ * SQLite DB built through `createDb` (the TS-1 template) with its own unique
+ * temp root; the preload's closeAllDbs sweep owns cleanup.
  *
  * The test clock is deliberately MUTABLE: the store stamps applied rows with
  * `clock.now()`, so advancing the clock between seeding (T0) and the bulk
@@ -69,13 +69,16 @@ interface SeededBook {
 async function seedBook(
   store: LorebookStore,
   name: string,
-  specs: ReadonlyArray<{ title: string; enabled?: boolean }>,
+  specs: ReadonlyArray<{ title: string; enabled?: boolean; role?: string }>,
   enabled = true,
 ): Promise<SeededBook> {
   const book = await store.createLorebook({ name, scopeType: "global", enabled });
   const entries: LoreEntry[] = [];
   for (const spec of specs) {
-    entries.push(await store.createEntry(book.id, { title: spec.title, enabled: spec.enabled ?? true }));
+    // An undefined role is the store's own default path ('system' via
+    // ENTRY_FIELD_SPEC's insertDefault) — kept undefined on purpose so the
+    // seeded row proves the default, not a hand-written 'system'.
+    entries.push(await store.createEntry(book.id, { title: spec.title, enabled: spec.enabled ?? true, role: spec.role }));
   }
   return { book, entries };
 }
@@ -83,6 +86,16 @@ async function seedBook(
 /** The observable slice of a stored entry — id, flag, and the write stamp. */
 function entryState(entry: LoreEntry): { id: string; enabled: boolean; updatedAt: string } {
   return { id: entry.id, enabled: entry.enabled, updatedAt: entry.updatedAt };
+}
+
+/**
+ * Everything except the role write's own two columns (BLR-1): the "every
+ * other field identical" observable — a role mutation may move ONLY `role` and
+ * the ordinary `updatedAt`, so the rest must survive a deep comparison.
+ */
+function entryInvariant(entry: LoreEntry): Omit<LoreEntry, "role" | "updatedAt"> {
+  const { role: _role, updatedAt: _updatedAt, ...rest } = entry;
+  return rest;
 }
 
 beforeEach(() => {
@@ -291,6 +304,133 @@ describe("LorebookStore.bulkMutateEntries", () => {
   });
 });
 
+// ─── LorebookStore.bulkSetEntriesRole (BLR-1) ────────────────────────────────
+
+describe("LorebookStore.bulkSetEntriesRole", () => {
+  test("a mixed-role selection (default, explicit system, user, disabled assistant) ends at the target role; every other field identical", async () => {
+    const { store } = await mkFixture();
+    // e1 carries the DEFAULT role (no role at create → 'system' via the field
+    // spec's insertDefault) and e2 states 'system' explicitly — both must
+    // behave identically. e3 already sits at the target role (unchanged — NO
+    // write at all, not even an updatedAt bump); e4 is DISABLED and still
+    // accepts the role (its enabled flag must not move); e5 is a second
+    // already-at-target row.
+    const a = await seedBook(store, "Book A", [
+      { title: "e1" },
+      { title: "e2", role: "system" },
+      { title: "e3", role: "user" },
+      { title: "e4", role: "assistant", enabled: false },
+      { title: "e5", role: "user" },
+    ]);
+    const b = await seedBook(store, "Book B", [{ title: "b1", role: "assistant" }]);
+    await store.setLinks(a.book.id, [{ targetType: "character", targetId: "char_owner" }]);
+    clockNow = T1;
+
+    const result = await store.bulkSetEntriesRole(a.book.id, "user", [
+      a.entries[0].id,
+      a.entries[1].id,
+      a.entries[2].id,
+      a.entries[3].id,
+      a.entries[4].id,
+      "no-such-entry",
+    ]);
+
+    expect(result).toEqual({
+      status: "done",
+      result: {
+        results: [
+          { id: a.entries[0].id, outcome: "applied" },
+          { id: a.entries[1].id, outcome: "applied" },
+          { id: a.entries[2].id, outcome: "unchanged" },
+          { id: a.entries[3].id, outcome: "applied" },
+          { id: a.entries[4].id, outcome: "unchanged" },
+          { id: "no-such-entry", outcome: "already-absent" },
+        ],
+        counts: { applied: 3, unchanged: 2, alreadyAbsent: 1, failed: 0 },
+      },
+    });
+
+    const after = await store.listEntries(a.book.id);
+    // Applied rows: role moved, stamped T1, and NOTHING else did.
+    expect(entryInvariant(after[0]!)).toEqual(entryInvariant(a.entries[0]!));
+    expect(after[0]?.role).toBe("user");
+    expect(after[0]?.updatedAt).toBe(T1);
+    expect(entryInvariant(after[1]!)).toEqual(entryInvariant(a.entries[1]!));
+    expect(after[1]?.role).toBe("user");
+    expect(after[1]?.updatedAt).toBe(T1);
+    // Unchanged rows: no write at all — byte-identical, still stamped T0.
+    expect(after[2]).toEqual(a.entries[2]!);
+    expect(after[4]).toEqual(a.entries[4]!);
+    // The DISABLED entry took the role and stayed disabled.
+    expect(entryInvariant(after[3]!)).toEqual(entryInvariant(a.entries[3]!));
+    expect(after[3]?.role).toBe("user");
+    expect(after[3]?.enabled).toBe(false);
+    expect(after[3]?.updatedAt).toBe(T1);
+    // The parent book's own flag/stamp and its links are untouched, and the
+    // other book's entry is not part of this action.
+    const bookA = await store.getLorebook(a.book.id);
+    expect(bookA?.enabled).toBe(true);
+    expect(bookA?.updatedAt).toBe(T0);
+    expect(await store.getLinks(a.book.id)).toEqual([
+      { lorebookId: a.book.id, targetType: "character", targetId: "char_owner" },
+    ] satisfies LorebookLink[]);
+    expect((await store.listEntries(b.book.id))[0]?.role).toBe("assistant");
+    expect((await store.listEntries(b.book.id)).map(entryState)).toEqual([b.entries[0]].map(entryState));
+  });
+
+  test("a wrong-book request refuses the whole batch with zero writes in both books", async () => {
+    const { store } = await mkFixture();
+    const a = await seedBook(store, "Book A", [{ title: "a1" }, { title: "a2", role: "assistant" }]);
+    const b = await seedBook(store, "Book B", [{ title: "b1", role: "assistant" }], false);
+    await store.setLinks(a.book.id, [{ targetType: "persona", targetId: "persona_owner" }]);
+    clockNow = T1;
+
+    // The domestic entry comes FIRST: an implementation that checked
+    // ownership lazily, while writing row by row, would already have
+    // re-rolled a1 by the time it reached b1. The scope check must refuse
+    // before any write, and both books must come back exactly as seeded.
+    const result = await store.bulkSetEntriesRole(a.book.id, "user", [a.entries[0].id, b.entries[0].id]);
+
+    expect(result).toEqual({ status: "conflict", conflict: "scope", foreignEntryId: b.entries[0].id });
+    expect((await store.listEntries(a.book.id)).map(entryState)).toEqual([a.entries[0], a.entries[1]].map(entryState));
+    expect((await store.listEntries(a.book.id)).map((entry) => entry.role)).toEqual(["system", "assistant"]);
+    expect((await store.listEntries(b.book.id)).map(entryState)).toEqual([b.entries[0]].map(entryState));
+    const bookA = await store.getLorebook(a.book.id);
+    expect(bookA?.enabled).toBe(true);
+    expect(bookA?.updatedAt).toBe(T0);
+    const bookB = await store.getLorebook(b.book.id);
+    expect(bookB?.enabled).toBe(false);
+    expect(bookB?.updatedAt).toBe(T0);
+    expect(await store.getLinks(a.book.id)).toEqual([
+      { lorebookId: a.book.id, targetType: "persona", targetId: "persona_owner" },
+    ] satisfies LorebookLink[]);
+  });
+
+  test("a role write persists across a DB close/reopen — the rows are the whole book (SU-5/B), no mirror to resync", async () => {
+    const { store, db, dbPath } = await mkFixture();
+    const a = await seedBook(store, "Book A", [{ title: "e1" }, { title: "e2", role: "assistant" }]);
+    clockNow = T1;
+    const result = await store.bulkSetEntriesRole(a.book.id, "user", [a.entries[0].id, a.entries[1].id]);
+    expect(result.status).toBe("done");
+
+    // Close and reopen the same file: a fresh store must read the exact
+    // persisted roles back with nothing to resync.
+    db.$client.close();
+    const reopened = await createDb(dbPath);
+    const store2 = new LorebookStore(reopened, { clock: testClock, idGenerator: testIdGen, content: null });
+
+    const entries = await store2.listEntries(a.book.id);
+    expect(entries.map((entry) => ({ id: entry.id, role: entry.role, updatedAt: entry.updatedAt }))).toEqual([
+      { id: a.entries[0].id, role: "user", updatedAt: T1 },
+      { id: a.entries[1].id, role: "user", updatedAt: T1 },
+    ]);
+    expect(entryInvariant(entries[1]!)).toEqual(entryInvariant(a.entries[1]!));
+    const bookA = await store2.getLorebook(a.book.id);
+    expect(bookA?.enabled).toBe(true);
+    expect(bookA?.updatedAt).toBe(T0);
+  });
+});
+
 // ─── LorebookStore.bulkSetLorebooksEnabled ───────────────────────────────────
 
 describe("LorebookStore.bulkSetLorebooksEnabled", () => {
@@ -387,6 +527,9 @@ describe("LorebookStore bulk actions — storage-unification SU-5/B (no mirror w
     expect(del.status).toBe("done");
     const dis = await store.bulkMutateEntries(a.book.id, "disable", [a.entries[1].id]);
     expect(dis.status).toBe("done");
+    // BLR-1's role action rides the same storage contract: rows only.
+    const role = await store.bulkSetEntriesRole(a.book.id, "user", [a.entries[1].id]);
+    expect(role.status).toBe("done");
     const flag = await store.bulkSetLorebooksEnabled([a.book.id], false);
     expect(flag.counts.applied).toBe(1);
 
@@ -395,6 +538,7 @@ describe("LorebookStore bulk actions — storage-unification SU-5/B (no mirror w
     expect((await store.listEntries(a.book.id)).map(entryState)).toEqual([
       { id: a.entries[1].id, enabled: false, updatedAt: T0 },
     ]);
+    expect((await store.listEntries(a.book.id))[0]?.role).toBe("user");
     expect((await store.getLorebook(a.book.id))?.enabled).toBe(false);
   });
 });

@@ -12,6 +12,8 @@ import {
   bulkContentResponseSchema,
   bulkContentResultSchema,
   bulkLoreEntryActionRequestSchema,
+  bulkLoreEntryActionSchema,
+  bulkLoreEntryRoleSchema,
   bulkLorebookActionRequestSchema,
 } from "../src/schemas/bulk-content-schema.js";
 
@@ -23,6 +25,9 @@ import {
  *     trimmed, control-character free) and their exact 256-ID acceptance edge;
  *   - strictness: unknown keys and unknown actions are refused;
  *   - action/enabled pairing on both lore scopes;
+ *   - BLR-1's entry-only `setRole` arm: one role of the three, no enabled
+ *     flag, and the role forbidden on the other three actions — while the
+ *     BOOK request keeps refusing `setRole` (plan: "Set role is entry-only");
  *   - the one-outcome-per-ID invariant as far as Zod reaches: unique result
  *     IDs and counts equal to the per-item tally (the request/response ID-set
  *     equality itself spans two documents and belongs to the wire layer);
@@ -143,6 +148,39 @@ describe("bulkContentActionSchema", () => {
   });
 });
 
+// --- BLR-1: the entry-only action vocabulary and the role it carries ─────────
+
+describe("bulkLoreEntryActionSchema", () => {
+  it("accepts the shared three plus setRole — setRole is entry-only, never a book action", () => {
+    for (const action of ["delete", "enable", "disable", "setRole"]) {
+      expectSuccessData(bulkLoreEntryActionSchema.safeParse(action));
+    }
+    expectReject(bulkLoreEntryActionSchema.safeParse("purge"));
+    // The book scope keeps refusing setRole (pinned above); the entry scope
+    // is the ONLY one that admits it (plan: "Set role is entry-only").
+    expect(bulkLorebookActionRequestSchema.safeParse({
+      action: "setRole",
+      lorebookIds: ["book-1"],
+      role: "user",
+    }).success).toBe(false);
+  });
+});
+
+describe("bulkLoreEntryRoleSchema", () => {
+  it("accepts exactly the three domain roles", () => {
+    for (const role of ["system", "user", "assistant"]) {
+      expectSuccessData(bulkLoreEntryRoleSchema.safeParse(role));
+    }
+  });
+
+  it("rejects any other role value — the batch action is stricter than the loose single-entry string", () => {
+    expectReject(bulkLoreEntryRoleSchema.safeParse("supervisor"));
+    expectReject(bulkLoreEntryRoleSchema.safeParse("System"));
+    expectReject(bulkLoreEntryRoleSchema.safeParse(""));
+    expectReject(bulkLoreEntryRoleSchema.safeParse(123));
+  });
+});
+
 describe("bulkLorebookActionRequestSchema", () => {
   it("parses a delete request with no enabled flag", () => {
     expectSuccessData(bulkLorebookActionRequestSchema.safeParse(validBookRequest()));
@@ -205,6 +243,98 @@ describe("bulkLoreEntryActionRequestSchema", () => {
   it("rejects an unknown action and delete carrying an enabled flag", () => {
     expectReject(bulkLoreEntryActionRequestSchema.safeParse({ ...validEntryRequest(), action: "purge" }));
     expectReject(bulkLoreEntryActionRequestSchema.safeParse({ ...validEntryRequest(), enabled: false }));
+  });
+
+  // BLR-1: the setRole arm — one role of the three plus the entry IDs of one
+  // book, and nothing else. Every pairing violation refuses the whole chunk
+  // before any write (plan row BLR-1_entry_role_action).
+  it("parses a setRole request for each of the three roles", () => {
+    for (const role of ["system", "user", "assistant"] as const) {
+      const parsed = expectSuccessData(
+        bulkLoreEntryActionRequestSchema.safeParse({
+          lorebookId: "book-1",
+          action: "setRole",
+          entryIds: ["entry-1", "entry-2"],
+          role,
+        }),
+      );
+      expect(parsed.action).toBe("setRole");
+      // Narrow the union to the setRole arm so `role` is typed and asserted.
+      if (parsed.action !== "setRole") throw new Error("expected the setRole arm");
+      expect(parsed.role).toBe(role);
+    }
+  });
+
+  it("rejects setRole without a role", () => {
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: ["entry-1"],
+    }));
+  });
+
+  it("rejects an invalid role on setRole", () => {
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: ["entry-1"],
+      role: "supervisor",
+    }));
+  });
+
+  it("rejects setRole carrying an enabled flag, and the flag actions carrying a role", () => {
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: ["entry-1"],
+      role: "user",
+      enabled: true,
+    }));
+    for (const action of ["delete", "enable", "disable"]) {
+      expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+        lorebookId: "book-1",
+        action,
+        entryIds: ["entry-1"],
+        ...(action === "delete" ? {} : { enabled: action === "enable" }),
+        role: "user",
+      }));
+    }
+  });
+
+  it("rejects an unknown key on the setRole arm and a setRole request without the book scope key", () => {
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: ["entry-1"],
+      role: "user",
+      extra: 1,
+    }));
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      action: "setRole",
+      entryIds: ["entry-1"],
+      role: "user",
+    }));
+  });
+
+  it("rejects empty, duplicate and over-limit entry ID lists on the setRole arm", () => {
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: [],
+      role: "user",
+    }));
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: ["entry-1", "entry-1"],
+      role: "user",
+    }));
+    expectReject(bulkLoreEntryActionRequestSchema.safeParse({
+      lorebookId: "book-1",
+      action: "setRole",
+      entryIds: idBatch(BULK_CONTENT_MAX_IDS + 1),
+      role: "user",
+    }));
   });
 });
 

@@ -63,12 +63,13 @@ export interface LorebookRuntimeApi {
 	createLoreEntry: (lorebookId: string, body: Record<string, unknown>) => Promise<LoreEntry>;
 	updateLoreEntry: (lorebookId: string, entryId: string, body: Record<string, unknown>) => Promise<LoreEntry>;
 	deleteLoreEntry: (lorebookId: string, entryId: string) => Promise<void>;
-	/** Bulk delete / enable / disable of selected entries of ONE book (BC-22;
-	 *  request is BC-11's `bulkLoreEntryActionRequestSchema`). `lorebookId` is
-	 *  the explicit scope key — the route cross-checks the body's copy against
-	 *  the path before admitting rows; the store re-checks ownership inside the
-	 *  write transaction, so a foreign ID refuses the whole request with zero
-	 *  writes (the typed `scope` conflict arm). */
+	/** Bulk delete / enable / disable of selected entries of ONE book, or set
+	 *  ONE prompt role on them (BC-22 + BLR-1; request is BC-11's
+	 *  `bulkLoreEntryActionRequestSchema`, a discriminated union on `action`).
+	 *  `lorebookId` is the explicit scope key — the route cross-checks the
+	 *  body's copy against the path before admitting rows; the store re-checks
+	 *  ownership inside the write transaction, so a foreign ID refuses the
+	 *  whole request with zero writes (the typed `scope` conflict arm). */
 	bulkMutateLoreEntries: (lorebookId: string, body: BulkLoreEntryActionRequest) => Promise<BulkContentResponse>;
 	listLoreEntries: (lorebookId: string) => Promise<LoreEntry[]>;
 	reorderLoreEntries: (lorebookId: string, updates: Array<{ id: string; sortOrder: number; position?: string }>) => Promise<LoreEntry[]>;
