@@ -231,6 +231,19 @@ function extractRunnerSummary(stdout: string, stderr: string): string | null {
 	return hits.length === 0 ? null : hits.join("\n");
 }
 
+// Temporary PR #72 Windows probe: lift only fixed-shape, bounded test records
+// independently of Bun's per-section excerpt, which can discard pre-timeout lines.
+const VAULT_TRACE_PATTERN = /^\[vault-trace\] fixture=\d{1,4} id=\d{1,4} op=(?:stage|read|verify) phase=(?:begin|ok|missing|unsafe|oversized|rejected) elapsed_ms=\d{1,9}$/;
+const MAX_VAULT_TRACE_LINES = 512;
+
+function extractVaultTrace(stdout: string, stderr: string): string | null {
+	const hits = [...stdout.split("\n"), ...stderr.split("\n")].filter((line) => VAULT_TRACE_PATTERN.test(line));
+	if (hits.length === 0) return null;
+	return ["Windows vault operation trace:", ...hits.slice(0, MAX_VAULT_TRACE_LINES),
+		...(hits.length > MAX_VAULT_TRACE_LINES ? ["... vault trace limit reached"] : []),
+	].join("\n");
+}
+
 function formatFailure(result: TestSuiteResult): string {
 	const stdout = stripTerminalControls(result.stdout);
 	const stderr = stripTerminalControls(result.stderr);
@@ -245,6 +258,7 @@ function formatFailure(result: TestSuiteResult): string {
 	const actionable = [
 		verdictSummary,
 		runnerSummary,
+		result.name === "api" ? extractVaultTrace(stdout, stderr) : null,
 		stdoutActionable,
 		stderrActionable,
 		stdoutActionable === null ? extractBunSummary(stdout) : null,

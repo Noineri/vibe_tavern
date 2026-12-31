@@ -26,6 +26,24 @@ describe("final test report", () => {
 		},
 	] as const satisfies readonly TestSuiteResult[];
 
+	test("retains bounded allowlisted vault traces before a timeout in a truncated diagnostic block", () => {
+		const trace = "[vault-trace] fixture=1 id=2 op=read phase=begin elapsed_ms=120";
+		const report = formatTestReport([{
+			name: "api", exitCode: 1, durationMs: 45_000, stdout: "", stderr: [
+				"services/api/test/provider-oauth-vault.test.ts:",
+				...Array.from({ length: 70 }, (_, index) => `noise ${index} ${"x".repeat(80)}`),
+				trace,
+				"[vault-trace] fixture=1 id=2 op=read phase=begin elapsed_ms=120 secret=unsafe",
+				...Array.from({ length: 70 }, (_, index) => `more noise ${index} ${"x".repeat(80)}`),
+				"(fail) vault > timed out", " 1 fail",
+			].join("\n"),
+		}]);
+		expect(report).toContain("... diagnostic output truncated after");
+		expect(report).toContain(trace);
+		expect(report).not.toContain("secret=unsafe");
+		expect(report).toContain("Suites: 0 passed, 1 failed");
+	});
+
 	test("prints every JUnit blocking failure even when Bun diagnostics are truncated", () => {
 		const blocking = Array.from({ length: 39 }, (_, i) => ({
 			file: `test/case-${i}.test.ts`, name: `suite > case ${i}`, message: `failure ${i}`,

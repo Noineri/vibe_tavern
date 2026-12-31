@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb, ProviderOAuthStore } from "@vibe-tavern/db";
 import { createProviderOAuthVault, PROVIDER_OAUTH_VAULT_DIRECTORY, type ProviderOAuthCredentialRecord } from "../src/domain/providers/siwc/provider-oauth-vault.js";
+import { runWindowsVaultOperation } from "../src/domain/providers/siwc/provider-oauth-vault-windows.js";
 import { snapshotDatabase } from "../src/domain/update/update-db-snapshot.js";
 
 const CREDS = {
@@ -13,10 +14,36 @@ const CREDS = {
 } satisfies ProviderOAuthCredentialRecord;
 const HOST_ID = /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+let fixtureSequence = 0;
+let operationSequence = 0;
+let traceRecords = 0;
+const traceEnabled = process.platform === "win32" && (Boolean(process.env.CI) || process.env.VT_VAULT_TRACE === "1");
+
 async function createFixture() {
   const dataDir = await mkdtemp(join(tmpdir(), "vt-siwc-vault-"));
   const root = join(dataDir, PROVIDER_OAUTH_VAULT_DIRECTORY);
-  return { dataDir, root, vault: createProviderOAuthVault(dataDir) };
+  const fixture = ++fixtureSequence;
+  const started = performance.now();
+  const windowsOperation: typeof runWindowsVaultOperation = async (...args) => {
+    const id = ++operationSequence;
+    const record = (phase: "begin" | "ok" | "missing" | "unsafe" | "oversized" | "rejected") => {
+      if (!traceEnabled || traceRecords >= 512 || fixture > 9999 || id > 9999) return;
+      traceRecords++;
+      const elapsed = Math.min(999999999, Math.floor(performance.now() - started));
+      console.error(`[vault-trace] fixture=${fixture} id=${id} op=${args[2]} phase=${phase} elapsed_ms=${elapsed}`);
+    };
+    record("begin");
+    try {
+      const result = await runWindowsVaultOperation(...args);
+      record(result.kind);
+      return result;
+    } catch (error) {
+      record("rejected");
+      throw error;
+    }
+  };
+  const reopen = () => createProviderOAuthVault(dataDir, { windowsOperation });
+  return { dataDir, root, vault: reopen(), reopen };
 }
 
 /** Native NTFS reader/check separate from the code under test. No fixture credentials go to a command line. */
@@ -59,20 +86,20 @@ const GRANT_EVERYONE_READ = `
 
 describe("local provider credential vault", () => {
   test("creates a single independent UUIDv4 host ID even on overlapping first use and restart", async () => {
-    const { dataDir, root, vault } = await createFixture();
-    const other = createProviderOAuthVault(dataDir);
+    const { root, vault, reopen } = await createFixture();
+    const other = reopen();
     const [first, simultaneous] = await Promise.all([vault.getHostId(), other.getHostId()]);
     expect(first).toMatch(HOST_ID);
     expect(simultaneous).toBe(first);
-    expect(await createProviderOAuthVault(dataDir).getHostId()).toBe(first);
+    expect(await reopen().getHostId()).toBe(first);
     expect(await readdir(root)).toEqual(["host-id"]);
     expect(await (await createFixture()).vault.getHostId()).not.toBe(first);
   });
 
   test("round-trips and atomically replaces a complete set with no staging files left", async () => {
-    const { dataDir, root, vault } = await createFixture();
+    const { root, vault, reopen } = await createFixture();
     await vault.save(CREDS);
-    const reopened = createProviderOAuthVault(dataDir);
+    const reopened = reopen();
     expect(await reopened.read(CREDS.registrationId)).toEqual(CREDS);
     const replacement = { ...CREDS, accessToken: "next-access-marker", refreshToken: "next-refresh-marker", scopes: ["openid"], expiresAt: "2026-12-02T13:42:00.000Z" };
     const [concurrent] = await Promise.all([reopened.read(CREDS.registrationId), vault.save(replacement)]);
