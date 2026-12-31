@@ -5284,5 +5284,21 @@
   "quota_chat_cache_hint_learned_one": "Learned from {count} earlier request on this route: {percent}% still hit within this time. An estimate, not a provider expiry.",
   "quota_chat_cache_hint_learned_other": "Learned from {count} earlier requests on this route: {percent}% still hit within this time. An estimate, not a provider expiry.",
   "quota_chat_cache_hint_learning_one": "Learning the cache lifetime on this route — {count} earlier request so far.",
-  "quota_chat_cache_hint_learning_other": "Learning the cache lifetime on this route — {count} earlier requests so far."
+  "quota_chat_cache_hint_learning_other": "Learning the cache lifetime on this route — {count} earlier requests so far.",
+  "bulk_selection_select_all": "Select all",
+  "bulk_selection_deselect_all": "Deselect all",
+  "bulk_selection_all": "All",
+  "bulk_selection_count": "{selected} of {total}",
+  "bulk_selection_clear": "Clear selection",
+  "bulk_selection_count_clear_aria": "Selected {selected} of {total}. Clear selection",
+  "bulk_selection_exit": "Exit selection",
+  "bulk_confirm_scope_count": "{scope} · {n} selected",
+  "bulk_confirm_irreversible": "This cannot be undone.",
+  "bulk_conflict_scope": "The selected items no longer match the current scope. Nothing was changed. Refresh and review your selection.",
+  "bulk_conflict_busy": "Another operation is currently running here. Nothing was changed. Wait for it to finish and try again.",
+  "bulk_failure_busy": "Busy — try again after the active operation finishes.",
+  "bulk_failure_constraint": "Cannot be changed right now due to an ownership or safety rule.",
+  "bulk_failure_internal": "Failed due to an unexpected error.",
+  "bulk_warning_cascaded_children": "Related child items were also removed.",
+  "bulk_warning_dangling_refs_cleaned": "References to removed items were cleaned up."
 }

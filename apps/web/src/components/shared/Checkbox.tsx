@@ -3,6 +3,8 @@ import { cn } from "../../lib/cn.js";
 
 interface CheckboxProps extends Omit<React.HTMLAttributes<HTMLElement>, "onChange" | "checked"> {
   checked: boolean;
+  /** Render the mixed/indeterminate state (`aria-checked="mixed"` + horizontal dash). */
+  indeterminate?: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
   id?: string;
@@ -26,7 +28,9 @@ interface CheckboxProps extends Omit<React.HTMLAttributes<HTMLElement>, "onChang
  * trigger handler and our toggle handler run.
  */
 export const Checkbox = forwardRef<HTMLButtonElement | HTMLDivElement, CheckboxProps>(
-  function Checkbox({ checked, onChange, disabled, id, className, label, inline = false, onClick, ...rest }, ref) {
+  function Checkbox({ checked, indeterminate = false, onChange, disabled, id, className, label, inline = false, onClick, ...rest }, ref) {
+    const ariaChecked: boolean | "mixed" = indeterminate ? "mixed" : checked;
+    const isFilled = checked || indeterminate;
     const handleClick: React.MouseEventHandler<HTMLElement> = (e) => {
       onClick?.(e);
       if (e.defaultPrevented) return;
@@ -37,33 +41,43 @@ export const Checkbox = forwardRef<HTMLButtonElement | HTMLDivElement, CheckboxP
       <span
         className={cn(
           "relative flex h-[18px] min-w-[18px] items-center justify-center rounded-full border transition-[border-color,background-color] duration-150 ease-out",
-          checked
+          isFilled
             ? "border-accent bg-accent/15"
             : "border-border bg-s3",
           disabled && "pointer-events-none opacity-40",
         )}
       >
-        {/* Checkmark cross-fade: opacity + scale + blur per the contextual
-            icon-animation spec (scale 0.25→1, opacity 0→1, blur 4px→0).
-            cubic-bezier(0.2,0,0,1) approximates a spring without bounce. */}
+        {/* Checkmark / indeterminate dash cross-fade: opacity + scale + blur per
+            the contextual icon-animation spec (scale 0.25→1, opacity 0→1,
+            blur 4px→0). cubic-bezier(0.2,0,0,1) approximates a spring without bounce. */}
         <svg
           viewBox="0 0 12 12"
           fill="none"
+          aria-hidden="true"
           className={cn(
             "h-2.5 w-2.5 transition-[opacity,transform,filter] duration-300 ease-out",
-            checked
+            isFilled
               ? "text-accent scale-100 opacity-100 blur-0"
               : "text-transparent scale-[0.25] opacity-0 blur-[4px]",
           )}
           style={{ transitionTimingFunction: 'cubic-bezier(0.2, 0, 0, 1)' }}
         >
-          <path
-            d="M2.5 6L5 8.5L9.5 3.5"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
+          {indeterminate ? (
+            <path
+              d="M3 6H9"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          ) : (
+            <path
+              d="M2.5 6L5 8.5L9.5 3.5"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
         </svg>
       </span>
     );
@@ -76,7 +90,7 @@ export const Checkbox = forwardRef<HTMLButtonElement | HTMLDivElement, CheckboxP
         <button type="button"
           ref={ref as React.Ref<HTMLButtonElement>}
           role="checkbox"
-          aria-checked={checked}
+          aria-checked={ariaChecked}
           id={id}
           disabled={disabled}
           onClick={handleClick}
@@ -100,8 +114,9 @@ export const Checkbox = forwardRef<HTMLButtonElement | HTMLDivElement, CheckboxP
     );
     const sharedProps = {
       role: "checkbox",
-      "aria-checked": checked,
-      tabIndex: 0,
+      "aria-checked": ariaChecked,
+      "aria-disabled": disabled || undefined,
+      tabIndex: disabled ? -1 : 0,
       onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
         if (!disabled && (event.key === " " || event.key === "Enter")) {
           event.preventDefault();

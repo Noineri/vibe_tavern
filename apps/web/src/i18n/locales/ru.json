@@ -5430,5 +5430,21 @@
   "quota_chat_cache_hint_learning_one": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдение.",
   "quota_chat_cache_hint_learning_few": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдения.",
   "quota_chat_cache_hint_learning_many": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений.",
-  "quota_chat_cache_hint_learning_other": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений."
+  "quota_chat_cache_hint_learning_other": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений.",
+  "bulk_selection_select_all": "Выбрать все",
+  "bulk_selection_deselect_all": "Снять все",
+  "bulk_selection_all": "Все",
+  "bulk_selection_count": "{selected} из {total}",
+  "bulk_selection_clear": "Снять выделение",
+  "bulk_selection_count_clear_aria": "Выбрано {selected} из {total}. Снять выделение",
+  "bulk_selection_exit": "Выйти из режима выбора",
+  "bulk_confirm_scope_count": "{scope} · выбрано {n}",
+  "bulk_confirm_irreversible": "Это действие нельзя отменить.",
+  "bulk_conflict_scope": "Выбранные элементы больше не относятся к текущей области. Ничего не изменилось. Обновите список и проверьте выбор.",
+  "bulk_conflict_busy": "Здесь сейчас выполняется другая операция. Ничего не изменилось. Дождитесь её завершения и повторите попытку.",
+  "bulk_failure_busy": "Занято — повторите попытку после завершения текущей операции.",
+  "bulk_failure_constraint": "Нельзя изменить сейчас из-за правила владения или целостности.",
+  "bulk_failure_internal": "Не удалось выполнить из-за непредвиденной ошибки.",
+  "bulk_warning_cascaded_children": "Связанные вложенные элементы также были удалены.",
+  "bulk_warning_dangling_refs_cleaned": "Ссылки на удалённые элементы были очищены."
 }

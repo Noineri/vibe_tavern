@@ -5284,5 +5284,21 @@
   "message_editor_selection_save_error": "无法保存编辑器的模型选择，请重新选择后重试。",
   "agent_tool_read_skill_file": "读取技能文件",
   "agent_tool_unknown": "未知工具",
-  "sidechat_search_pending_caption": "正在搜索：{query}"
+  "sidechat_search_pending_caption": "正在搜索：{query}",
+  "bulk_selection_select_all": "全选",
+  "bulk_selection_deselect_all": "取消全选",
+  "bulk_selection_all": "全选",
+  "bulk_selection_count": "{selected} / {total}",
+  "bulk_selection_clear": "清除选择",
+  "bulk_selection_count_clear_aria": "已选 {selected} / {total}。清除选择",
+  "bulk_selection_exit": "退出选择",
+  "bulk_confirm_scope_count": "{scope} · 已选 {n}",
+  "bulk_confirm_irreversible": "此操作无法撤销。",
+  "bulk_conflict_scope": "所选项目不再属于当前范围。未做任何更改。请刷新并重新检查选择。",
+  "bulk_conflict_busy": "此处正在执行另一项操作。未做任何更改。请等待其完成后重试。",
+  "bulk_failure_busy": "正忙——请在当前操作完成后重试。",
+  "bulk_failure_constraint": "受归属或完整性规则限制，当前无法更改。",
+  "bulk_failure_internal": "由于意外错误，操作失败。",
+  "bulk_warning_cascaded_children": "关联的子项也已一并移除。",
+  "bulk_warning_dangling_refs_cleaned": "指向已移除项目的引用已清理。"
 }
