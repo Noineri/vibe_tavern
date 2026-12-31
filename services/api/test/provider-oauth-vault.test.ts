@@ -26,15 +26,17 @@ async function createFixture() {
   const started = performance.now();
   const windowsOperation: typeof runWindowsVaultOperation = async (...args) => {
     const id = ++operationSequence;
-    const record = (phase: "begin" | "ok" | "missing" | "unsafe" | "oversized" | "rejected") => {
+    // Begin/results use fixture-relative time; native phases use operation-relative
+    // parent time or child stopwatch time, identified by their fixed phase names.
+    const record = (phase: string, duration?: number) => {
       if (!traceEnabled || traceRecords >= 512 || fixture > 9999 || id > 9999) return;
       traceRecords++;
-      const elapsed = Math.min(999999999, Math.floor(performance.now() - started));
+      const elapsed = Math.min(999999999, Math.floor(duration ?? (performance.now() - started)));
       console.error(`[vault-trace] fixture=${fixture} id=${id} op=${args[2]} phase=${phase} elapsed_ms=${elapsed}`);
     };
     record("begin");
     try {
-      const result = await runWindowsVaultOperation(...args);
+      const result = await runWindowsVaultOperation(args[0], args[1], args[2], args[3], args[4], traceEnabled ? (phase, elapsed) => record(phase, elapsed) : undefined);
       record(result.kind);
       return result;
     } catch (error) {
