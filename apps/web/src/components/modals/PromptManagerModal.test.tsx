@@ -937,7 +937,10 @@ describe("PromptManagerModal — regex copy & export (R-12)", () => {
     createRegexPresetMock.mockResolvedValue({ ...fullRecord("rx_2", "copy"), id: brandId<RegexPresetId>("rx_2") });
 
     // Footer action on the SELECTED rule (auto-selected first) — desktop span.
-    const copyBtn = within(view.baseElement).getByText("promptManager.regex.copy");
+    // Wait for the settled state: list loaded + first rule auto-selected +
+    // footer rendered (Bun 1.5 commits the async render after the fetch-call
+    // wait resolves — the old runner timing hid this flush).
+    const copyBtn = await waitFor(() => within(view.baseElement).getByText("promptManager.regex.copy"));
     fireEvent.click(copyBtn);
 
     await waitFor(() => {
@@ -966,8 +969,10 @@ describe("PromptManagerModal — regex copy & export (R-12)", () => {
   test("export downloads an ST-compatible array-of-one JSON with the safe filename", async () => {
     const view = await openRegexTabWith([fullRecord("rx_1", "Alpha Strip")]);
 
-    // Footer action on the SELECTED rule — desktop span.
-    const exportBtn = within(view.baseElement).getByText("promptManager.regex.export");
+    // Footer action on the SELECTED rule — desktop span. Settled-state wait:
+    // the footer renders only after the async list render commits (see the
+    // copy test above).
+    const exportBtn = await waitFor(() => within(view.baseElement).getByText("promptManager.regex.export"));
     fireEvent.click(exportBtn);
 
     await waitFor(() => {
@@ -1223,6 +1228,9 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
   test("Profile text edits debounce and coalesce into one autosave", async () => {
     const view = await openRegexTab([profileRecord("p1", "Bundle")], []);
     const q = within(view.baseElement);
+    // Settled-state wait: the profile list renders after an async commit
+    // (Bun 1.5 lands it past the fetch-call wait in openRegexTab).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     await act(async () => { const profile = q.getAllByText("Bundle")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     const name = await waitFor(() => q.getByDisplayValue("Bundle")) as HTMLInputElement;
     jest.useFakeTimers();
@@ -1245,6 +1253,8 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
   test("Profile discrete controls save immediately", async () => {
     const view = await openRegexTab([profileRecord("p1", "Bundle")], []);
     const q = within(view.baseElement);
+    // Settled-state wait (see the debounce test above).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     await act(async () => { const profile = q.getAllByText("Bundle")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     const toggle = await waitFor(() => q.getByRole("switch", { name: "promptManager.regex.fieldActive" }));
 
@@ -1257,6 +1267,8 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
     updateRegexProfileMock.mockRejectedValueOnce(new Error("offline"));
     const view = await openRegexTab([profileRecord("p1", "Bundle")], []);
     const q = within(view.baseElement);
+    // Settled-state wait (see the debounce test above).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     await act(async () => { const profile = q.getAllByText("Bundle")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     const toggle = await waitFor(() => q.getByRole("switch", { name: "promptManager.regex.fieldActive" }));
 
@@ -1272,6 +1284,8 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
     const rule = regexRecord("rule-1", "Standalone");
     const view = await openRegexTab([profileRecord("p1", "Bundle")], [rule]);
     const q = within(view.baseElement);
+    // Settled-state wait (see the debounce test above).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     await act(async () => { const profile = q.getAllByText("Bundle")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     fireEvent.change(await waitFor(() => q.getByDisplayValue("Bundle")), { target: { value: "Renamed" } });
 
@@ -1290,6 +1304,8 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
     updateRegexProfileMock.mockImplementationOnce(() => new Promise<RegexProfileRecord>((resolve) => { resolveSave = resolve; }));
     const view = await openRegexTab([profileRecord("p1", "Bundle")], []);
     const q = within(view.baseElement);
+    // Settled-state wait (see the debounce test above).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     await act(async () => { const profile = q.getAllByText("Bundle")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     fireEvent.change(await waitFor(() => q.getByDisplayValue("Bundle")), { target: { value: "Renamed" } });
 
@@ -1304,6 +1320,8 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
   test("Profile Export and Delete live only in the footer, and Export disables when empty", async () => {
     const emptyView = await openRegexTab([profileRecord("p1", "Empty")], []);
     const emptyQuery = within(emptyView.baseElement);
+    // Settled-state wait (see the debounce test above).
+    await waitFor(() => expect(emptyQuery.getAllByText("Empty")[0]).toBeTruthy());
     await act(async () => { const profile = emptyQuery.getAllByText("Empty")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     const editor = await waitFor(() => emptyQuery.getByTestId("regex-profile-editor"));
     expect(within(editor).queryByText("promptManager.regex.profileExport")).toBeNull();
@@ -1313,6 +1331,9 @@ describe("PromptManagerModal — regex profile pane & member chip (R-13c)", () =
     cleanup();
     const memberView = await openRegexTab([profileRecord("p2", "Filled")], [regexRecord("member", "Member", "p2")]);
     const memberQuery = within(memberView.baseElement);
+    // Settled-state wait for the second mount too — the same async commit
+    // applies here (it was masked by the first half failing).
+    await waitFor(() => expect(memberQuery.getAllByText("Filled")[0]).toBeTruthy());
     await act(async () => { const profile = memberQuery.getAllByText("Filled")[0]; fireEvent.pointerDown(profile); fireEvent.click(profile); });
     await waitFor(() => expect(memberQuery.getByText("promptManager.regex.profileExport").getAttribute("aria-disabled")).toBeNull());
     expect(memberQuery.getByText("promptManager.regex.profileDelete")).toBeTruthy();
@@ -1447,6 +1468,9 @@ describe("PromptManagerModal — manual rule drafts (RXU-14)", () => {
 
     // Owner ruling 2026-10-09: the list carries no duplicate quick-create —
     // the draft opens through the Profile pane's «Create Rule» action.
+    // Settled-state wait: the profile row renders after an async commit
+    // (Bun 1.5 lands it past the fetch-call wait in openRegexTab).
+    await waitFor(() => expect(q.getAllByText("Bundle")[0]).toBeTruthy());
     const profileEntry = q.getAllByText("Bundle")[0]!;
     await act(async () => { fireEvent.pointerDown(profileEntry); fireEvent.click(profileEntry); });
     await waitFor(() => expect(q.getByRole("button", { name: "promptManager.regex.createRule" })).toBeTruthy());
