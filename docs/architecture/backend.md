@@ -973,8 +973,11 @@ The recovery screen stages a restore the same way from archives already on disk 
 
 The layout is a cross-unit contract (`backup-manifest.ts` — changing it is an escalation, not a choice): `manifest.json` at the root, the database as `vibe-tavern.db` at the root, every included data-dir file at its data-dir-relative path with forward slashes, and no directory entries.
 The database travels as a consistent single-file snapshot — `VACUUM INTO` through `vacuumIntoWithRetry` (`services/api/src/domain/update/update-db-snapshot.ts`), the core the updater's pre-update snapshot uses — so the live database is only ever opened read-only.
-`createVtBackup` (`backup-service.ts`) builds the archive as a stream, one 256 KiB chunk per pull, so memory stays bounded on a large install; already-compressed media (images, audio, video) is stored, everything else deflated.
-Its temp snapshot sits at `<dataDir>/backups/.tmp-vtbackup-<stamp>-<random>.db` — inside the excluded `backups/` folder and under the excluded `.tmp-` prefix — and is removed on every exit path.
+`createVtBackup` (`backup-service.ts`) packs the archive with `Bun.Archive` (Bun 1.5) through the one `packBackupArchive` core the automatic backup shares: every entry is read from its disk file as it is packed, so memory stays bounded on a large install — a 243 MiB peak on a measured 2.97 GB library.
+Bun decides per entry how it is stored — deflate for whatever shrinks, store for a small file that does not.
+Bun 1.5 has no streaming-output form for an archive, so the zip is written to `<dataDir>/backups/.tmp-vtbackup-<stamp>-<random>.zip` first, inside the excluded `backups/` folder and under the excluded `.tmp-` prefix, then streamed to the download and removed on every exit path; a download therefore needs free space for the archive, and a full disk is refused as `insufficient_space`.
+Its snapshot sits beside it at `.tmp-vtbackup-<stamp>-<random>.db` under the same prefix and is removed as soon as the zip carries its bytes.
+Archives the earlier fflate writer produced still validate and restore (`services/api/test/backup-writer-parity.test.ts`).
 A download is named `vibe-tavern-<timestamp>.vtbackup` by default.
 
 The manifest is written last, because it carries every other entry's size and SHA-256: `formatVersion` (`BACKUP_FORMAT_VERSION = 1`), `kind`, `vtVersion`, `createdAt`, `sourcePlatform`, `secretsIncluded`, `tracesIncluded`, the snapshot's own migration fact (`lastMigrationCreatedAt`, `appliedMigrationCount`) and `skippedEntries`.
