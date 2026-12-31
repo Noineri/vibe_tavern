@@ -86,7 +86,9 @@ export async function packPortraits(dataDir: string, snapshotPath: string, liveD
 	const add = async (source: string, path: string) => {
 		if (isExcludedDataDirPath(source) || isExcludedDataDirPath(path) || isLiveDbDataDirPath(source, dbRelative)) return;
 		const absolutePath = join(dataDir, ...source.split("/"));
-		if ((await localEntry(absolutePath))?.isFile()) packed.push({ path, absolutePath, stored: true });
+		// Compression is Bun.Archive's per-entry decision now (the auto-store
+		// rule) — the retired `stored: true` image flag has nowhere to ride.
+		if ((await localEntry(absolutePath))?.isFile()) packed.push({ path, absolutePath });
 	};
 	const assets = new Set<string>();
 	const personasSafe = (await localEntry(join(dataDir, "personas")))?.isDirectory() === true;

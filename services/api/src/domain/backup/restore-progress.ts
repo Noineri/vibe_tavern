@@ -62,9 +62,9 @@
  * reorder a step: every public mutator runs its mutation under a guard that
  * swallows anything at all, so a bug here — or a reporter handed to one of
  * the counting loops that throws — never reaches a stager's outcome. (The
- * loops guard their side too: archive-extract.ts and BackupArchivePump wrap
- * the observer invocation, so a throwing observer cannot break the
- * extraction or the pack.) A report naming a step the declaration does not
+ * loops guard their side too: archive-extract.ts and the backup pack's
+ * checksum pass wrap the observer invocation, so a throwing observer cannot
+ * break the extraction or the pack.) A report naming a step the declaration does not
  * carry is dropped the same way — the display can never gain or lose a step.
  *
  * A begin while a preparation is already tracked returns false — the caller

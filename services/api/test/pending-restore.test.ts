@@ -37,7 +37,8 @@ import { Database } from "bun:sqlite";
 import { unzipSync, zipSync } from "fflate";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
-import { BackupArchivePump, SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
+import { SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
+import { BACKUP_FORMAT_VERSION } from "../src/domain/backup/backup-manifest.js";
 import { vacuumIntoWithRetry } from "../src/domain/update/update-db-snapshot.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
@@ -923,11 +924,12 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 	}, SLOW_TEST_TIMEOUT_MS);
 
 	/** Stage a LEGACY db-only archive — the shape the automatic backup wrote
-	 *  before OF-4 (the shared pump's one-entry list under the old kind) —
+	 *  before OF-4 (the retired writer's one-entry list under the old kind) —
 	 *  through the real create pieces, into the target's staged upload
-	 *  layout, and return the marker. Hand-built because `runAutomaticBackup`
-	 *  now writes the db-and-files kind: the OLD archives' restore contract
-	 *  must keep working unchanged. */
+	 *  layout, and return the marker. Hand-built with fflate because
+	 *  `runAutomaticBackup` now writes the db-and-files kind through the
+	 *  Bun.Archive writer (the retired `BackupArchivePump` is gone): the OLD
+	 *  archives' restore contract must keep working unchanged. */
 	async function stageLegacyDbOnlyInto(source: InstallFixture, target: InstallFixture): Promise<PendingRestoreMarker> {
 		const uploadId = randomUUID();
 		const uploadDir = join(target.stagingRoot, uploadId);
@@ -936,24 +938,25 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		await vacuumIntoWithRetry(source.dbPath, tempSnapshotPath);
 		try {
 			const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
-			const pump = new BackupArchivePump(
-				[{ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false }],
-				[],
-				tempSnapshotPath,
-				{
-					kind: "db-only",
-					vtVersion: VT_VERSION,
-					createdAt: FIXED_NOW.toISOString(),
-					sourcePlatform: process.platform,
-					secretsIncluded: true,
-					tracesIncluded: false,
-					migration,
-				},
-			);
-			await writeArchiveToFile(pump.stream(), stagedUploadArchivePath(target.dataDir, uploadId));
+			const snapshotBytes = new Uint8Array(await readFile(tempSnapshotPath));
+			const manifest = {
+				formatVersion: BACKUP_FORMAT_VERSION,
+				kind: "db-only",
+				vtVersion: VT_VERSION,
+				lastMigrationCreatedAt: migration.lastMigrationCreatedAt,
+				appliedMigrationCount: migration.appliedMigrationCount,
+				createdAt: FIXED_NOW.toISOString(),
+				sourcePlatform: process.platform,
+				secretsIncluded: true,
+				tracesIncluded: false,
+				entries: [{ path: SNAPSHOT_ARCHIVE_NAME, size: snapshotBytes.byteLength, sha256: sha(snapshotBytes) }],
+				skippedEntries: [],
+			};
+			const bytes = zipSync({ [SNAPSHOT_ARCHIVE_NAME]: snapshotBytes, "manifest.json": utf8(`${JSON.stringify(manifest, null, 2)}\n`) });
+			await writeFile(stagedUploadArchivePath(target.dataDir, uploadId), bytes);
 		} finally {
-			// The pump's own exit paths remove the temp snapshot; this is the
-			// belt for a failure before the stream ever pulled.
+			// The retired pump's exit paths removed the temp snapshot; this is
+			// the belt for a failure anywhere above.
 			await rm(tempSnapshotPath, { force: true });
 		}
 		await stageReplaceRestore({

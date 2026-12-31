@@ -137,10 +137,12 @@ export function manifest(version: string = VERSION) {
 		bugs: { url: "https://github.com/Noineri/vibe_tavern/issues" },
 		keywords: ["ai", "roleplay", "llm", "self-hosted", "sillytavern", "chat"],
 		// Android 10-12 users run this package on Termux's patched `bun`
-		// (termux-packages/packages/bun, 1.4.4 on 2026-10-27); a floor above
-		// that version breaks the Termux path documented in docs/android-setup.md.
-		// 1.4.3+ is required: provider proxies rely on `respectNoProxy: false`.
-		engines: { bun: ">=1.4.4" },
+		// (termux-packages/packages/bun): TERMUX_PKG_VERSION is 1.5.0 since
+		// 2026-12-20 and the published aarch64 package is 1.5.0, so the Termux
+		// path documented in docs/android-setup.md gets 1.5.0 with pkg upgrade.
+		// The floor is 1.5.0 because the code now runs on 1.5.0. 1.4.3+ was the
+		// earlier floor: provider proxies rely on `respectNoProxy: false`.
+		engines: { bun: ">=1.5.0" },
 		publishConfig: { access: "public" },
 	};
 }

@@ -33,7 +33,7 @@
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { VERSION } from "./_version.js";
-import { serverCompileBuildOptions } from "./_server-compile.js";
+import { serverCompileBuildOptions, serverCompileTrimOptions } from "./_server-compile.js";
 import { composeWindowsPayload, repoWindowsPayloadSources, verifyAndShipWindowsPayload } from "./_windows-payload.js";
 import { WINDOWS_EXECUTABLE_NAME } from "../services/api/src/domain/data-directory/windows-payload-inventory.js";
 import { writeFreshInstallSeed } from "../services/api/src/server/data-directory/fresh-install-seed.js";
@@ -129,6 +129,9 @@ async function main() {
 				VIBE_TAVERN_VERSION: `"${VERSION}"`,
 			},
 			compile: {
+				// Trim is a compile-level option in the Bun.build API — spread from
+				// the shared const (see _server-compile.ts for the trim rationale).
+				...serverCompileTrimOptions,
 				outfile,
 				windows: {
 					icon: iconPath,
