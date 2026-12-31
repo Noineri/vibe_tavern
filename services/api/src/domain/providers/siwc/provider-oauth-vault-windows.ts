@@ -29,10 +29,12 @@ try {
   if ($root -notmatch '^[A-Za-z]:\\') { throw 'Not a local drive path' }
   $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
   if ($drive.DriveType -notin @('Fixed', 'Removable') -or $drive.DriveFormat -notin @('NTFS', 'ReFS')) { throw 'Cannot prove local ACL support' }
+  Trace-Phase 'drive'
   $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  Trace-Phase 'sid'
   for ($dir = [IO.Path]::GetDirectoryName($root); $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
-    $parent = Get-Item -LiteralPath $dir -Force
-    if (-not $parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected parent' }
+    $attributes = [IO.File]::GetAttributes($dir)
+    if (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected parent' }
   }
 
   Trace-Phase 'parents'
@@ -44,9 +46,9 @@ try {
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inheritance, 'None', 'Allow'))
     [void][IO.Directory]::CreateDirectory($root, $security)
   }
-  $directory = Get-Item -LiteralPath $root -Force
-  if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault directory' }
-  Assert-OwnerOnly ($directory.GetAccessControl())
+  $attributes = [IO.File]::GetAttributes($root)
+  if (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault directory' }
+  Assert-OwnerOnly ([IO.Directory]::GetAccessControl($root))
 
   if ($op -eq 'stage') {
     $security = [Security.AccessControl.FileSecurity]::new()
@@ -61,8 +63,8 @@ try {
       $stream.Flush($true)
     } finally { $stream.Dispose() }
   } else {
-    try { $item = Get-Item -LiteralPath $path -Force } catch [System.Management.Automation.ItemNotFoundException] { Trace-Phase 'work'; exit 2 }
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault file' }
+    try { $attributes = [IO.File]::GetAttributes($path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { Trace-Phase 'work'; exit 2 }
+    if (($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault file' }
     $share = [IO.FileShare]::Read -bor [IO.FileShare]::Delete
     try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', $share) } catch [IO.FileNotFoundException] { Trace-Phase 'work'; exit 2 }
     try {
@@ -78,7 +80,8 @@ try {
 } catch { Trace-Phase 'work'; exit 3 }
 `;
 
-type WindowsVaultTracePhase = "spawn" | "exit" | "drain" | "arrival-entry" | "arrival-parents" | "arrival-work" | "child-entry" | "child-parents" | "child-work";
+type ChildTracePhase = "entry" | "drive" | "sid" | "parents" | "work";
+type WindowsVaultTracePhase = "spawn" | "exit" | "drain" | `arrival-${ChildTracePhase}` | `child-${ChildTracePhase}`;
 type WindowsVaultTrace = (phase: WindowsVaultTracePhase, elapsedMs: number) => void;
 
 async function traceWindowsStderr(stream: ReadableStream<Uint8Array>, trace: WindowsVaultTrace, started: number): Promise<void> {
@@ -93,9 +96,9 @@ async function traceWindowsStderr(stream: ReadableStream<Uint8Array>, trace: Win
     const lines = pending.split("\n");
     pending = lines.pop() ?? "";
     for (const line of lines) {
-      const match = /^(entry|parents|work) (\d{1,9})\r?$/.exec(line);
+      const match = /^(entry|drive|sid|parents|work) (\d{1,9})\r?$/.exec(line);
       if (!match) continue;
-      const phase = match[1] as "entry" | "parents" | "work";
+      const phase = match[1] as ChildTracePhase;
       trace(`arrival-${phase}`, performance.now() - started);
       trace(`child-${phase}`, Number(match[2]));
     }

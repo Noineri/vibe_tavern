@@ -155,6 +155,20 @@ describe("local provider credential vault", () => {
     expect(await readdir(destination)).toEqual([]);
   });
 
+  test("Windows native metadata distinguishes missing files from unsafe kinds and redirected ancestors", async () => {
+    if (process.platform !== "win32") return;
+    const { dataDir, root, vault } = await createFixture();
+    await vault.getHostId();
+    const host = join(root, "host-id");
+    expect((await runWindowsVaultOperation(root, join(root, "absent"), "read", 1024)).kind).toBe("missing");
+    expect((await runWindowsVaultOperation(root, root, "read", 1024)).kind).toBe("unsafe");
+    expect((await runWindowsVaultOperation(host, host, "read", 1024)).kind).toBe("unsafe");
+    const redirected = join(dataDir, "redirected");
+    await symlink(root, redirected, "junction");
+    expect((await runWindowsVaultOperation(root, redirected, "read", 1024)).kind).toBe("unsafe");
+    expect((await runWindowsVaultOperation(join(redirected, "nested"), host, "read", 1024)).kind).toBe("unsafe");
+  });
+
   test("rejects a malformed replacement without writing it or echoing token values in the error", async () => {
     const { root, vault } = await createFixture();
     await vault.save(CREDS);

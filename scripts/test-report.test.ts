@@ -30,11 +30,12 @@ describe("final test report", () => {
 		const trace = "[vault-trace] fixture=1 id=2 op=read phase=child-entry elapsed_ms=120";
 		const arrival = "[vault-trace] fixture=1 id=2 op=read phase=arrival-entry elapsed_ms=220";
 		const exit = "[vault-trace] fixture=1 id=2 op=read phase=exit elapsed_ms=300";
+		const preflight = ["arrival-drive", "child-drive", "arrival-sid", "child-sid"].map((phase) => `[vault-trace] fixture=1 id=2 op=read phase=${phase} elapsed_ms=123`);
 		const report = formatTestReport([{
 			name: "api", exitCode: 1, durationMs: 45_000, stdout: "", stderr: [
 				"services/api/test/provider-oauth-vault.test.ts:",
 				...Array.from({ length: 70 }, (_, index) => `noise ${index} ${"x".repeat(80)}`),
-				trace, arrival, exit,
+				trace, arrival, exit, ...preflight,
 				"[vault-trace] fixture=1 id=2 op=read phase=child-entry elapsed_ms=120 secret=unsafe",
 				...Array.from({ length: 70 }, (_, index) => `more noise ${index} ${"x".repeat(80)}`),
 				"(fail) vault > timed out", " 1 fail",
@@ -44,6 +45,7 @@ describe("final test report", () => {
 		expect(report).toContain(trace);
 		expect(report).toContain(arrival);
 		expect(report).toContain(exit);
+		for (const line of preflight) expect(report).toContain(line);
 		expect(report).not.toContain("secret=unsafe");
 		expect(report).toContain("Suites: 0 passed, 1 failed");
 	});

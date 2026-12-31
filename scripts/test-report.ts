@@ -233,7 +233,7 @@ function extractRunnerSummary(stdout: string, stderr: string): string | null {
 
 // Temporary PR #72 Windows probe: lift only fixed-shape, bounded test records
 // independently of Bun's per-section excerpt, which can discard pre-timeout lines.
-const VAULT_TRACE_PATTERN = /^\[vault-trace\] fixture=\d{1,4} id=\d{1,4} op=(?:stage|read|verify) phase=(?:begin|ok|missing|unsafe|oversized|rejected|spawn|exit|drain|arrival-entry|arrival-parents|arrival-work|child-entry|child-parents|child-work) elapsed_ms=\d{1,9}$/;
+const VAULT_TRACE_PATTERN = /^\[vault-trace\] fixture=\d{1,4} id=\d{1,4} op=(?:stage|read|verify) phase=(?:begin|ok|missing|unsafe|oversized|rejected|spawn|exit|drain|arrival-entry|arrival-drive|arrival-sid|arrival-parents|arrival-work|child-entry|child-drive|child-sid|child-parents|child-work) elapsed_ms=\d{1,9}$/;
 const MAX_VAULT_TRACE_LINES = 512;
 
 function extractVaultTrace(stdout: string, stderr: string): string | null {
