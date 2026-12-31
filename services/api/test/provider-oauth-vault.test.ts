@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readdir, symlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createDb, ProviderOAuthStore } from "@vibe-tavern/db";
 import { createProviderOAuthVault, PROVIDER_OAUTH_VAULT_DIRECTORY, type ProviderOAuthCredentialRecord } from "../src/domain/providers/siwc/provider-oauth-vault.js";
 import { runWindowsVaultOperation } from "../src/domain/providers/siwc/provider-oauth-vault-windows.js";
@@ -28,6 +29,7 @@ async function windowsAcl(path: string, script: string, step: "directory inspect
   const child = (() => {
     try { return Bun.spawn({
     cmd: [join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`],
+    // An inherited PowerShell 7 module path can break the Get-Acl provider in Windows PowerShell 5.1; use isolated environment and direct .NET metadata instead.
     env: { SystemRoot: systemRoot, WINDIR: systemRoot, VT_VAULT_TEST_PATH: path, VT_VAULT_TEST_DIRECTORY: step === "directory inspection" ? "1" : "0" },
     stdin: "ignore",
     stdout: "pipe",
@@ -95,7 +97,7 @@ describe("local provider credential vault", () => {
     const { root, vault } = await createFixture();
     await vault.save(CREDS).catch(() => { throw new Error("owner save: failed"); });
     const ownerRecord = await vault.read(CREDS.registrationId).catch(() => { throw new Error("owner read: failed"); });
-    expect(JSON.stringify(ownerRecord) === JSON.stringify(CREDS), "owner read: record matches").toBe(true);
+    expect(isDeepStrictEqual(ownerRecord, CREDS), "owner read: record matches").toBe(true);
     const files = await readdir(root);
     expect(files, "initial file set").toHaveLength(1);
     const path = join(root, files[0]!);
@@ -108,6 +110,7 @@ describe("local provider credential vault", () => {
       expect((await lstat(path)).mode & 0o777).toBe(0o600);
       await chmod(path, 0o644);
     }
+    const originalBytes = await readFile(path);
     const refusalResult = (operation: Promise<unknown>) => operation.then(
       () => "resolved",
       (error: unknown) => typeof error === "object" && error !== null && "code" in error && error.code === "privacy_unavailable" ? "privacy_unavailable" : "other rejection",
@@ -115,6 +118,7 @@ describe("local provider credential vault", () => {
     expect(await refusalResult(vault.read(CREDS.registrationId)), "modified file: read refusal").toBe("privacy_unavailable");
     expect(await refusalResult(vault.save({ ...CREDS, accessToken: "must-not-replace" })), "modified file: write refusal").toBe("privacy_unavailable");
     expect(await readdir(root), "modified file: unchanged file set").toEqual(files);
+    expect((await readFile(path)).equals(originalBytes), "modified file: unchanged bytes").toBe(true);
   });
 
   test("declines to create credentials inside an unprotected root or follow a redirected vault directory", async () => {
