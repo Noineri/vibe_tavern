@@ -545,13 +545,14 @@ When space is tight, Sidechat yields first toward its minimum, then the sidebar 
 Manual collapse keeps the icon strip and flyouts, while RP build retains its editor navigation at the selected width.
 Co-Author keeps its separate sidebar and sizing.
 
-In RP play, character actions stay beside the section heading at compact and wide widths, with search and tags directly below.
+In RP play, character and chat actions stay beside their section headings at compact and wide widths, with search and character tags directly below.
+The character section is capped at half the available body, and the two list bodies scroll independently.
 Wide width adds a List / Tiles choice and tile size and row density controls beneath the character list; chat section controls remain independent.
 Compact rendering does not replace the preferred wide view.
 The character library has its own search and filters, opens as a desktop dialog or a separate touch sheet, and selects a character only through an explicit pick.
 The touch Rail retains its character-to-chat drill-in.
 
-Chat excerpts are an opt-in device-local display preference, off by default, available in the wide desktop chat footer and touch character chat lists.
+Chat excerpts are an opt-in device-local display preference, off by default, available through a labeled switch in the wide desktop chat footer and touch character chat lists.
 The client requests bounded batches only for eligible visible RP chats while that surface is open, drops stale responses on scope or preference changes, and keeps excerpts in memory rather than browser storage.
 The projection and its omissions are described in [Sidebar chat previews](./api-reference.md#post-apichatssidebar-previews).
 

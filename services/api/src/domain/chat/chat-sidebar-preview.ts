@@ -6,9 +6,12 @@ import type { StoreContainer } from "@vibe-tavern/db";
 /** A conservative plain-text projection: markup and unresolved render context are omitted. */
 function projectPlainText(candidate: string): string | null {
   if (Array.from(candidate).length > 4096) return null;
-  if (/[<>\[\]{}*_`~\\|&\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(candidate)) return null;
+  if (/[<>\[\]{}`~\\|&\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(candidate)) return null;
   if (/(?:https?:\/\/|www\.|^\s{0,3}(?:#{1,6}\s|[-+>]\s|\d+[.)]\s))/imu.test(candidate)) return null;
-  const normalized = candidate.replace(/\s+/gu, " ").trim();
+  // Only simple paired emphasis is projected; all other markup stays refused.
+  const plain = candidate.replace(/(\*\*|__|\*|_)([^*_\n]+)\1/gu, "$2");
+  if (/[*_]/u.test(plain)) return null;
+  const normalized = plain.replace(/\s+/gu, " ").trim();
   if (!normalized) return null;
   return Array.from(normalized).slice(0, 160).join("");
 }

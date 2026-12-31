@@ -9,13 +9,14 @@ interface PaneWidthHandleProps {
   readonly label: string;
   readonly disabled?: boolean;
   readonly testId?: string;
+  readonly outsetHitArea?: boolean;
   readonly onWidthChange: (width: number) => void;
   readonly onReset: () => void;
   readonly onDraggingChange: (dragging: boolean) => void;
 }
 
 /** Private divider shared by managed and persisted panes. */
-export function PaneWidthHandle({ edge, width, minWidth, maxWidth, label, disabled, testId, onWidthChange, onReset, onDraggingChange }: PaneWidthHandleProps) {
+export function PaneWidthHandle({ edge, width, minWidth, maxWidth, label, disabled, testId, outsetHitArea = false, onWidthChange, onReset, onDraggingChange }: PaneWidthHandleProps) {
   const gesture = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const clamp = (value: number) => Math.min(maxWidth, Math.max(minWidth, value));
@@ -76,9 +77,10 @@ export function PaneWidthHandle({ edge, width, minWidth, maxWidth, label, disabl
       onKeyDown={onKeyDown}
       onDoubleClick={() => { if (!disabled) onReset(); }}
       className={cn(
-        "absolute top-0 bottom-0 z-10 w-1.5 cursor-col-resize select-none touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
-        edge === "left" ? "left-0" : "right-0",
-        dragging ? "bg-accent" : "bg-transparent hover:bg-accent/60",
+        "absolute top-0 bottom-0 z-10 cursor-col-resize select-none touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
+        outsetHitArea && edge === "right"
+          ? cn("-right-3 w-[18px] bg-transparent before:absolute before:inset-y-0 before:left-0 before:w-1.5", dragging ? "before:bg-accent" : "hover:before:bg-accent/60")
+          : cn("w-1.5", edge === "left" ? "left-0" : "right-0", dragging ? "bg-accent" : "bg-transparent hover:bg-accent/60"),
       )}
     >
       {dragging && <span className="absolute top-2 left-2 rounded bg-s3 px-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t1">{Math.round(width)}px</span>}

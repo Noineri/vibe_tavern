@@ -40,7 +40,11 @@ describe("sidebar preview API", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({ previews: [{ chatId: "first", branchId: "root", messageId: "message", text: "Hello world" }] });
     expect(await stores.chats.getChatListSummaries()).toEqual(before);
-    for (const unsafe of ["{{secret}}", "<details>hidden</details>", "![image](url)", "[link](url)", "safe " + "x".repeat(4092)]) {
+    stores.db.$client.run("UPDATE message_variants SET content = ? WHERE id = ?", ["*She smiles* and **waves**.", "selected"]);
+    expect(await (await request({ chatIds: ["first"] })).json()).toEqual({ previews: [{ chatId: "first", branchId: "root", messageId: "message", text: "She smiles and waves." }] });
+    stores.db.$client.run("UPDATE message_variants SET content = ? WHERE id = ?", ["_A quiet reply_", "selected"]);
+    expect(await (await request({ chatIds: ["first"] })).json()).toEqual({ previews: [{ chatId: "first", branchId: "root", messageId: "message", text: "A quiet reply" }] });
+    for (const unsafe of ["{{secret}}", "<details>hidden</details>", "![image](url)", "[link](url)", "*unclosed", "safe " + "x".repeat(4092)]) {
       stores.db.$client.run("UPDATE message_variants SET content = ? WHERE id = ?", [unsafe, "selected"]);
       expect(await (await request({ chatIds: ["first"] })).json()).toEqual({ previews: [] });
     }

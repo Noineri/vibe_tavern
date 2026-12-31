@@ -651,8 +651,8 @@ it("opts into wide RP previews and clears them when the panel narrows", async ()
   const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
   try {
     expect(requests).toEqual([]);
-    const toggle = view.getByRole("button", { name: "sidebar_chat_previews" });
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    const toggle = view.getByRole("switch", { name: "sidebar_chat_previews" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(toggle);
     await waitFor(() => expect(view.getByText("Excerpt 1")).toBeTruthy());
     expect(requests).toEqual([["chat-a1", "chat-a2"]]);
@@ -662,16 +662,66 @@ it("opts into wide RP previews and clears them when the panel narrows", async ()
     expect(CHAT_STUB.handleSwitchChat).toHaveBeenCalledWith("chat-a1");
     act(() => useSidebarDisplayStore.setState({ preferredWidth: 300 }));
     expect(view.queryByText("Excerpt 2")).toBeNull();
-    expect(view.queryByRole("button", { name: "sidebar_chat_previews" })).toBeNull();
+    expect(view.queryByRole("switch", { name: "sidebar_chat_previews" })).toBeNull();
     expect(requests.length).toBe(2);
     act(() => useSidebarDisplayStore.setState({ preferredWidth: 430 }));
     await waitFor(() => expect(view.getByText("Excerpt 3")).toBeTruthy());
-    fireEvent.click(view.getByRole("button", { name: "sidebar_chat_previews" }));
+    fireEvent.click(view.getByRole("switch", { name: "sidebar_chat_previews" }));
     expect(view.queryByText("Excerpt 3")).toBeNull();
     expect(requests.length).toBe(3);
   } finally {
     view.unmount();
     globalThis.fetch = originalFetch;
     useSidebarDisplayStore.setState(originalPreferences, true);
+  }
+});
+
+it("places wide chat actions before the chat rows and search immediately after the heading", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430 });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    const section = [...view.container.querySelectorAll("section")].find((item) => item.textContent?.includes("sidebar_chats"))!;
+    const search = within(section).getByRole("button", { name: "search_name_placeholder" });
+    const rows = section.querySelector("[data-scroll-viewport]")!;
+    expect(search.compareDocumentPosition(rows) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(search);
+    expect(within(section).getByPlaceholderText("search_name_placeholder")).toBeTruthy();
+    expect(view.getByRole("switch", { name: "sidebar_chat_previews" })).toBeTruthy();
+    expect(getComputedStyle(section).gridTemplateAreas).toContain('"title tools"');
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
+  }
+});
+
+it("keeps character and chat scroll positions independent in managed desktop", async () => {
+  seedNoActiveChat({ collapsed: false, selectedCharacterId: ARIA });
+  const { DesktopSidebarLayoutProvider } = await import("./rp-sidebar-layout.js");
+  const { useSidebarDisplayStore } = await import("../../stores/sidebar-display-store.js");
+  const original = useSidebarDisplayStore.getState();
+  useSidebarDisplayStore.setState({ preferredWidth: 430 });
+  const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
+  try {
+    const sections = [...view.container.querySelectorAll("section")];
+    const characters = sections.find((section) => section.textContent?.includes("sidebar_characters"))!;
+    const chats = sections.find((section) => section.textContent?.includes("sidebar_chats"))!;
+    const characterViewport = characters.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+    const chatViewport = chats.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+    expect(characterViewport).not.toBe(chatViewport);
+    expect(characters.parentElement).toBe(chats.parentElement);
+    expect(characters.parentElement?.closest("[data-scroll-viewport]")).toBeNull();
+    chatViewport.scrollTop = 13;
+    characterViewport.scrollTop = 35;
+    fireEvent.scroll(characterViewport);
+    expect(chatViewport.scrollTop).toBe(13);
+    expect(within(chats).getByRole("button", { name: "sidebar_new_chat_active_char" })).toBeTruthy();
+    expect(within(chats).getByText("Moonlit Harbor")).toBeTruthy();
+  } finally {
+    view.unmount();
+    useSidebarDisplayStore.setState(original, true);
   }
 });

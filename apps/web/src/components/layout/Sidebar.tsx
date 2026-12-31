@@ -1,8 +1,8 @@
+import { useSidebarChatPreviews } from "./hooks/use-sidebar-chat-previews.js";
 import { useSidebarDisplayStore } from "../../stores/sidebar-display-store.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useActivePersonaDisplay } from "./hooks/use-active-persona-display.js";
-import { useSidebarChatPreviews } from "./hooks/use-sidebar-chat-previews.js";
 import { useSidebarChats } from "./hooks/use-sidebar-chats.js";
 import { useSidebarCharacters } from "./hooks/use-sidebar-characters.js";
 import { SidebarHeader } from "./sections/SidebarHeader.js";
@@ -16,6 +16,7 @@ import { SidebarBranchRename } from "./sections/SidebarBranchRename.js";
 import { RichChatRow } from "./sections/RichChatRow.js";
 import { ChatListSection } from "./sections/ChatListSection.js";
 import { Icons } from "../shared/icons.js";
+import { Toggle } from "../shared/Toggle.js";
 
 import { cn } from "../../lib/cn.js";
 import { resolveEntityAvatarUrl } from "../../lib/avatar.js";
@@ -234,7 +235,7 @@ export function Sidebar() {
 
         {!sidebarCollapsed && mode === 'play' && (
           <>
-          <SidebarSectionsViewport managed={layout !== null}>
+          <SidebarSectionsViewport>
             <CharacterListSection
               framedWide={framedWide}
               t={t}
@@ -265,6 +266,7 @@ export function Sidebar() {
 
             <ChatListSection
               framedWide={framedWide}
+              toolsInHeader
               sectionClassName={framedWide === undefined ? "flex-1 border-b-0" : "flex-[1_1_0%] border-b-0"}
               header={
                 <ListSectionHeader
@@ -283,9 +285,10 @@ export function Sidebar() {
                   onCreate={() => { void character.handleCreateChat(currentCharacterId ?? undefined); }}
                 />
               }
-              displayControls={<button type="button" aria-pressed={previewsVisible}
-                className={cn("rounded px-2 py-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 hover:bg-s2 hover:text-t1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", previewsVisible && "text-accent-t")}
-                onClick={() => setPreviewsVisible(!previewsVisible)}>{t("sidebar_chat_previews")}</button>}
+              displayControls={<label className="flex min-h-11 items-center justify-between gap-3 px-0.5 font-ui text-[calc(var(--ui-fs)-2px)] text-t2">
+                <span>{t("sidebar_chat_previews")}</span>
+                <Toggle checked={previewsVisible} onChange={setPreviewsVisible} aria-label={t("sidebar_chat_previews")} />
+              </label>}
               chats={chats}
               sectionChats={sectionChats}
               activeChatId={activeChatId}
@@ -378,13 +381,12 @@ function SidebarFrame({ children, layout, sidebarCollapsed }: {
     'shrink-0 overflow-hidden border-r border-border bg-surface flex flex-col backdrop-blur-md transition-all duration-[180ms] ease-out',
   )}>{children}</div>;
   return <ResizableSidePane open defaultWidth={SIDEBAR_MIN_WIDTH} minWidth={SIDEBAR_MIN_WIDTH} resizeEdge="right"
-    managedWidth={layout.left} panelTestId="rp-sidebar-panel" resizeHandleTestId="rp-sidebar-resize"
-    className="border-r border-border bg-surface backdrop-blur-md">
+    managedWidth={layout.left} panelTestId="rp-sidebar-panel" resizeHandleTestId="rp-sidebar-resize" outsetResizeHitArea
+    className="z-10 border-r border-border bg-surface backdrop-blur-md">
     {children}
   </ResizableSidePane>;
 }
 
-function SidebarSectionsViewport({ children, managed }: { children: React.ReactNode; managed: boolean }) {
-  if (!managed) return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>;
-  return <ScrollArea scrollbarSize="thin" className="min-h-0 flex-1" contentClassName="flex h-full min-h-full flex-col">{children}</ScrollArea>;
+function SidebarSectionsViewport({ children }: { children: React.ReactNode }) {
+  return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>;
 }

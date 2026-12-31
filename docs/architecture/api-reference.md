@@ -24,7 +24,7 @@ Returns a bounded, read-only projection of eligible RP chats rather than full hi
 The strict request contains `chatIds` (1–64 unique nonempty IDs) and optional `characterId`; the response is `{ previews: [{ chatId, branchId, messageId, text }] }` and carries `Cache-Control: no-store`.
 Missing, foreign, ineligible or unprojectable chats are omitted.
 The candidate comes from the chat's resolved branch and selected message variant; pending output, reasoning, tools and attachments are excluded.
-Candidates over 4096 code points, unsafe markup or unresolved render context, and messages with an active display regex for their role are omitted; normalized excerpts are capped at 160 code points.
+Candidates over 4096 code points, unsafe markup or unresolved render context, and messages with an active display regex for their role are omitted; simple paired emphasis is projected as text and normalized excerpts are capped at 160 code points.
 The frontend calls this endpoint only when the user has enabled previews and an eligible list is open.
 
 ---

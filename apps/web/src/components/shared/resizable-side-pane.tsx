@@ -97,6 +97,8 @@ interface PaneCommonProps {
   readonly panelTestId?: string;
   /** Test hook for the drag line. */
   readonly resizeHandleTestId?: string;
+  /** Expand the right-edge hit target outward without covering pane controls. */
+  readonly outsetResizeHitArea?: boolean;
   /** Test hook for the sliding inner wrapper (the transform-transition seam). */
   readonly slideTestId?: string;
 }
@@ -169,6 +171,7 @@ function PaneBody({
   className,
   panelTestId,
   resizeHandleTestId,
+  outsetResizeHitArea,
   slideTestId,
   widthControl,
 }: PaneCommonProps & { widthControl: PaneWidthControl }) {
@@ -303,6 +306,7 @@ function PaneBody({
         label={widthControl.label}
         disabled={!paneOpen || widthControl.disabled}
         testId={resizeHandleTestId}
+        outsetHitArea={outsetResizeHitArea}
         onWidthChange={widthControl.onWidthChange}
         onReset={widthControl.onReset}
         onDraggingChange={(active) => {

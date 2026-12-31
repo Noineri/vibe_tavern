@@ -13,9 +13,8 @@ interface SidebarSectionFrameProps {
 
 export function SidebarSectionFrame({ wide, className, header, children, displayControls, toolsInHeader = false }: SidebarSectionFrameProps) {
   return (
-    <section data-sidebar-wide={wide} className={cn("grid min-h-0 overflow-hidden", className)}
+    <section data-sidebar-wide={wide} className={cn("grid min-h-0 overflow-x-hidden overflow-y-auto", className)}
       style={{
-        minHeight: "min-content",
         gridTemplateColumns: "minmax(0, 1fr) auto",
         gridTemplateRows: wide
           ? toolsInHeader ? "auto auto minmax(44px, 1fr) auto" : "auto minmax(44px, 1fr) auto auto auto"

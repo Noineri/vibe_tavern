@@ -29,6 +29,7 @@ import { SidebarSectionFrame } from "./sidebar-section-frame.js";
 
 export interface ChatListSectionProps {
 	readonly framedWide?: boolean;
+	readonly toolsInHeader?: boolean;
 	/** The `<section>` element className — differs: RP `flex-1`, co-author `max-h-[50%]`. */
 	readonly sectionClassName: string;
 	/** The `<ListSectionHeader/>` (caller renders it with its own title/sort/import/create props). */
@@ -51,6 +52,7 @@ export interface ChatListSectionProps {
 export function ChatListSection({
 	sectionClassName,
 	framedWide,
+	toolsInHeader,
 	header,
 	displayControls,
 	chats,
@@ -71,7 +73,7 @@ export function ChatListSection({
 			)}</>
 	);
 	if (framedWide !== undefined) {
-		return <SidebarSectionFrame wide={framedWide} className={sectionClassName} header={header} displayControls={displayControls}>{rows}</SidebarSectionFrame>;
+		return <SidebarSectionFrame wide={framedWide} toolsInHeader={toolsInHeader} className={sectionClassName} header={header} displayControls={displayControls}>{rows}</SidebarSectionFrame>;
 	}
 	return <ScrollArea render={<section />} scrollbarSize="thin" className={sectionClassName} contentClassName="pb-1.5">{header}{rows}</ScrollArea>;
 }
