@@ -2,7 +2,12 @@ import type { LoreEntryRecord, LorebookRecord, LorebookLinkRecord } from "./type
 import { client } from "./client.js";
 import { unwrapRpc, unwrapError } from "./unwrap.js";
 import { z } from "zod";
-import { importLorebookSchema, type LorebookExportResult } from "@vibe-tavern/api-contracts";
+import {
+  importLorebookSchema,
+  type BulkContentResponse,
+  type BulkLorebookActionRequest,
+  type LorebookExportResult,
+} from "@vibe-tavern/api-contracts";
 
 // ─── Lorebook CRUD ──────────────────────────────────────────────────────
 
@@ -33,6 +38,14 @@ export async function updateLorebookMeta(lorebookId: string, body: { name?: stri
 export async function deleteLorebook(lorebookId: string): Promise<void> {
   const response = await client.api.lorebooks[":lorebookId"].$delete({ param: { lorebookId } });
   if (!response.ok) throw await unwrapError(response);
+}
+
+/** Delete / enable / disable a bounded chunk of lorebooks (POST /api/lorebooks/bulk). */
+export async function bulkMutateLorebooks(
+  body: BulkLorebookActionRequest,
+): Promise<BulkContentResponse> {
+  const response = await client.api.lorebooks.bulk.$post({ json: body });
+  return unwrapRpc(response);
 }
 
 export async function duplicateLorebook(lorebookId: string, overrides?: { name?: string; scopeType?: string; characterId?: string | null; personaId?: string | null }): Promise<{ lorebook: LorebookRecord; links: LorebookLinkRecord[] }> {

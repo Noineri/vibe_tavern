@@ -5300,5 +5300,21 @@
   "bulk_failure_constraint": "受归属或完整性规则限制，当前无法更改。",
   "bulk_failure_internal": "由于意外错误，操作失败。",
   "bulk_warning_cascaded_children": "关联的子项也已一并移除。",
-  "bulk_warning_dangling_refs_cleaned": "指向已移除项目的引用已清理。"
+  "bulk_warning_dangling_refs_cleaned": "指向已移除项目的引用已清理。",
+  "bulk_selection_enter": "选择",
+  "bulk_selection_enter_books_aria": "选择 · 世界书",
+  "bulk_action_enable": "启用",
+  "bulk_action_disable": "禁用",
+  "bulk_lorebook_binding_chat": "聊天 · {name}",
+  "bulk_lorebook_toggle_aria": "切换 {name}",
+  "bulk_confirm_delete_lorebooks_title": "删除 {n} 个世界书？",
+  "bulk_confirm_delete_lorebooks_consequence": "这将删除所选世界书、其中的全部条目以及与角色和聊天的所有关联。未选中的世界书保持不变。",
+  "bulk_confirm_more_items": "另有 {n} 项",
+  "bulk_result_summary": "已应用：{applied}，未更改：{unchanged}，已不存在：{absent}，失败：{failed}",
+  "bulk_result_deleted_toast": "已删除世界书：{n}",
+  "bulk_result_enabled_toast": "已启用世界书：{n}",
+  "bulk_result_disabled_toast": "已禁用世界书：{n}",
+  "bulk_result_ambiguous": "服务器响应中断。列表已刷新；仍有 {n} 项保持选中，可供手动重试。",
+  "bulk_result_ambiguous_settled": "服务器响应中断。列表已刷新，所选项的状态已确认。",
+  "bulk_result_refresh_failed": "更改已保存，但无法刷新列表。请重新加载列表以确认。"
 }

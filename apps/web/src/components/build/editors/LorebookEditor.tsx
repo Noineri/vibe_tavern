@@ -44,9 +44,13 @@ import { characterToLinkTarget, personaToLinkTarget } from "../../../lib/link-ta
 import { LoreEntryEditor } from "./LoreEntryEditor.js";
 import { LorebookImportModal } from "./LorebookImportModal.js";
 import { buildLorebookCreateBody } from "./lorebook-create-body.js";
-import { useAllCharacters } from "../../../stores/snapshot-store.js";
+import { useAllCharacters, useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useBootstrapStore } from "../../../stores/api-actions/bootstrap-actions.js";
 import { useWorldLoreListFilters } from "./use-world-lore-list-filters.js";
+import { useLorebookBulkActions } from "./use-lorebook-bulk-actions.js";
+import { LorebookBulkBar, LorebookBulkDeleteModal, LorebookSelectionRow } from "./lorebook-selection-row.js";
+import { LorebookPickView } from "./lorebook-pick-view.js";
+import { LorebookSingleDeleteModal } from "./lorebook-single-delete-modal.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -110,6 +114,7 @@ export function LorebookEditor({
     savingState,
     flushSave,
     refreshLorebooks,
+    closeRemovedLorebooks,
     handleSetLinks,
     seedLorebookLinks,
     form,
@@ -159,6 +164,7 @@ export function LorebookEditor({
   };
 
   const handleBackToPick = () => {
+    bookBulk.exitSelection();
     void discardCreatedLorebookDraft();
     writeStickyWorldLoreTab(null);
     setView("pick");
@@ -169,6 +175,7 @@ export function LorebookEditor({
 
   const handleSwitchTab = (target: Tab) => {
     if (target === tab) return;
+    bookBulk.exitSelection();
     writeStickyWorldLoreTab(target);
     setTab(target);
     setView("list");
@@ -213,6 +220,7 @@ export function LorebookEditor({
 
   // ── Reference data for link popover ──
   const allCharacters = useAllCharacters();
+  const chatsById = useSnapshotStore((s) => s.chatsById);
   const personas = useBootstrapStore((s) => s.personas) ?? [];
   const ownerDataReady = useBootstrapStore((s) => s.data !== null && s.personas !== null);
   const linkCharacters: LinkTarget[] = allCharacters.map(characterToLinkTarget);
@@ -232,6 +240,35 @@ export function LorebookEditor({
   const ownerOptions = tab === "lorebooks" ? lorebookOwnerOptions : scriptPanel.ownerOptions;
   const nameSearch = tab === "lorebooks" ? lorebookNameSearch : scriptPanel.nameSearch;
   const onNameSearchChange = tab === "lorebooks" ? setLorebookNameSearch : scriptPanel.setNameSearch;
+
+  const handleBooksRemoved = (removedIds: ReadonlySet<string>) => {
+    closeRemovedLorebooks(removedIds);
+    setExpandedLorebooks((prev) => {
+      const next = new Set(prev);
+      for (const id of removedIds) next.delete(id);
+      return next;
+    });
+    setEditingLorebookId((cur) => (cur !== null && removedIds.has(cur) ? null : cur));
+    setCreatedDraftLorebookId((cur) => (cur !== null && removedIds.has(cur) ? null : cur));
+    setActionMenuLorebookId((cur) => (cur !== null && removedIds.has(cur) ? null : cur));
+    setConfirmDeleteLorebook((cur) => (cur !== null && removedIds.has(cur) ? null : cur));
+  };
+
+  const bookBulk = useLorebookBulkActions({
+    tab,
+    scope,
+    ownerId,
+    chatId,
+    nameSearch: lorebookNameSearch,
+    visibleLorebooks,
+    lorebookLinksMap,
+    characters: allCharacters,
+    personas,
+    chatsById,
+    refreshLorebooks,
+    onBooksRemoved: handleBooksRemoved,
+    t,
+  });
 
   // ═══ Lorebook mutations ═══
 
@@ -459,71 +496,19 @@ export function LorebookEditor({
 
   // ── View: Pick (choose Lorebooks / Scripts) ──
   const pickView = (
-    <div
-      className="flex h-full flex-col items-center justify-center"
-      style={{ padding: isMobile ? 16 : 40 }}
-    >
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: isMobile ? "1fr" : "280px 280px",
-          gap: 24,
-        }}
-      >
-        <div
-          className={cn(
-            "flex cursor-pointer flex-col items-center rounded-xl border-2 border-border bg-surface transition-[border-color,box-shadow] hover:border-accent hover:shadow-theme-md",
-            phase === "fading" &&
-              fadingTab === "lorebooks" &&
-              "animate-[lbFadeOut_250ms_ease-in_forwards]"
-          )}
-          style={{ padding: isMobile ? "28px 24px" : "40px 36px" }}
-          onClick={() => phase === "idle" && handlePick("lorebooks")}
-          onAnimationEnd={() => {
-            if (phase === "fading") {
-              setView("list");
-              setPhase("done");
-            }
-          }}
-        >
-          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-accent-dim text-accent-t">
-            <Ic.book />
-          </div>
-          <div className="font-ui text-[calc(var(--ui-fs)+1px)] font-semibold text-t1">
-            {t("lorebooks_card_title")}
-          </div>
-          <div className="mt-2 text-center font-ui text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">
-            {t("lorebooks_card_desc")}
-          </div>
-        </div>
-        <div
-          className={cn(
-            "flex cursor-pointer flex-col items-center rounded-xl border-2 border-border bg-surface transition-[border-color,box-shadow] hover:border-accent hover:shadow-theme-md",
-            phase === "fading" &&
-              fadingTab === "scripts" &&
-              "animate-[lbFadeOut_250ms_ease-in_forwards]"
-          )}
-          style={{ padding: isMobile ? "28px 24px" : "40px 36px" }}
-          onClick={() => phase === "idle" && handlePick("scripts")}
-          onAnimationEnd={() => {
-            if (phase === "fading") {
-              setView("list");
-              setPhase("done");
-            }
-          }}
-        >
-          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-accent-dim text-accent-t">
-            <Ic.terminal />
-          </div>
-          <div className="font-ui text-[calc(var(--ui-fs)+1px)] font-semibold text-t1">
-            {t("scripts_card_title")}
-          </div>
-          <div className="mt-2 text-center font-ui text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">
-            {t("scripts_card_desc")}
-          </div>
-        </div>
-      </div>
-    </div>
+    <LorebookPickView
+      isMobile={isMobile}
+      phase={phase}
+      fadingTab={fadingTab}
+      onPick={handlePick}
+      onFadeOutEnd={() => {
+        if (phase === "fading") {
+          setView("list");
+          setPhase("done");
+        }
+      }}
+      t={t}
+    />
   );
 
   // ── Lorebook list ──
@@ -555,8 +540,24 @@ export function LorebookEditor({
         </div>
       )}
 
-      {/* Accordion list */}
-      {visibleLorebooks.map((lb) => (
+      {/* Accordion list or compact selection rows */}
+      {visibleLorebooks.map((lb) =>
+        bookBulk.selection.active ? (
+          <LorebookSelectionRow
+            key={lb.id}
+            lorebook={lb}
+            bindingLabel={bookBulk.bindingLabelFor(lb)}
+            isUnboundEntity={bookBulk.isUnboundEntity(lb)}
+            selected={bookBulk.selection.selectedIds.has(lb.id)}
+            busy={bookBulk.busy}
+            isMobile={isMobile}
+            onToggleSelect={bookBulk.selection.toggle}
+            onToggleEnabled={(id, enabled) => {
+              void handleUpdateLb(id, { enabled });
+            }}
+            t={t}
+          />
+        ) : (
         <LorebookAccordion
           key={lb.id}
           lorebook={lb}
@@ -611,7 +612,8 @@ export function LorebookEditor({
           onDuplicate={() => handleDuplicateLb(lb.id)}
           onExport={() => handleExportLb(lb.id)}
         />
-      ))}
+        ),
+      )}
 
       {/* Bottom list buttons */}
       {visibleLorebooks.length > 0 && (
@@ -645,6 +647,12 @@ export function LorebookEditor({
       onAddScript={scriptPanel.handleAdd}
       onAddDiceScript={scriptPanel.handleAddDice}
       onImportScript={scriptPanel.handleImportOpen}
+      selectionActive={tab === "lorebooks" && bookBulk.selection.active}
+      selectDisabled={visibleLorebooks.length === 0}
+      onEnterSelection={() => {
+        setActionMenuLorebookId(null);
+        bookBulk.enterSelection();
+      }}
       t={t}
     />
   );
@@ -719,50 +727,12 @@ export function LorebookEditor({
 
   // ── Lorebook delete confirmation modal ──
   const confirmDeleteLorebookModal = confirmDeleteLorebook && (
-    <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60"
-      onClick={() => setConfirmDeleteLorebook(null)}
-    >
-      <div
-        className="flex w-[400px] max-w-[90vw] flex-col overflow-hidden rounded-xl border border-border bg-surface"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div
-          className="flex items-center justify-between border-b border-border"
-          style={{ padding: "16px 20px" }}
-        >
-          <span className="text-[var(--ui-fs)] leading-5 font-semibold text-t1">
-            {t("delete_lorebook_confirm")}
-          </span>
-          <div
-            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-t3 transition-all hover:bg-s2 hover:text-t1"
-            onClick={() => setConfirmDeleteLorebook(null)}
-          >
-            <Ic.close />
-          </div>
-        </div>
-        <div className="p-5 text-[calc(var(--ui-fs)-1px)] text-t2">
-          {t("delete_lorebook_msg")}
-        </div>
-        <div
-          className="flex justify-end gap-2 border-t border-border"
-          style={{ padding: "12px 20px" }}
-        >
-          <button type="button"
-            className="h-9 cursor-pointer rounded-md border-0 bg-s3 px-4 font-ui text-[calc(var(--ui-fs)-2px)] leading-4 font-medium text-t2 transition-all hover:bg-border2 hover:text-t1"
-            onClick={() => setConfirmDeleteLorebook(null)}
-          >
-            {t("lore_cancel_edit")}
-          </button>
-          <button type="button"
-            className="h-9 cursor-pointer rounded-md border-0 bg-danger px-4 font-ui text-[calc(var(--ui-fs)-2px)] leading-4 font-medium text-on-danger transition-all"
-            onClick={() => handleDeleteLb(confirmDeleteLorebook)}
-          >
-            {t("delete_lorebook_confirm")}
-          </button>
-        </div>
-      </div>
-    </div>
+    <LorebookSingleDeleteModal
+      lorebookId={confirmDeleteLorebook}
+      onConfirm={handleDeleteLb}
+      onCancel={() => setConfirmDeleteLorebook(null)}
+      t={t}
+    />
   );
 
   // ══════════════════════════════════════════════════════════════════════
@@ -797,6 +767,7 @@ export function LorebookEditor({
         t={t}
       />
       {confirmDeleteLorebookModal}
+      <LorebookBulkDeleteModal bulk={bookBulk} t={t} />
 
       {/* ── Mobile layout ── */}
       {isMobile ? (
@@ -833,6 +804,7 @@ export function LorebookEditor({
                 )}
                 t={t}
               />
+              {tab === "lorebooks" && <LorebookBulkBar bulk={bookBulk} isMobile={isMobile} t={t} />}
               {tab === "lorebooks"
                 ? lorebookListContent
                 : scriptPanel.scriptListContent}
@@ -889,9 +861,12 @@ export function LorebookEditor({
                   tab={tab}
                   t={t}
                 />
-                {tab === "lorebooks"
-                  ? lorebookListContent
-                  : scriptPanel.scriptListContent}
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  {tab === "lorebooks" && <LorebookBulkBar bulk={bookBulk} isMobile={isMobile} t={t} />}
+                  {tab === "lorebooks"
+                    ? lorebookListContent
+                    : scriptPanel.scriptListContent}
+                </div>
               </div>
             </div>
           )}

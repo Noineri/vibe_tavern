@@ -5300,5 +5300,21 @@
   "bulk_failure_constraint": "Cannot be changed right now due to an ownership or safety rule.",
   "bulk_failure_internal": "Failed due to an unexpected error.",
   "bulk_warning_cascaded_children": "Related child items were also removed.",
-  "bulk_warning_dangling_refs_cleaned": "References to removed items were cleaned up."
+  "bulk_warning_dangling_refs_cleaned": "References to removed items were cleaned up.",
+  "bulk_selection_enter": "Select",
+  "bulk_selection_enter_books_aria": "Select · Lorebooks",
+  "bulk_action_enable": "Enable",
+  "bulk_action_disable": "Disable",
+  "bulk_lorebook_binding_chat": "Chat · {name}",
+  "bulk_lorebook_toggle_aria": "Toggle {name}",
+  "bulk_confirm_delete_lorebooks_title": "Delete {n} lorebooks?",
+  "bulk_confirm_delete_lorebooks_consequence": "This will delete the selected lorebooks, all their entries, and all links to characters and chats. Unselected lorebooks remain untouched.",
+  "bulk_confirm_more_items": "Plus {n} more",
+  "bulk_result_summary": "Applied: {applied}, unchanged: {unchanged}, already absent: {absent}, failed: {failed}",
+  "bulk_result_deleted_toast": "Lorebooks deleted: {n}",
+  "bulk_result_enabled_toast": "Lorebooks enabled: {n}",
+  "bulk_result_disabled_toast": "Lorebooks disabled: {n}",
+  "bulk_result_ambiguous": "The server response was interrupted. The list was refreshed; {n} items remain selected for manual retry.",
+  "bulk_result_ambiguous_settled": "The server response was interrupted. The list was refreshed and the selected items are already settled.",
+  "bulk_result_refresh_failed": "Changes were saved, but the list could not be refreshed. Reload the list to verify."
 }

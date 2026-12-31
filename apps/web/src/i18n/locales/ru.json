@@ -5446,5 +5446,21 @@
   "bulk_failure_constraint": "Нельзя изменить сейчас из-за правила владения или целостности.",
   "bulk_failure_internal": "Не удалось выполнить из-за непредвиденной ошибки.",
   "bulk_warning_cascaded_children": "Связанные вложенные элементы также были удалены.",
-  "bulk_warning_dangling_refs_cleaned": "Ссылки на удалённые элементы были очищены."
+  "bulk_warning_dangling_refs_cleaned": "Ссылки на удалённые элементы были очищены.",
+  "bulk_selection_enter": "Выбрать",
+  "bulk_selection_enter_books_aria": "Выбрать · Лорбуки",
+  "bulk_action_enable": "Включить",
+  "bulk_action_disable": "Выключить",
+  "bulk_lorebook_binding_chat": "Чат · {name}",
+  "bulk_lorebook_toggle_aria": "Переключить {name}",
+  "bulk_confirm_delete_lorebooks_title": "Удалить лорбуки ({n})?",
+  "bulk_confirm_delete_lorebooks_consequence": "Будут удалены выбранные лорбуки, все их записи и все привязки к персонажам и чатам. Неотмеченные лорбуки останутся без изменений.",
+  "bulk_confirm_more_items": "И ещё {n}",
+  "bulk_result_summary": "Применено: {applied}, без изменений: {unchanged}, уже отсутствуют: {absent}, с ошибкой: {failed}",
+  "bulk_result_deleted_toast": "Удалено лорбуков: {n}",
+  "bulk_result_enabled_toast": "Включено лорбуков: {n}",
+  "bulk_result_disabled_toast": "Выключено лорбуков: {n}",
+  "bulk_result_ambiguous": "Ответ сервера прервался. Список обновлён; для ручного повтора осталось выбрано {n}.",
+  "bulk_result_ambiguous_settled": "Ответ сервера прервался. Список обновлён; состояние выбранных элементов уже подтверждено.",
+  "bulk_result_refresh_failed": "Изменения сохранены, но не удалось обновить список. Перезагрузите список для проверки."
 }

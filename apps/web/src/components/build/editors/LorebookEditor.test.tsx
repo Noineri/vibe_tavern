@@ -26,8 +26,9 @@
  * `onEntryClick`, so the autosave + entry-loading contracts exercise the
  * genuine code paths.
  */
-import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
-import { wireLorebook, wireLoreEntry } from "../../../../test/wire-fixtures.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { brandId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
+import { wireChatListItem, wireLorebook, wireLoreEntry, wirePromptPreview } from "../../../../test/wire-fixtures.js";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 import type { ReactNode } from "react";
@@ -208,9 +209,23 @@ mock.module("../../../api/lorebook-api.js", () => ({
 let LorebookEditor: typeof import("./LorebookEditor.js").LorebookEditor;
 let readWorldLoreFilters: typeof import("./use-lorebook-editor-state.js").readWorldLoreFilters;
 let writeWorldLoreFilters: typeof import("./use-lorebook-editor-state.js").writeWorldLoreFilters;
+let useContextPreviewStore: typeof import("../../../stores/context-preview-store.js").useContextPreviewStore;
+let useSnapshotStore: typeof import("../../../stores/snapshot-store.js").useSnapshotStore;
+const originalFetch = globalThis.fetch;
+let originalPreviewEntries: Record<string, import("../../../stores/context-preview-store.js").ContextPreviewEntry> = {};
+let originalSnapshotState: ReturnType<typeof realSnapshotStore.useSnapshotStore.getState>;
 beforeAll(async () => {
   ({ LorebookEditor } = await import("./LorebookEditor.js"));
   ({ readWorldLoreFilters, writeWorldLoreFilters } = await import("./use-lorebook-editor-state.js"));
+  ({ useContextPreviewStore } = await import("../../../stores/context-preview-store.js"));
+  ({ useSnapshotStore } = await import("../../../stores/snapshot-store.js"));
+  originalPreviewEntries = useContextPreviewStore.getState().entries;
+  originalSnapshotState = useSnapshotStore.getState();
+});
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+  if (useContextPreviewStore) useContextPreviewStore.setState({ entries: originalPreviewEntries });
+  if (useSnapshotStore && originalSnapshotState) useSnapshotStore.setState(originalSnapshotState, true);
 });
 
 // ── Fixtures ───────────────────────────────────────────────────────────
@@ -781,5 +796,450 @@ describe("LorebookEditor — D3 mobile touch booster", () => {
     ) as HTMLElement | undefined;
     expect(booster).toBeTruthy();
     expect(booster!.className).toContain(":not([role=switch])");
+  });
+});
+
+describe("LorebookEditor — bulk book actions (BC-23)", () => {
+  interface CapturedBulkCall {
+    url: string;
+    method: string;
+    body: unknown;
+  }
+
+  let bulkCalls: CapturedBulkCall[] = [];
+  let bulkResponder: (call: CapturedBulkCall) => Promise<Response> | Response = () => {
+    throw new Error("bulkResponder not configured");
+  };
+
+  function jsonResponse(payload: unknown, status = 200): Response {
+    return new Response(JSON.stringify(payload), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function makeDone(results: Array<{ id: string; outcome: "applied" | "unchanged" | "already-absent" | "failed"; reason?: "busy" | "constraint" | "internal"; warnings?: Array<"cascaded-children" | "dangling-refs-cleaned"> }>) {
+    const counts = { applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 };
+    for (const item of results) {
+      if (item.outcome === "applied") counts.applied += 1;
+      else if (item.outcome === "unchanged") counts.unchanged += 1;
+      else if (item.outcome === "already-absent") counts.alreadyAbsent += 1;
+      else counts.failed += 1;
+    }
+    return jsonResponse({ status: "done", result: { results, counts } });
+  }
+
+  function seedActivePreview(chatId = "chat-active", branchId = "branch-active") {
+    useSnapshotStore.setState({
+      activeChat: { ...useSnapshotStore.getState().activeChat!, id: brandId<ChatId>(chatId) },
+      activeBranch: { ...useSnapshotStore.getState().activeBranch!, id: brandId<ChatBranchId>(branchId) },
+    });
+    useContextPreviewStore.setState({
+      entries: {
+        [`${chatId}::${branchId}`]: {
+          status: "success",
+          preview: wirePromptPreview(10),
+          error: null,
+        },
+      },
+    });
+  }
+
+  beforeEach(() => {
+    mock.clearAllMocks();
+    ensureSessionStorage();
+    sessionStorage.clear();
+    setViewport(1024);
+    bulkCalls = [];
+    bulkResponder = () => jsonResponse({ status: "conflict", conflict: "scope", detail: "UNEXPECTED" });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (url.endsWith("/api/lorebooks/bulk") && method === "POST") {
+        const rawBody = typeof init?.body === "string"
+          ? init.body
+          : input instanceof Request
+            ? await input.clone().text()
+            : "";
+        const call: CapturedBulkCall = {
+          url,
+          method,
+          body: rawBody ? JSON.parse(rawBody) : null,
+        };
+        bulkCalls.push(call);
+        return bulkResponder(call);
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    testCharacters = [
+      {
+        id: "char-a",
+        name: "Elena",
+        subtitle: "",
+        tags: [],
+        avatarAssetId: null,
+        avatarFullAssetId: null,
+        avatarCropJson: null,
+        avatarExt: null,
+        avatarFullExt: null,
+        updatedAt: "",
+      },
+      {
+        id: "char-b",
+        name: "Marcus",
+        subtitle: "",
+        tags: [],
+        avatarAssetId: null,
+        avatarFullAssetId: null,
+        avatarCropJson: null,
+        avatarExt: null,
+        avatarFullExt: null,
+        updatedAt: "",
+      },
+    ];
+    testPersonas = [];
+    useSnapshotStore.setState({
+      ...originalSnapshotState,
+      chatsById: {
+        "chat-1": wireChatListItem({ id: brandId<ChatId>("chat-1"), title: "Tavern Night" }),
+      },
+    });
+    useContextPreviewStore.setState({ entries: {} });
+    mocked(listLoreEntries).mockResolvedValue([makeEntry()]);
+    mocked(updateLorebookMeta).mockImplementation(async (id, patch) => makeLorebook({ id, ...patch }));
+    mocked(updateLoreEntry).mockResolvedValue(makeEntry());
+  });
+
+  function makeLibraryFixture() {
+    const books: LorebookRecord[] = [
+      makeLorebook({ id: "atlas-global", name: "Atlas", scopeType: "global", characterId: null, enabled: true }),
+      makeLorebook({ id: "atlas-elena", name: "Atlas", scopeType: "entity", characterId: null, enabled: true }),
+      makeLorebook({ id: "atlas-marcus", name: "Atlas", scopeType: "entity", characterId: null, enabled: false }),
+      makeLorebook({ id: "atlas-unbound", name: "Atlas", scopeType: "entity", characterId: null, enabled: true }),
+      makeLorebook({ id: "chat-lore", name: "Scene Notes", scopeType: "chat", characterId: null, chatId: "chat-1", enabled: true }),
+    ];
+    const links: Record<string, Array<{ lorebookId: string; targetType: "character" | "persona"; targetId: string }>> = {
+      "atlas-elena": [{ lorebookId: "atlas-elena", targetType: "character", targetId: "char-a" }],
+      "atlas-marcus": [{ lorebookId: "atlas-marcus", targetType: "character", targetId: "char-b" }],
+      "atlas-unbound": [],
+    };
+    return { books, links };
+  }
+
+  it("hides selection controls outside selection mode and shows distinct bindings once entered", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+
+    const utils = await renderAtList();
+    expect(utils.queryByRole("group", { name: "lorebooks_card_title" })).toBeNull();
+    expect(utils.queryByTestId("lb-selection-row")).toBeNull();
+
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+
+    await waitFor(() => expect(utils.getAllByTestId("lb-selection-row")).toHaveLength(5));
+    expect(utils.queryByRole("button", { name: "bulk_selection_enter_books_aria" })).toBeNull();
+    expect(utils.queryByTestId("lb-accordion")).toBeNull();
+    const toolbar = utils.getByRole("group", { name: "lorebooks_card_title" });
+    expect(toolbar.textContent).toContain("bulk_action_enable");
+    expect(toolbar.textContent).toContain("bulk_action_disable");
+    expect(toolbar.textContent).not.toContain("role");
+
+    // Same-name books have distinct accessible names reflecting scope and bindings.
+    expect(utils.getByRole("checkbox", { name: "Atlas · scope_global" })).toBeTruthy();
+    expect(utils.getByRole("checkbox", { name: "Atlas · Elena" })).toBeTruthy();
+    expect(utils.getByRole("checkbox", { name: "Atlas · Marcus" })).toBeTruthy();
+    expect(utils.getByRole("checkbox", { name: "Atlas · lore_owner_unbound" })).toBeTruthy();
+    expect(utils.getByRole("checkbox", { name: "Scene Notes · bulk_lorebook_binding_chat" })).toBeTruthy();
+  });
+
+  it("selects a filtered subset, handles mixed/clear, resets on scope/search change, and never expands on new rows", async () => {
+    const { books, links } = makeLibraryFixture();
+    let liveBooks = books;
+    mocked(listAllLorebooks).mockImplementation(async () => liveBooks);
+    mocked(listLorebooks).mockImplementation(async (scope) => liveBooks.filter((b) => b.scopeType === scope));
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+
+    const utils = await renderAtList();
+    fireEvent.change(utils.getByTestId("lorebook-name-search"), { target: { value: "Atlas" } });
+    await waitFor(() => expect(utils.getAllByTestId("lb-name")).toHaveLength(4));
+
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    const master = utils.getByRole("checkbox", { name: "bulk_selection_select_all" });
+    fireEvent.click(master);
+    expect(master.getAttribute("aria-checked")).toBe("true");
+    expect(utils.getByRole("button", { name: "bulk_selection_count_clear_aria" }).textContent).toBe("bulk_selection_count");
+
+    // Deselect one copy -> mixed state; clearing clears without exiting selection mode.
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · scope_global" }));
+    expect(master.getAttribute("aria-checked")).toBe("mixed");
+
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_count_clear_aria" }));
+    expect(master.getAttribute("aria-checked")).toBe("false");
+    expect(utils.queryByRole("group", { name: "lorebooks_card_title" })).not.toBeNull();
+
+    // Select all filtered copies again and open confirm; new row arriving must not expand frozen IDs.
+    fireEvent.click(master);
+    fireEvent.click(utils.getByRole("button", { name: "delete" }));
+    await waitFor(() => expect(utils.getByRole("dialog")).toBeTruthy());
+
+    liveBooks = [...books, makeLorebook({ id: "atlas-new", name: "Atlas", scopeType: "global", characterId: null })];
+    // Cancel sends zero bulk requests and leaves all rows intact.
+    const dialog = utils.getByRole("dialog");
+    const cancelBtn = Array.from(dialog.querySelectorAll("button")).find((b) => b.textContent === "cancel");
+    if (!cancelBtn) throw new Error("Cancel button missing");
+    fireEvent.click(cancelBtn);
+    expect(bulkCalls).toHaveLength(0);
+    expect(utils.queryByRole("dialog")).toBeNull();
+
+    // Changing search resets selection.
+    fireEvent.change(utils.getByTestId("lorebook-name-search"), { target: { value: "Scene" } });
+    await waitFor(() => expect(utils.getAllByTestId("lb-selection-row")).toHaveLength(1));
+    expect(master.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("enables and disables only the selected subset via POST /api/lorebooks/bulk and invalidates preview once", async () => {
+    const { books, links } = makeLibraryFixture();
+    let liveBooks = books;
+    mocked(listAllLorebooks).mockImplementation(async () => liveBooks);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+    seedActivePreview("chat-p", "branch-p");
+
+    bulkResponder = (call) => {
+      const payload = call.body as { action: "enable" | "disable"; lorebookIds: string[]; enabled: boolean };
+      liveBooks = liveBooks.map((book) =>
+        payload.lorebookIds.includes(book.id) ? { ...book, enabled: payload.enabled } : book,
+      );
+      return makeDone(payload.lorebookIds.map((id) => ({ id, outcome: "applied" as const })));
+    };
+
+    const utils = await renderAtList();
+    const initialListCalls = mocked(listAllLorebooks).mock.calls.length;
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Elena" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Marcus" }));
+
+    fireEvent.click(utils.getByRole("button", { name: "bulk_action_enable" }));
+
+    await waitFor(() => expect(bulkCalls).toHaveLength(1));
+    expect(bulkCalls[0]?.body).toEqual({
+      action: "enable",
+      lorebookIds: ["atlas-elena", "atlas-marcus"],
+      enabled: true,
+    });
+    await waitFor(() => expect(mocked(listAllLorebooks).mock.calls.length).toBe(initialListCalls + 1));
+    expect(useContextPreviewStore.getState().entries["chat-p::branch-p"]).toBeUndefined();
+    expect(liveBooks.find((b) => b.id === "atlas-marcus")?.enabled).toBe(true);
+    expect(liveBooks.find((b) => b.id === "atlas-global")?.enabled).toBe(true);
+
+    // Disable only Marcus; Elena and global remain enabled.
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Marcus" }));
+    fireEvent.click(utils.getByRole("button", { name: "bulk_action_disable" }));
+    await waitFor(() => expect(bulkCalls).toHaveLength(2));
+    expect(bulkCalls[1]?.body).toEqual({
+      action: "disable",
+      lorebookIds: ["atlas-marcus"],
+      enabled: false,
+    });
+    await waitFor(() => expect(liveBooks.find((b) => b.id === "atlas-marcus")?.enabled).toBe(false));
+    expect(liveBooks.find((b) => b.id === "atlas-elena")?.enabled).toBe(true);
+  });
+
+  it("deletes only confirmed copies, preserves global/hidden rows and unrelated editor, and surfaces warnings", async () => {
+    const { books, links } = makeLibraryFixture();
+    let liveBooks = books;
+    mocked(listAllLorebooks).mockImplementation(async () => liveBooks);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+    mocked(listLorebooks).mockImplementation(async (scope) => liveBooks.filter((b) => b.scopeType === scope));
+    mocked(listLoreEntries).mockImplementation(async (bookId) => [makeEntry({ id: `entry-${bookId}`, lorebookId: bookId, title: "Entry" })]);
+    seedActivePreview("chat-p", "branch-p");
+
+    bulkResponder = (call) => {
+      const payload = call.body as { action: "delete"; lorebookIds: string[] };
+      liveBooks = liveBooks.filter((book) => !payload.lorebookIds.includes(book.id));
+      return makeDone(
+        payload.lorebookIds.map((id) => ({
+          id,
+          outcome: "applied" as const,
+          warnings: ["cascaded-children" as const, "dangling-refs-cleaned" as const],
+        })),
+      );
+    };
+
+    const utils = await renderAtList();
+    // Open an entry inside the surviving global book, then return to list.
+    // Deleting the bound copies must NOT disturb the surviving book's cached entries.
+    fireEvent.click(utils.getAllByTestId("entry-click")[0]!);
+    await waitFor(() => expect(listLoreEntries).toHaveBeenCalledWith("atlas-global"));
+    const backToList = utils.container.querySelector(".flex.h-8.w-8.cursor-pointer");
+    if (!backToList) throw new Error("Editor back button missing");
+    fireEvent.click(backToList);
+
+    // Filter to Bound + Elena, enter selection, select all, and delete.
+    setViewport(375);
+    await act(async () => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    fireEvent.click(utils.getByText("scope_entity"));
+    await waitFor(() => expect(listLorebooks).toHaveBeenCalledWith("entity", undefined));
+    setViewport(1024);
+    await act(async () => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    await waitFor(() => expect(utils.getByTestId("lorebook-owner-desktop")).toBeTruthy());
+    fireEvent.click(utils.getByTestId("lorebook-owner-desktop"));
+    fireEvent.click(utils.getByText("Elena"));
+    await waitFor(() => expect(utils.getAllByTestId("lb-name")).toHaveLength(1));
+
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "bulk_selection_select_all" }));
+    fireEvent.click(utils.getByRole("button", { name: "delete" }));
+    const dialog = await utils.findByRole("dialog");
+    expect(dialog.textContent).toContain("Atlas · Elena");
+    expect(dialog.textContent).toContain("bulk_confirm_delete_lorebooks_consequence");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find((b) => b.className.includes("bg-danger"));
+    if (!confirmBtn) throw new Error("Confirm button missing");
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(bulkCalls).toHaveLength(1));
+    expect(bulkCalls[0]?.body).toEqual({
+      action: "delete",
+      lorebookIds: ["atlas-elena"],
+    });
+    await waitFor(() => expect(liveBooks.some((b) => b.id === "atlas-elena")).toBe(false));
+    expect(liveBooks.some((b) => b.id === "atlas-global")).toBe(true);
+    expect(liveBooks.some((b) => b.id === "atlas-marcus")).toBe(true);
+    expect(liveBooks.some((b) => b.id === "atlas-unbound")).toBe(true);
+    expect(liveBooks.some((b) => b.id === "chat-lore")).toBe(true);
+    expect(useContextPreviewStore.getState().entries["chat-p::branch-p"]).toBeUndefined();
+    expect(toastWarning).toHaveBeenCalledWith("bulk_warning_cascaded_children bulk_warning_dangling_refs_cleaned");
+    expect(updateLoreEntry).not.toHaveBeenCalled();
+  });
+
+  it("never renders raw conflict detail and keeps unsubmitted IDs selected on scope conflict", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+    bulkResponder = () =>
+      jsonResponse({
+        status: "conflict",
+        conflict: "scope",
+        detail: "RAW_DIAG_ID_DO_NOT_SHOW",
+      });
+
+    const utils = await renderAtList();
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Elena" }));
+    fireEvent.click(utils.getByRole("button", { name: "bulk_action_disable" }));
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("bulk_conflict_scope"));
+    const allErrorArgs = mocked(toastError).mock.calls.flat().join(" ");
+    expect(allErrorArgs).not.toContain("RAW_DIAG_ID_DO_NOT_SHOW");
+    expect(utils.getByRole("checkbox", { name: "Atlas · Elena" }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("rereads once without auto-retry on ambiguous response and keeps unresolved items selected", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+    seedActivePreview("chat-p", "branch-p");
+    bulkResponder = () => {
+      throw new Error("connection reset");
+    };
+
+    const utils = await renderAtList();
+    const initialListCalls = mocked(listAllLorebooks).mock.calls.length;
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Elena" }));
+    fireEvent.click(utils.getByRole("button", { name: "bulk_action_disable" }));
+
+    await waitFor(() => expect(toastWarning).toHaveBeenCalledWith("bulk_result_ambiguous"));
+    expect(bulkCalls).toHaveLength(1);
+    expect(mocked(listAllLorebooks).mock.calls.length).toBe(initialListCalls + 1);
+    expect(useContextPreviewStore.getState().entries["chat-p::branch-p"]).toBeUndefined();
+    expect(utils.getByRole("checkbox", { name: "Atlas · Elena" }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("toggles row enabled switch independently of selection and exits cleanly on tab switch", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+
+    const utils = await renderAtList();
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    const marcusRowSwitch = utils.getAllByRole("switch")[2]!;
+    fireEvent.click(marcusRowSwitch);
+
+    await waitFor(() => expect(updateLorebookMeta).toHaveBeenCalledWith("atlas-marcus", { enabled: true }));
+    expect(utils.getByRole("checkbox", { name: "Atlas · Marcus" }).getAttribute("aria-checked")).toBe("false");
+
+    // Switching to scripts hides the Select button and exits selection mode.
+    fireEvent.click(utils.getByRole("button", { name: "scripts_card_title" }));
+    expect(utils.queryByRole("button", { name: "bulk_selection_enter_books_aria" })).toBeNull();
+    expect(utils.queryByRole("group", { name: "lorebooks_card_title" })).toBeNull();
+  });
+
+  it("discards a stale in-flight bulk completion after changing scope", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(listLorebooks).mockImplementation(async (scope) => books.filter((b) => b.scopeType === scope));
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+
+    let releaseBulk!: (res: Response) => void;
+    bulkResponder = () =>
+      new Promise<Response>((resolve) => {
+        releaseBulk = resolve;
+      });
+
+    setViewport(375);
+    const utils = await renderAtList();
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "Atlas · Elena" }));
+    fireEvent.click(utils.getByRole("button", { name: "bulk_action_disable" }));
+    await waitFor(() => expect(bulkCalls).toHaveLength(1));
+
+    // Switch scope while the request is parked (chip precedes row binding label).
+    fireEvent.click(utils.getAllByText("scope_global")[0]!);
+    await waitFor(() => expect(listLorebooks).toHaveBeenCalledWith("global", undefined));
+    const listAllCallsBeforeResolve = mocked(listAllLorebooks).mock.calls.length;
+
+    await act(async () => {
+      releaseBulk(makeDone([{ id: "atlas-elena", outcome: "applied" }]));
+    });
+
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(mocked(listAllLorebooks).mock.calls.length).toBe(listAllCallsBeforeResolve);
+  });
+
+  it("uses compact controls on narrow mobile viewports", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+    setViewport(375);
+
+    const utils = await renderAtList();
+    const selectBtn = utils.getByRole("button", { name: "bulk_selection_enter_books_aria" });
+    expect(selectBtn.textContent).toBe("");
+    fireEvent.click(selectBtn);
+
+    const master = utils.getByRole("checkbox", { name: "bulk_selection_select_all" });
+    expect(master.textContent).toBe("bulk_selection_all");
+  });
+
+  it("caps delete preview details at 4 items and reports remaining count", async () => {
+    const { books, links } = makeLibraryFixture();
+    mocked(listAllLorebooks).mockResolvedValue(books);
+    mocked(getLorebookLinks).mockImplementation(async (id) => links[id] ?? []);
+
+    const utils = await renderAtList();
+    fireEvent.click(utils.getByRole("button", { name: "bulk_selection_enter_books_aria" }));
+    fireEvent.click(utils.getByRole("checkbox", { name: "bulk_selection_select_all" }));
+    fireEvent.click(utils.getByRole("button", { name: "delete" }));
+
+    const dialog = await utils.findByRole("dialog");
+    expect(dialog.textContent).toContain("bulk_confirm_more_items");
+    expect(dialog.querySelectorAll("ul li")).toHaveLength(5);
   });
 });

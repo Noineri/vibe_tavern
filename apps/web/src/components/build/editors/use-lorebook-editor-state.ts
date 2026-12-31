@@ -179,7 +179,9 @@ export interface LorebookEditorState {
   setActiveLorebookIdForEntry: (id: string | null) => void;
   // Lorebook data
   lorebooks: LorebookRecord[];
-  refreshLorebooks: () => Promise<void>;
+  refreshLorebooks: () => Promise<LorebookRecord[]>;
+  /** Close the active entry editor without flushing if its parent book was removed. */
+  closeRemovedLorebooks: (removedBookIds: ReadonlySet<string>) => void;
   // Links data
   lorebookLinksMap: Map<string, LorebookLinkRecord[]>;
   handleSetLinks: (
@@ -294,29 +296,40 @@ export function useLorebookEditorState({
   // ═══ Lorebook loading ═══
   const [lorebooks, setLorebooks] = useState<LorebookRecord[]>([]);
   const [loadingLorebooks, setLoadingLorebooks] = useState(false);
+  const refreshSeqRef = useRef(0);
 
-  const refreshLorebooks = useCallback(async () => {
+  const refreshLorebooks = useCallback(async (): Promise<LorebookRecord[]> => {
+    const seq = ++refreshSeqRef.current;
     setLoadingLorebooks(true);
     try {
       // "all" is a display filter, not a real scopeType — it lists every
       // lorebook regardless of binding. The dedicated endpoint returns the
       // unfiltered set; ownerId is irrelevant for it.
-      setLorebooks(
+      const rows =
         scope === "all"
           ? await listAllLorebooks()
           : scope === "current"
             ? chatId
               ? await listParticipatingLorebooks(chatId)
               : []
-            : await listLorebooks(scope, getOwnerId(scope)),
-      );
+            : await listLorebooks(scope, getOwnerId(scope));
+      if (refreshSeqRef.current === seq) {
+        setLorebooks(rows);
+      }
+      return rows;
     } finally {
-      setLoadingLorebooks(false);
+      if (refreshSeqRef.current === seq) {
+        setLoadingLorebooks(false);
+      }
     }
   }, [scope, chatId, getOwnerId]);
 
   useEffect(() => {
     if (view !== "pick") void refreshLorebooks();
+    return () => {
+      // Invalidate any in-flight refresh when scope/chatId changes or on unmount.
+      refreshSeqRef.current += 1;
+    };
   }, [view, refreshLorebooks]);
 
   // ── Links state: per-lorebook link data ──
@@ -501,6 +514,20 @@ export function useLorebookEditorState({
     };
   }, [debouncedSave]);
 
+  const closeRemovedLorebooks = useCallback((removedBookIds: ReadonlySet<string>) => {
+    const activeBookId = activeLorebookIdRef.current;
+    if (activeBookId === null || !removedBookIds.has(activeBookId)) return;
+    // Cancel pending autosave instead of flushing against a deleted lorebook.
+    debouncedSave.cancel();
+    activeEntryIdRef.current = null;
+    activeLorebookIdRef.current = null;
+    _setActiveEntryId(null);
+    _setActiveLorebookId(null);
+    setEntries([]);
+    setSavingState("idle");
+    setView((prev) => (prev === "editor" ? "list" : prev));
+  }, [debouncedSave]);
+
   return {
     // Navigation
     view,
@@ -519,6 +546,7 @@ export function useLorebookEditorState({
     // Lorebook data
     lorebooks,
     refreshLorebooks,
+    closeRemovedLorebooks,
     // Links data
     lorebookLinksMap,
     handleSetLinks,

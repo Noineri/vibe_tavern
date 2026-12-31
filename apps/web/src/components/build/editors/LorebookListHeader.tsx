@@ -130,6 +130,9 @@ interface WorldLoreListHeaderProps {
   onAddScript: () => void;
   onAddDiceScript: () => void;
   onImportScript: () => void;
+  selectionActive?: boolean;
+  selectDisabled?: boolean;
+  onEnterSelection?: () => void;
   t: TFunc;
 }
 
@@ -149,6 +152,9 @@ export function WorldLoreListHeader({
   onAddScript,
   onAddDiceScript,
   onImportScript,
+  selectionActive = false,
+  selectDisabled = false,
+  onEnterSelection,
   t,
 }: WorldLoreListHeaderProps) {
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
@@ -238,6 +244,26 @@ export function WorldLoreListHeader({
       )}
       {!mobileSearchOpen && (
         <div className={cn("flex shrink-0 gap-1", !isMobile && "ml-1")}>
+          {tab === "lorebooks" && !selectionActive && onEnterSelection !== undefined && (
+            <CustomTooltip content={t("bulk_selection_enter_books_aria")}>
+              <button
+                type="button"
+                disabled={selectDisabled}
+                aria-label={t("bulk_selection_enter_books_aria")}
+                onClick={onEnterSelection}
+                className={cn(
+                  "flex h-8 shrink-0 items-center justify-center gap-1.5 rounded font-ui text-[calc(var(--ui-fs)-2px)] text-t3 transition-all",
+                  isMobile ? "w-8" : "px-2",
+                  selectDisabled
+                    ? "cursor-not-allowed opacity-40"
+                    : "cursor-pointer hover:bg-s2 hover:text-t1",
+                )}
+              >
+                <Ic.listCheck />
+                {!isMobile && <span>{t("bulk_selection_enter")}</span>}
+              </button>
+            </CustomTooltip>
+          )}
           <CustomTooltip content={tab === "lorebooks" ? t("scripts_card_title") : t("lorebooks_card_title")}>
             <button
               type="button"
