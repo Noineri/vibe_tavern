@@ -7,3 +7,10 @@
 # so the working-tree bytes always equal the generator's output.
 # Scoped to this directory on purpose — repo-wide EOL policy is not ours.
 apps/web/src/generated/** text eol=lf
+
+# The generated i18n resource types (bun run i18n:types) are rewritten by
+# every gate run with the same bytes but LF endings. With core.autocrlf=true
+# the checkout smudges the file to CRLF, so git flags it as modified after
+# every regeneration although its content did not change (seen on Bun 1.5.0,
+# 2026-12-31). Pin LF for the one file; the rest of the tree is not ours to set.
+apps/web/src/i18n/resources.d.ts text eol=lf
