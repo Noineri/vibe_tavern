@@ -2,12 +2,12 @@ import type { LorebookRuntimeApi } from "../contract/runtime-api.js";
 import type { StoreContainer, CreateLoreEntryData, UpdateLoreEntryData } from "@vibe-tavern/db";
 import type {
 	BulkContentCleanupWarning,
-	BulkContentCounts,
 	BulkContentItemResult,
 	BulkContentResponse,
 	BulkLorebookActionRequest,
 	BulkLoreEntryActionRequest,
 } from "@vibe-tavern/api-contracts";
+import { tallyBulkContentOutcomes } from "@vibe-tavern/domain";
 import { notFound } from "../../shared/errors.js";
 import { importLorebook } from "../../domain/lorebook/lorebook-import-service.js";
 import { exportLorebookToStWithWarnings } from "@vibe-tavern/import-export";
@@ -69,7 +69,7 @@ export class LorebookAdapter implements LorebookRuntimeApi {
 			for (const id of body.lorebookIds) {
 				results.push(await this.bulkDeleteOneLorebook(id));
 			}
-			return { status: "done", result: { results, counts: tallyBulkItemResults(results) } };
+			return { status: "done", result: { results, counts: tallyBulkContentOutcomes(results) } };
 		}
 		const result = await this.stores.lorebooks.bulkSetLorebooksEnabled(body.lorebookIds, body.enabled === true);
 		return { status: "done", result };
@@ -178,24 +178,4 @@ export class LorebookAdapter implements LorebookRuntimeApi {
 
 	importLorebook = (lorebookId: string | null, body: { format: string; data: unknown; mode: string; scopeType?: string; characterId?: string; personaId?: string; chatId?: string; fallbackName?: string; enabled?: boolean }) =>
 		importLorebook(this.stores, lorebookId, body);
-}
-
-/**
- * fork #1 of the tally derivation in packages/db/src/stores/lorebook-bulk-actions.ts
- * (`tally` is private there; the package graph db ← domain only forbids
- * importing it, and BC-22 must not edit packages/db — BC-21 owns that file).
- * Counts must equal the per-item tally — same discriminants and key names as
- * BC-11's `bulkContentCountsSchema` refinement, so `bulkContentResultSchema`
- * accepts the block unchanged. Needed only for the book-delete path, which
- * composes per-ID outcomes the store never sees as one result.
- */
-function tallyBulkItemResults(results: ReadonlyArray<BulkContentItemResult>): BulkContentCounts {
-	const counts: BulkContentCounts = { applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 };
-	for (const item of results) {
-		if (item.outcome === "applied") counts.applied += 1;
-		else if (item.outcome === "unchanged") counts.unchanged += 1;
-		else if (item.outcome === "already-absent") counts.alreadyAbsent += 1;
-		else counts.failed += 1;
-	}
-	return counts;
 }

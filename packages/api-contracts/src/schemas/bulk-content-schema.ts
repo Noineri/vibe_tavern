@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { LORE_ENTRY_ROLE } from "@vibe-tavern/domain";
+import { BULK_CONTENT_OUTCOME, LORE_ENTRY_ROLE, tallyBulkContentOutcomes } from "@vibe-tavern/domain";
 
 /**
  * The shared request/result contract for every bulk content action
@@ -168,8 +168,12 @@ export type BulkLoreEntryActionRequest = z.infer<typeof bulkLoreEntryActionReque
 
 // ─── Per-item outcomes ───────────────────────────────────────────────────────
 
-/** Exactly one of these per input ID. */
-export const bulkContentOutcomeSchema = z.enum(["applied", "unchanged", "already-absent", "failed"]);
+/** Exactly one of these per input ID — the domain vocabulary's wire values
+ *  verbatim (BC-14's one source, `BULK_CONTENT_OUTCOME`; the store, the
+ *  adapter and the web runner type their outcomes from the same constant,
+ *  mirrored through `Object.values` exactly like `CHAT_MODE` in
+ *  agent-kind-settings-schema.ts). */
+export const bulkContentOutcomeSchema = z.enum(Object.values(BULK_CONTENT_OUTCOME));
 export type BulkContentOutcome = z.infer<typeof bulkContentOutcomeSchema>;
 
 /**
@@ -219,14 +223,18 @@ export const bulkContentItemResultSchema = z
   });
 export type BulkContentItemResult = z.infer<typeof bulkContentItemResultSchema>;
 
-/** Per-outcome tallies of one chunk; the result schema pins them to the items. */
+/** Per-outcome tallies of one chunk; the result schema pins them to the
+ *  items. The keys are the domain counts shape (`BulkContentCounts`, BC-14):
+ *  the `satisfies` pins key parity with `BULK_CONTENT_OUTCOME`'s camelCase
+ *  keys — a key added to or dropped from the vocabulary fails here until this
+ *  shape follows. */
 export const bulkContentCountsSchema = z
   .object({
     applied: z.number().int().nonnegative(),
     unchanged: z.number().int().nonnegative(),
     alreadyAbsent: z.number().int().nonnegative(),
     failed: z.number().int().nonnegative(),
-  })
+  } satisfies { [K in keyof typeof BULK_CONTENT_OUTCOME]: z.ZodNumber })
   .strict();
 export type BulkContentCounts = z.infer<typeof bulkContentCountsSchema>;
 
@@ -234,32 +242,25 @@ export type BulkContentCounts = z.infer<typeof bulkContentCountsSchema>;
  * The counts block must equal the per-item tally — the schema-level half of
  * the one-outcome-per-ID invariant (the request-to-response ID-set equality
  * spans two documents and belongs to the wire layer; see the module header).
+ * The tally itself is the domain's one derivation (`tallyBulkContentOutcomes`,
+ * BC-14) — the refinement only compares it against the submitted counts.
  */
 function refineResultCounts(
   value: { results: ReadonlyArray<BulkContentItemResult>; counts: BulkContentCounts },
   ctx: z.RefinementCtx,
 ): void {
-  let applied = 0;
-  let unchanged = 0;
-  let alreadyAbsent = 0;
-  let failed = 0;
-  for (const item of value.results) {
-    if (item.outcome === "applied") applied += 1;
-    else if (item.outcome === "unchanged") unchanged += 1;
-    else if (item.outcome === "already-absent") alreadyAbsent += 1;
-    else failed += 1;
+  const tally = tallyBulkContentOutcomes(value.results);
+  if (value.counts.applied !== tally.applied) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "applied"], message: `counts.applied ${value.counts.applied} must equal the applied tally ${tally.applied}` });
   }
-  if (value.counts.applied !== applied) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "applied"], message: `counts.applied ${value.counts.applied} must equal the applied tally ${applied}` });
+  if (value.counts.unchanged !== tally.unchanged) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "unchanged"], message: `counts.unchanged ${value.counts.unchanged} must equal the unchanged tally ${tally.unchanged}` });
   }
-  if (value.counts.unchanged !== unchanged) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "unchanged"], message: `counts.unchanged ${value.counts.unchanged} must equal the unchanged tally ${unchanged}` });
+  if (value.counts.alreadyAbsent !== tally.alreadyAbsent) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "alreadyAbsent"], message: `counts.alreadyAbsent ${value.counts.alreadyAbsent} must equal the already-absent tally ${tally.alreadyAbsent}` });
   }
-  if (value.counts.alreadyAbsent !== alreadyAbsent) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "alreadyAbsent"], message: `counts.alreadyAbsent ${value.counts.alreadyAbsent} must equal the already-absent tally ${alreadyAbsent}` });
-  }
-  if (value.counts.failed !== failed) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "failed"], message: `counts.failed ${value.counts.failed} must equal the failed tally ${failed}` });
+  if (value.counts.failed !== tally.failed) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["counts", "failed"], message: `counts.failed ${value.counts.failed} must equal the failed tally ${tally.failed}` });
   }
 }
 

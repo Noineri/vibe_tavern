@@ -100,11 +100,12 @@ export type { CoauthorLoreConflict } from './coauthor-lore-apply.js';
 // BC-21 bulk lore mutations: services/api imports this package only through
 // the package barrel, so the bulk result types must be reachable here for the
 // wire unit (BC-22) to type its one-to-one mapping onto BC-11's contract.
+// BC-14_outcome_source: the counts shape is the domain's `BulkContentCounts`
+// (typed on `LoreBulkResult`), not a store-owned type.
 export type {
   LoreBulkEntryAction,
   LoreBulkItemOutcome,
   LoreBulkItemResult,
-  LoreBulkCounts,
   LoreBulkResult,
   LoreBulkScopeConflict,
   LoreEntryBulkActionResult,

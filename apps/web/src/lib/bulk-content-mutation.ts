@@ -7,6 +7,7 @@ import {
   type BulkContentItemResult,
   type BulkContentResponse,
 } from "@vibe-tavern/api-contracts";
+import { tallyBulkContentOutcomes } from "@vibe-tavern/domain";
 
 /**
  * THE ONE BATCH RUNNER for every bulk content action in the web app
@@ -153,7 +154,8 @@ export interface BulkContentTally {
   failedIds: readonly string[];
   /** Cleanup warnings per applied ID — only IDs with ≥1 warning are keys. */
   warningsById: ReadonlyMap<string, readonly BulkContentCleanupWarning[]>;
-  /** Per-outcome counts matching `items` (the contract's counts shape). */
+  /** Per-outcome counts matching `items` (the domain counts shape —
+   *  tallied by the domain's `tallyBulkContentOutcomes`, BC-14). */
   counts: BulkContentCounts;
 }
 
@@ -261,32 +263,31 @@ function isUsableResponse(value: unknown): value is BulkContentResponse {
   return false;
 }
 
-/** Derive the report buckets ONCE; every list preserves input ID order. */
+/** Derive the report buckets ONCE; every list preserves input ID order. The
+ *  counts are the domain tally (`tallyBulkContentOutcomes`, BC-14) — never
+ *  re-derived here; only the per-outcome ID lists and the warnings map are
+ *  this module's own report shape. */
 function buildTally(items: readonly BulkContentItemResult[]): BulkContentTally {
   const appliedIds: string[] = [];
   const unchangedIds: string[] = [];
   const alreadyAbsentIds: string[] = [];
   const failedIds: string[] = [];
   const warningsById = new Map<string, readonly BulkContentCleanupWarning[]>();
-  const counts: BulkContentCounts = { applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 };
+  const counts: BulkContentCounts = tallyBulkContentOutcomes(items);
   for (const item of items) {
     switch (item.outcome) {
       case "applied":
         appliedIds.push(item.id);
-        counts.applied += 1;
         if (item.warnings !== undefined) warningsById.set(item.id, item.warnings);
         break;
       case "unchanged":
         unchangedIds.push(item.id);
-        counts.unchanged += 1;
         break;
       case "already-absent":
         alreadyAbsentIds.push(item.id);
-        counts.alreadyAbsent += 1;
         break;
       case "failed":
         failedIds.push(item.id);
-        counts.failed += 1;
         break;
     }
   }

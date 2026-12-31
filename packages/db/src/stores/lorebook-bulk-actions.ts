@@ -42,19 +42,24 @@
  *     never had entity files, and since SU-5/B lorebooks have no file mirror
  *     either, so no bulk path may write one.
  *
- * The outcome/conflict discriminants below restate BC-11's values verbatim
- * ("applied"/"unchanged"/"already-absent", "done"/"conflict", "scope"):
- * packages/db sits BESIDE api-contracts in the dependency graph (db ← domain
- * only — the `CoauthorLoreDraftBundle` precedent in coauthor-lore-apply.ts)
- * and must not import it; the wire unit maps these one-to-one onto
- * `bulkContentResponseSchema`. The counts tally mirrors the contract's
- * `refineResultCounts` derivation — same discriminants, same key names — a
- * deliberate fork: the dependency graph allows no shared source module, and
- * the contract's copy is a Zod refinement, not an importable function.
+ * The outcome vocabulary and the counts tally are NOT restated here any more:
+ * BC-14_outcome_source moved them into the domain leaf
+ * (`@vibe-tavern/domain` `bulk-content-outcomes.ts` — the one source the
+ * contract, this store, the API adapter and the web runner all import; db ←
+ * domain only, the `CoauthorLoreDraftBundle` precedent in
+ * coauthor-lore-apply.ts). The conflict discriminants below still restate
+ * BC-11's values verbatim ("done"/"conflict", "scope") — packages/db sits
+ * BESIDE api-contracts in the dependency graph and must not import it; the
+ * wire unit maps these one-to-one onto `bulkContentResponseSchema`.
  */
 import { eq, inArray } from 'drizzle-orm';
 import { lorebooks, loreEntries } from '../db-schema.js';
-import type { LoreEntryRole } from '@vibe-tavern/domain';
+import {
+  tallyBulkContentOutcomes,
+  type BulkContentCounts,
+  type BulkContentOutcome,
+  type LoreEntryRole,
+} from '@vibe-tavern/domain';
 import type { AppDb } from '../db-connection.js';
 
 /** The flag/delete entry actions the store executes — BC-11
@@ -66,10 +71,12 @@ import type { AppDb } from '../db-connection.js';
  *  header). */
 export type LoreBulkEntryAction = 'delete' | 'enable' | 'disable';
 
-/** Per-item outcome discriminants — BC-11 `bulkContentOutcomeSchema` minus
- *  "failed" (a store failure throws with zero writes; only the wire layer
- *  can produce a per-item "failed" row). */
-export type LoreBulkItemOutcome = 'applied' | 'unchanged' | 'already-absent';
+/** Per-item outcome discriminants — the domain vocabulary
+ *  (`BulkContentOutcome`) minus "failed": the store never emits "failed"
+ *  because a store-level failure THROWS with zero writes (the transaction
+ *  rolls back), so only the wire layer can produce a per-item "failed" row.
+ *  Derived, never re-listed. */
+export type LoreBulkItemOutcome = Exclude<BulkContentOutcome, 'failed'>;
 
 /** One outcome row per input ID, in input order — the wire's
  *  `bulkContentItemResultSchema` accepts this shape as-is: `reason` is
@@ -81,21 +88,13 @@ export interface LoreBulkItemResult {
   outcome: LoreBulkItemOutcome;
 }
 
-/** Per-outcome tallies of one call — key names match BC-11's
- *  `bulkContentCountsSchema`. `failed` is structurally present (always 0
- *  from the store) so the wire can pass the block through unchanged. */
-export interface LoreBulkCounts {
-  applied: number;
-  unchanged: number;
-  alreadyAbsent: number;
-  failed: number;
-}
-
 /** The success arm's payload — structurally the contract's
- *  `bulkContentResultSchema` body (results + counts, always equal). */
+ *  `bulkContentResultSchema` body (results + counts, always equal). The
+ *  counts are the domain shape; `failed` stays structurally present (always
+ *  0 from the store) so the wire can pass the block through unchanged. */
 export interface LoreBulkResult {
   results: LoreBulkItemResult[];
-  counts: LoreBulkCounts;
+  counts: BulkContentCounts;
 }
 
 /** The zero-write refusal for a foreign entry — the contract's `conflict`
@@ -112,18 +111,6 @@ export interface LoreBulkScopeConflict {
 export type LoreEntryBulkActionResult =
   | { status: 'done'; result: LoreBulkResult }
   | LoreBulkScopeConflict;
-
-/** Derive the counts block from the outcome rows — the one derivation, so
- *  the counts-equal-tally invariant holds by construction. */
-function tally(results: ReadonlyArray<LoreBulkItemResult>): LoreBulkCounts {
-  const counts: LoreBulkCounts = { applied: 0, unchanged: 0, alreadyAbsent: 0, failed: 0 };
-  for (const item of results) {
-    if (item.outcome === 'applied') counts.applied += 1;
-    else if (item.outcome === 'unchanged') counts.unchanged += 1;
-    else counts.alreadyAbsent += 1;
-  }
-  return counts;
-}
 
 /**
  * Delete / enable / disable several entries of ONE book — the BC-21 store
@@ -149,7 +136,7 @@ export async function bulkMutateEntriesTx(
 ): Promise<LoreEntryBulkActionResult> {
   const uniqueIds = [...new Set(entryIds)];
   if (uniqueIds.length === 0) {
-    return { status: 'done', result: { results: [], counts: tally([]) } };
+    return { status: 'done', result: { results: [], counts: tallyBulkContentOutcomes([]) } };
   }
   const flagValue = action === 'enable' ? 1 : 0;
   return db.transaction((tx): LoreEntryBulkActionResult => {
@@ -205,7 +192,7 @@ export async function bulkMutateEntriesTx(
           .run();
       }
     }
-    return { status: 'done', result: { results, counts: tally(results) } };
+    return { status: 'done', result: { results, counts: tallyBulkContentOutcomes(results) } };
   });
 }
 
@@ -234,7 +221,7 @@ export async function bulkSetEntriesRoleTx(
 ): Promise<LoreEntryBulkActionResult> {
   const uniqueIds = [...new Set(entryIds)];
   if (uniqueIds.length === 0) {
-    return { status: 'done', result: { results: [], counts: tally([]) } };
+    return { status: 'done', result: { results: [], counts: tallyBulkContentOutcomes([]) } };
   }
   return db.transaction((tx): LoreEntryBulkActionResult => {
     const rows = tx
@@ -275,7 +262,7 @@ export async function bulkSetEntriesRoleTx(
         .where(eq(loreEntries.id, id))
         .run();
     }
-    return { status: 'done', result: { results, counts: tally(results) } };
+    return { status: 'done', result: { results, counts: tallyBulkContentOutcomes(results) } };
   });
 }
 
@@ -294,7 +281,7 @@ export async function bulkSetLorebooksEnabledTx(
 ): Promise<LoreBulkResult> {
   const uniqueIds = [...new Set(lorebookIds)];
   if (uniqueIds.length === 0) {
-    return { results: [], counts: tally([]) };
+    return { results: [], counts: tallyBulkContentOutcomes([]) };
   }
   const flagValue = enabled ? 1 : 0;
   return db.transaction((tx): LoreBulkResult => {
@@ -327,6 +314,6 @@ export async function bulkSetLorebooksEnabledTx(
         .where(eq(lorebooks.id, id))
         .run();
     }
-    return { results, counts: tally(results) };
+    return { results, counts: tallyBulkContentOutcomes(results) };
   });
 }
