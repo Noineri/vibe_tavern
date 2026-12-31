@@ -97,6 +97,18 @@ export type {
 // barrel so the runtime refuses before anything is written.
 export { checkCoauthorLoreDraft, CoauthorLoreConflictError } from './coauthor-lore-apply.js';
 export type { CoauthorLoreConflict } from './coauthor-lore-apply.js';
+// BC-21 bulk lore mutations: services/api imports this package only through
+// the package barrel, so the bulk result types must be reachable here for the
+// wire unit (BC-22) to type its one-to-one mapping onto BC-11's contract.
+export type {
+  LoreBulkEntryAction,
+  LoreBulkItemOutcome,
+  LoreBulkItemResult,
+  LoreBulkCounts,
+  LoreBulkResult,
+  LoreBulkScopeConflict,
+  LoreEntryBulkActionResult,
+} from './lorebook-bulk-actions.js';
 
 export { ScriptStore } from './script-store.js';
 export type {

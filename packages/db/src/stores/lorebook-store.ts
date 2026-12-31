@@ -28,6 +28,8 @@ import {
   entryToCreateData,
   mergeCaseFormsKeys,
 } from './lore-entry-fields.js';
+import { bulkMutateEntriesTx, bulkSetLorebooksEnabledTx } from './lorebook-bulk-actions.js';
+import type { LoreBulkEntryAction, LoreBulkResult, LoreEntryBulkActionResult } from './lorebook-bulk-actions.js';
 
 // ─── Input types ──────────────────────────────────────────────────────────────
 
@@ -515,6 +517,25 @@ export class LorebookStore {
 
   async deleteEntry(id: string): Promise<void> {
     await this.db.delete(loreEntries).where(eq(loreEntries.id, id)).run();
+  }
+
+  // ─── Bulk content actions (BC-21) ──────────────────────────────────────────
+  // Implementation in `lorebook-bulk-actions.ts` — this file sits on its
+  // arch-gate line budget, so the additions moved out (the lorebook-links.ts
+  // extraction precedent). Book bulk DELETE is deliberately absent: the wire
+  // unit (BC-22) reuses deleteLorebook per admitted ID, keeping the
+  // leftover-file cleanup single-sourced.
+
+  /** Delete / enable / disable selected entries of ONE book: scope-checked in
+   *  the same transaction as the write, one outcome per input ID. */
+  async bulkMutateEntries(lorebookId: string, action: LoreBulkEntryAction, entryIds: ReadonlyArray<string>): Promise<LoreEntryBulkActionResult> {
+    return bulkMutateEntriesTx(this.db, lorebookId, action, entryIds, this.clock.now());
+  }
+
+  /** Enable / disable whole books — ONLY `enabled` moves; entries and links
+   *  are untouched (a disabled book keeps gating its entries). */
+  async bulkSetLorebooksEnabled(lorebookIds: ReadonlyArray<string>, enabled: boolean): Promise<LoreBulkResult> {
+    return bulkSetLorebooksEnabledTx(this.db, lorebookIds, enabled, this.clock.now());
   }
 
   /**
