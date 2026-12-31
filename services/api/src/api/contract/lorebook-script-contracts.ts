@@ -16,7 +16,12 @@ import type {
 	ScriptRow,
 } from "@vibe-tavern/db";
 import type { ScriptKind } from "@vibe-tavern/domain";
-import type { LorebookExportResult } from "@vibe-tavern/api-contracts";
+import type {
+	BulkContentResponse,
+	BulkLorebookActionRequest,
+	BulkLoreEntryActionRequest,
+	LorebookExportResult,
+} from "@vibe-tavern/api-contracts";
 import type { LorebookImportResult } from "../../domain/lorebook/lorebook-import-service.js";
 import type { ScriptTestResult } from "../../domain/scripts-engine/script-test-service.js";
 
@@ -39,6 +44,15 @@ export interface LorebookRuntimeApi {
 	createLorebook: (body: { name: string; description?: string; scopeType: string; links?: Array<{ targetType: string; targetId: string }>; chatId?: string; scanDepth?: number; tokenBudget?: number; tokenBudgetPercent?: number | null; recursiveScanning?: boolean }) => Promise<Lorebook>;
 	updateLorebookMeta: (lorebookId: string, body: { name?: string; description?: string; scanDepth?: number; tokenBudget?: number; tokenBudgetPercent?: number | null; recursiveScanning?: boolean; enabled?: boolean; scopeType?: string }) => Promise<Lorebook>;
 	deleteLorebook: (lorebookId: string) => Promise<void>;
+	/** Bulk content actions (BULK_CONTENT_ACTIONS_PLAN.md Wave 2.1, unit BC-22):
+	 *  the request is BC-11's `bulkLorebookActionRequestSchema` (delete, or
+	 *  enable/disable with its paired flag), the body is the discriminated
+	 *  `bulkContentResponseSchema` — one outcome per input ID; a request-level
+	 *  conflict (zero writes) carries no per-item results. Book delete reuses
+	 *  `deleteLorebook` per admitted ID so the leftover-file cleanup stays
+	 *  single-sourced (BC-21 header); enable/disable rides the store's bulk
+	 *  flag method. */
+	bulkMutateLorebooks: (body: BulkLorebookActionRequest) => Promise<BulkContentResponse>;
 	duplicateLorebook: (lorebookId: string, overrides?: { name?: string; scopeType?: string; characterId?: string | null; personaId?: string | null }) => Promise<{ lorebook: Lorebook; links: LorebookLink[] }>;
 	exportLorebook: (lorebookId: string) => Promise<LorebookExportResult>;
 	getLorebookLinks: (lorebookId: string) => Promise<LorebookLink[]>;
@@ -49,6 +63,13 @@ export interface LorebookRuntimeApi {
 	createLoreEntry: (lorebookId: string, body: Record<string, unknown>) => Promise<LoreEntry>;
 	updateLoreEntry: (lorebookId: string, entryId: string, body: Record<string, unknown>) => Promise<LoreEntry>;
 	deleteLoreEntry: (lorebookId: string, entryId: string) => Promise<void>;
+	/** Bulk delete / enable / disable of selected entries of ONE book (BC-22;
+	 *  request is BC-11's `bulkLoreEntryActionRequestSchema`). `lorebookId` is
+	 *  the explicit scope key — the route cross-checks the body's copy against
+	 *  the path before admitting rows; the store re-checks ownership inside the
+	 *  write transaction, so a foreign ID refuses the whole request with zero
+	 *  writes (the typed `scope` conflict arm). */
+	bulkMutateLoreEntries: (lorebookId: string, body: BulkLoreEntryActionRequest) => Promise<BulkContentResponse>;
 	listLoreEntries: (lorebookId: string) => Promise<LoreEntry[]>;
 	reorderLoreEntries: (lorebookId: string, updates: Array<{ id: string; sortOrder: number; position?: string }>) => Promise<LoreEntry[]>;
 	testLoreActivation: (lorebookId: string, body: { text: string }) => Promise<{ activatedIds: string[]; totalEntries: number }>;

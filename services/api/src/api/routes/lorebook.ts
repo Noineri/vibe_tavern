@@ -24,6 +24,16 @@ export function createLorebookRoutes(runtime: LorebookRuntimeApi) {
       const body = c.req.valid("json");
       return c.json(await runtime.createLorebook(body), 201);
     })
+    // ── Bulk content actions (BC-22) ────────────────────────────────────
+    // Both endpoints answer with the discriminated BC-11 body whatever HTTP
+    // status they pair with (the contract's own wording): the client parses it
+    // status-independently, and unwrapRpc throws on any non-ok — so conflicts
+    // ride 200 and land in the runner's typed zero-write conflict arm instead
+    // of its "ambiguous" one.
+    .post("/api/lorebooks/bulk", zValidator("json", schemas.bulkLorebookActionRequestSchema), async (c) => {
+      const body = c.req.valid("json");
+      return c.json(await runtime.bulkMutateLorebooks(body));
+    })
     .patch("/api/lorebooks/:lorebookId", zValidator("json", schemas.updateLorebookMetaSchema), async (c) => {
       const body = c.req.valid("json");
       return c.json(
@@ -46,6 +56,22 @@ export function createLorebookRoutes(runtime: LorebookRuntimeApi) {
     .post("/api/lorebooks/:lorebookId/entries", zValidator("json", schemas.createLoreEntrySchema), async (c) => {
       const body = c.req.valid("json");
       return c.json(await runtime.createLoreEntry(c.req.param("lorebookId"), body));
+    })
+    // Entries bulk (BC-22): the PATH parameter is the scope key — explicit
+    // scope keys only, nothing inferred from an "active" editor. A body that
+    // names a different book is refused with ZERO writes (the typed conflict
+    // arm) before any admission.
+    .post("/api/lorebooks/:lorebookId/entries/bulk", zValidator("json", schemas.bulkLoreEntryActionRequestSchema), async (c) => {
+      const body = c.req.valid("json");
+      const pathBookId = c.req.param("lorebookId");
+      if (body.lorebookId !== pathBookId) {
+        return c.json({
+          status: "conflict",
+          conflict: "scope",
+          detail: `Request body names lorebook '${body.lorebookId}', but the route scope is lorebook '${pathBookId}'.`,
+        });
+      }
+      return c.json(await runtime.bulkMutateLoreEntries(pathBookId, body));
     })
     .patch("/api/lorebooks/:lorebookId/entries/reorder", zValidator("json", schemas.reorderLoreEntriesSchema), async (c) => {
       const body = c.req.valid("json");
