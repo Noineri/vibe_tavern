@@ -16,7 +16,6 @@ import { SidebarBranchRename } from "./sections/SidebarBranchRename.js";
 import { RichChatRow } from "./sections/RichChatRow.js";
 import { ChatListSection } from "./sections/ChatListSection.js";
 import { Icons } from "../shared/icons.js";
-import { Toggle } from "../shared/Toggle.js";
 
 import { cn } from "../../lib/cn.js";
 import { resolveEntityAvatarUrl } from "../../lib/avatar.js";
@@ -111,8 +110,9 @@ export function Sidebar() {
     query: chatListQuery,
   });
 
+  const canShowChatPreviews = mode === "play" && !sidebarCollapsed && framedWide === true;
   const previews = useSidebarChatPreviews({
-    enabled: mode === "play" && !sidebarCollapsed && framedWide === true && previewsVisible,
+    enabled: canShowChatPreviews && previewsVisible,
     chatIds: sectionChats.filter((chatItem) => chatItem.mode !== "coauthor").map((chatItem) => chatItem.id),
     characterId: currentCharacterId,
   });
@@ -279,16 +279,25 @@ export function Sidebar() {
                   onToggleSearch={() => setChatSearchOpen((v) => !v)}
                   searchQuery={chatListQuery}
                   onSearchQueryChange={setChatListQuery}
+                  afterSearchAction={canShowChatPreviews && (
+                    <CustomTooltip content={t("sidebar_chat_previews")}>
+                      <button
+                        type="button"
+                        aria-label={t("sidebar_chat_previews")}
+                        aria-pressed={previewsVisible}
+                        className={cn("iBtn size-5", previewsVisible && "bg-accent-dim ring-1 ring-inset ring-accent")}
+                        onClick={() => setPreviewsVisible(!previewsVisible)}
+                      >
+                        {previewsVisible ? <Icons.Eye /> : <Icons.EyeOff />}
+                      </button>
+                    </CustomTooltip>
+                  )}
                   importTooltipKey="sidebar_import_chat"
                   onImport={() => setImportModal("chat")}
                   createTooltipKey="sidebar_new_chat_active_char"
                   onCreate={() => { void character.handleCreateChat(currentCharacterId ?? undefined); }}
                 />
               }
-              displayControls={<label className="flex min-h-11 items-center justify-between gap-3 px-0.5 font-ui text-[calc(var(--ui-fs)-2px)] text-t2">
-                <span>{t("sidebar_chat_previews")}</span>
-                <Toggle checked={previewsVisible} onChange={setPreviewsVisible} aria-label={t("sidebar_chat_previews")} />
-              </label>}
               chats={chats}
               sectionChats={sectionChats}
               activeChatId={activeChatId}

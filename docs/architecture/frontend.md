@@ -554,7 +554,7 @@ Compact rendering does not replace the preferred wide view.
 The character library has its own search and filters, opens as a desktop dialog or a separate touch sheet, and selects a character only through an explicit pick.
 The touch Rail retains its character-to-chat drill-in.
 
-Chat excerpts are an opt-in device-local display preference, off by default, available through a labeled switch in the wide desktop chat footer and touch character chat lists.
+Chat excerpts are an opt-in device-local display preference, off by default, controlled by the preview icon next to Search in the wide desktop Chats header and by a labeled switch in touch character chat lists.
 The client requests bounded batches only for eligible visible RP chats while that surface is open, drops stale responses on scope or preference changes, and keeps excerpts in memory rather than browser storage.
 The projection and its omissions are described in [Sidebar chat previews](./api-reference.md#post-apichatssidebar-previews).
 

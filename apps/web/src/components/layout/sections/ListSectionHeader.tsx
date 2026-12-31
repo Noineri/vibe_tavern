@@ -19,6 +19,7 @@
  * Tag filtering is characters-only: chats omit `availableTags` (the panel then
  * renders the name input alone, per `ListSearchPanel`'s `availableTags?` opt).
  */
+import type { ReactNode } from "react";
 import { ListSortToggle } from "../../shared/ListSortToggle.js";
 import { ListSearchPanel } from "../../shared/ListSearchPanel.js";
 import { CustomTooltip } from "../../shared/Tooltip.js";
@@ -38,6 +39,7 @@ type ListSectionHeaderProps = {
   onToggleSearch: () => void;
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
+  afterSearchAction?: ReactNode;
   importTooltipKey: keyof Resources["en"];
   onImport: () => void;
   createTooltipKey: keyof Resources["en"];
@@ -60,6 +62,7 @@ export function ListSectionHeader({
   onToggleSearch,
   searchQuery,
   onSearchQueryChange,
+  afterSearchAction,
   importTooltipKey,
   onImport,
   createTooltipKey,
@@ -86,6 +89,7 @@ export function ListSectionHeader({
             <Icons.Search />
           </button>
         </CustomTooltip>
+        {afterSearchAction}
         <CustomTooltip content={t(importTooltipKey)}>
           <button type="button" aria-label={t(importTooltipKey)} className="iBtn size-5" onClick={onImport}>
             <Icons.Import />

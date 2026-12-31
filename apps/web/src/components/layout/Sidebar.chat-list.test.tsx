@@ -651,9 +651,10 @@ it("opts into wide RP previews and clears them when the panel narrows", async ()
   const view = render(<DesktopSidebarLayoutProvider shellWidth={1200} viewportWidth={1200} themeWidth={430} rightOpen={false}><Sidebar /></DesktopSidebarLayoutProvider>);
   try {
     expect(requests).toEqual([]);
-    const toggle = view.getByRole("switch", { name: "sidebar_chat_previews" });
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    const toggle = view.getByRole("button", { name: "sidebar_chat_previews" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     await waitFor(() => expect(view.getByText("Excerpt 1")).toBeTruthy());
     expect(requests).toEqual([["chat-a1", "chat-a2"]]);
     act(() => useSnapshotStore.getState().invalidateChatPreview("chat-a1"));
@@ -662,11 +663,14 @@ it("opts into wide RP previews and clears them when the panel narrows", async ()
     expect(CHAT_STUB.handleSwitchChat).toHaveBeenCalledWith("chat-a1");
     act(() => useSidebarDisplayStore.setState({ preferredWidth: 300 }));
     expect(view.queryByText("Excerpt 2")).toBeNull();
-    expect(view.queryByRole("switch", { name: "sidebar_chat_previews" })).toBeNull();
+    expect(view.queryByRole("button", { name: "sidebar_chat_previews" })).toBeNull();
     expect(requests.length).toBe(2);
     act(() => useSidebarDisplayStore.setState({ preferredWidth: 430 }));
     await waitFor(() => expect(view.getByText("Excerpt 3")).toBeTruthy());
-    fireEvent.click(view.getByRole("switch", { name: "sidebar_chat_previews" }));
+    const restoredToggle = view.getByRole("button", { name: "sidebar_chat_previews" });
+    expect(restoredToggle.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(restoredToggle);
+    expect(restoredToggle.getAttribute("aria-pressed")).toBe("false");
     expect(view.queryByText("Excerpt 3")).toBeNull();
     expect(requests.length).toBe(3);
   } finally {
@@ -686,11 +690,13 @@ it("places wide chat actions before the chat rows and search immediately after t
   try {
     const section = [...view.container.querySelectorAll("section")].find((item) => item.textContent?.includes("sidebar_chats"))!;
     const search = within(section).getByRole("button", { name: "search_name_placeholder" });
+    const preview = within(section).getByRole("button", { name: "sidebar_chat_previews" });
     const rows = section.querySelector("[data-scroll-viewport]")!;
-    expect(search.compareDocumentPosition(rows) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(search.nextElementSibling, "preview control is in the toolbar directly after search").toBe(preview);
+    expect(preview.compareDocumentPosition(rows) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(view.queryByRole("switch", { name: "sidebar_chat_previews" }), "no duplicate footer switch").toBeNull();
     fireEvent.click(search);
     expect(within(section).getByPlaceholderText("search_name_placeholder")).toBeTruthy();
-    expect(view.getByRole("switch", { name: "sidebar_chat_previews" })).toBeTruthy();
     expect(getComputedStyle(section).gridTemplateAreas).toContain('"title tools"');
   } finally {
     view.unmount();
