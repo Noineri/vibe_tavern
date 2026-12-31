@@ -14,64 +14,34 @@ const CREDS = {
 } satisfies ProviderOAuthCredentialRecord;
 const HOST_ID = /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-let fixtureSequence = 0;
-let operationSequence = 0;
-let traceRecords = 0;
-const traceEnabled = process.platform === "win32" && (Boolean(process.env.CI) || process.env.VT_VAULT_TRACE === "1");
-
 async function createFixture() {
   const dataDir = await mkdtemp(join(tmpdir(), "vt-siwc-vault-"));
   const root = join(dataDir, PROVIDER_OAUTH_VAULT_DIRECTORY);
-  const fixture = ++fixtureSequence;
-  const started = performance.now();
-  const windowsOperation: typeof runWindowsVaultOperation = async (...args) => {
-    const id = ++operationSequence;
-    // Begin/results use fixture-relative time; native phases use operation-relative
-    // parent time or child stopwatch time, identified by their fixed phase names.
-    const record = (phase: string, duration?: number) => {
-      if (!traceEnabled || traceRecords >= 512 || fixture > 9999 || id > 9999) return;
-      traceRecords++;
-      const elapsed = Math.min(999999999, Math.floor(duration ?? (performance.now() - started)));
-      console.error(`[vault-trace] fixture=${fixture} id=${id} op=${args[2]} phase=${phase} elapsed_ms=${elapsed}`);
-    };
-    record("begin");
-    try {
-      const result = await runWindowsVaultOperation(args[0], args[1], args[2], args[3], args[4], traceEnabled ? (phase, elapsed) => record(phase, elapsed) : undefined);
-      record(result.kind);
-      return result;
-    } catch (error) {
-      record("rejected");
-      throw error;
-    }
-  };
-  const reopen = () => createProviderOAuthVault(dataDir, { windowsOperation });
+  const reopen = () => createProviderOAuthVault(dataDir);
   return { dataDir, root, vault: reopen(), reopen };
 }
 
 /** Native NTFS reader/check separate from the code under test. No fixture credentials go to a command line. */
-async function windowsAcl(path: string, script: string) {
+async function windowsAcl(path: string, script: string, step: "directory inspection" | "file inspection" | "file mutation") {
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot) throw new Error("Windows test requires its native PowerShell");
-  const child = Bun.spawn({
+  const child = (() => {
+    try { return Bun.spawn({
     cmd: [join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`],
-    // An inherited PowerShell 7 module path can break Get-Acl in Windows PowerShell 5.1.
-    env: { SystemRoot: systemRoot, WINDIR: systemRoot, VT_VAULT_TEST_PATH: path },
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot, VT_VAULT_TEST_PATH: path, VT_VAULT_TEST_DIRECTORY: step === "directory inspection" ? "1" : "0" },
     stdin: "ignore",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "ignore",
     windowsHide: true,
-  });
-  const [body, diagnostic, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  expect(code, diagnostic.trim()).toBe(0);
-  return body.trim();
+    }); } catch { throw new Error(`${step}: native child spawn failed`); }
+  })();
+  const [body, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  expect(code, `${step}: native child exit`).toBe(0);
+  return body.trim() === "private" ? "private" : "not private";
 }
 
 const EXPECT_PRIVATE_ACL = `
-  $acl = Get-Acl -LiteralPath $env:VT_VAULT_TEST_PATH
+  $acl = if ($env:VT_VAULT_TEST_DIRECTORY -eq "1") { [IO.Directory]::GetAccessControl($env:VT_VAULT_TEST_PATH) } else { [IO.File]::GetAccessControl($env:VT_VAULT_TEST_PATH) }
   $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
   $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
   $others = @($rules | Where-Object { $_.IdentityReference -ne $sid })
@@ -79,11 +49,11 @@ const EXPECT_PRIVATE_ACL = `
 `;
 
 const GRANT_EVERYONE_READ = `
-  $acl = Get-Acl -LiteralPath $env:VT_VAULT_TEST_PATH
+  $acl = [IO.File]::GetAccessControl($env:VT_VAULT_TEST_PATH)
   $guest = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
   $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($guest, 'Read', 'Allow')
   $acl.AddAccessRule($rule)
-  Set-Acl -LiteralPath $env:VT_VAULT_TEST_PATH -AclObject $acl
+  [IO.File]::SetAccessControl($env:VT_VAULT_TEST_PATH, $acl)
 `;
 
 describe("local provider credential vault", () => {
@@ -123,22 +93,28 @@ describe("local provider credential vault", () => {
 
   test("verifies native owner-only directory/file permissions and fails closed if a file becomes readable by others", async () => {
     const { root, vault } = await createFixture();
-    await vault.save(CREDS);
+    await vault.save(CREDS).catch(() => { throw new Error("owner save: failed"); });
+    const ownerRecord = await vault.read(CREDS.registrationId).catch(() => { throw new Error("owner read: failed"); });
+    expect(JSON.stringify(ownerRecord) === JSON.stringify(CREDS), "owner read: record matches").toBe(true);
     const files = await readdir(root);
-    expect(files).toHaveLength(1);
+    expect(files, "initial file set").toHaveLength(1);
     const path = join(root, files[0]!);
     if (process.platform === "win32") {
-      expect(await windowsAcl(root, EXPECT_PRIVATE_ACL)).toBe("private");
-      expect(await windowsAcl(path, EXPECT_PRIVATE_ACL)).toBe("private");
-      await windowsAcl(path, GRANT_EVERYONE_READ);
+      expect(await windowsAcl(root, EXPECT_PRIVATE_ACL, "directory inspection"), "directory inspection: ACL").toBe("private");
+      expect(await windowsAcl(path, EXPECT_PRIVATE_ACL, "file inspection"), "file inspection: ACL").toBe("private");
+      await windowsAcl(path, GRANT_EVERYONE_READ, "file mutation");
     } else {
       expect((await lstat(root)).mode & 0o777).toBe(0o700);
       expect((await lstat(path)).mode & 0o777).toBe(0o600);
       await chmod(path, 0o644);
     }
-    await expect(vault.read(CREDS.registrationId)).rejects.toMatchObject({ code: "privacy_unavailable" });
-    await expect(vault.save({ ...CREDS, accessToken: "must-not-replace" })).rejects.toMatchObject({ code: "privacy_unavailable" });
-    expect(await readdir(root)).toEqual(files);
+    const refusalResult = (operation: Promise<unknown>) => operation.then(
+      () => "resolved",
+      (error: unknown) => typeof error === "object" && error !== null && "code" in error && error.code === "privacy_unavailable" ? "privacy_unavailable" : "other rejection",
+    );
+    expect(await refusalResult(vault.read(CREDS.registrationId)), "modified file: read refusal").toBe("privacy_unavailable");
+    expect(await refusalResult(vault.save({ ...CREDS, accessToken: "must-not-replace" })), "modified file: write refusal").toBe("privacy_unavailable");
+    expect(await readdir(root), "modified file: unchanged file set").toEqual(files);
   });
 
   test("declines to create credentials inside an unprotected root or follow a redirected vault directory", async () => {

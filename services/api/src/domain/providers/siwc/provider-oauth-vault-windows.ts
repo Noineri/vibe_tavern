@@ -4,12 +4,6 @@ import { join } from "node:path";
 // in the create call, and checking a FileStream checks the handle we actually use.
 // Only paths/control data go into the environment: secret bytes use private pipes.
 const OWNER_ONLY_IO = String.raw`
-$trace = $env:VT_SIWC_VAULT_TRACE -eq '1'
-if ($trace) { $clock = [Diagnostics.Stopwatch]::StartNew() }
-function Trace-Phase($phase) {
-  if ($trace) { [Console]::Error.WriteLine(('{0} {1}' -f $phase, $clock.ElapsedMilliseconds)) }
-}
-Trace-Phase 'entry'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = $env:VT_SIWC_VAULT_ROOT
@@ -29,15 +23,12 @@ try {
   if ($root -notmatch '^[A-Za-z]:\\') { throw 'Not a local drive path' }
   $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
   if ($drive.DriveType -notin @('Fixed', 'Removable') -or $drive.DriveFormat -notin @('NTFS', 'ReFS')) { throw 'Cannot prove local ACL support' }
-  Trace-Phase 'drive'
   $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-  Trace-Phase 'sid'
   for ($dir = [IO.Path]::GetDirectoryName($root); $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
     $attributes = [IO.File]::GetAttributes($dir)
     if (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected parent' }
   }
 
-  Trace-Phase 'parents'
   if (-not [IO.Directory]::Exists($root)) {
     $security = [Security.AccessControl.DirectorySecurity]::new()
     $security.SetOwner($sid)
@@ -63,47 +54,21 @@ try {
       $stream.Flush($true)
     } finally { $stream.Dispose() }
   } else {
-    try { $attributes = [IO.File]::GetAttributes($path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { Trace-Phase 'work'; exit 2 }
+    try { $attributes = [IO.File]::GetAttributes($path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { exit 2 }
     if (($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault file' }
     $share = [IO.FileShare]::Read -bor [IO.FileShare]::Delete
-    try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', $share) } catch [IO.FileNotFoundException] { Trace-Phase 'work'; exit 2 }
+    try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', $share) } catch [IO.FileNotFoundException] { exit 2 }
     try {
       Assert-OwnerOnly ($stream.GetAccessControl())
       if ($op -eq 'read') {
-        if ($stream.Length -gt $limit) { Trace-Phase 'work'; exit 4 }
+        if ($stream.Length -gt $limit) { exit 4 }
         $stream.CopyTo([Console]::OpenStandardOutput())
       }
     } finally { $stream.Dispose() }
   }
-  Trace-Phase 'work'
   exit 0
-} catch { Trace-Phase 'work'; exit 3 }
+} catch { exit 3 }
 `;
-
-type ChildTracePhase = "entry" | "drive" | "sid" | "parents" | "work";
-type WindowsVaultTracePhase = "spawn" | "exit" | "drain" | `arrival-${ChildTracePhase}` | `child-${ChildTracePhase}`;
-type WindowsVaultTrace = (phase: WindowsVaultTracePhase, elapsedMs: number) => void;
-
-async function traceWindowsStderr(stream: ReadableStream<Uint8Array>, trace: WindowsVaultTrace, started: number): Promise<void> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let pending = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    pending += decoder.decode(value, { stream: true });
-    if (pending.length > 4096) { pending = ""; continue; }
-    const lines = pending.split("\n");
-    pending = lines.pop() ?? "";
-    for (const line of lines) {
-      const match = /^(entry|drive|sid|parents|work) (\d{1,9})\r?$/.exec(line);
-      if (!match) continue;
-      const phase = match[1] as ChildTracePhase;
-      trace(`arrival-${phase}`, performance.now() - started);
-      trace(`child-${phase}`, Number(match[2]));
-    }
-  }
-}
 
 type WindowsVaultOperation = "stage" | "read" | "verify";
 type WindowsVaultResult =
@@ -116,18 +81,15 @@ export async function runWindowsVaultOperation(
   operation: WindowsVaultOperation,
   limit: number,
   content?: string,
-  trace?: WindowsVaultTrace,
 ): Promise<WindowsVaultResult> {
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot) return { kind: "unsafe" };
   const executable = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const started = performance.now();
   const processHandle = Bun.spawn({
     cmd: [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", OWNER_ONLY_IO],
     // Detached or packaged servers may have no console for this child to inherit.
     windowsHide: true,
     env: {
-      ...(trace ? { VT_SIWC_VAULT_TRACE: "1" } : {}),
       SystemRoot: systemRoot,
       WINDIR: systemRoot,
       VT_SIWC_VAULT_ROOT: root,
@@ -137,10 +99,8 @@ export async function runWindowsVaultOperation(
     },
     stdin: content === undefined ? "ignore" : "pipe",
     stdout: "pipe",
-    stderr: trace ? "pipe" : "ignore",
+    stderr: "ignore",
   });
-  trace?.("spawn", performance.now() - started);
-  const traceDone = trace && processHandle.stderr ? traceWindowsStderr(processHandle.stderr, trace, started) : Promise.resolve();
   const writeInput = async () => {
     if (content === undefined || !processHandle.stdin) return;
     try {
@@ -151,11 +111,7 @@ export async function runWindowsVaultOperation(
   };
   // A failed ACL check may close the pipe without consuming the input. The
   // child verifies the exact byte count before returning success.
-  const [bytes, exitCode] = await Promise.all([
-    new Response(processHandle.stdout).bytes().then((bytes) => { trace?.("drain", performance.now() - started); return bytes; }),
-    processHandle.exited.then((code) => { trace?.("exit", performance.now() - started); return code; }),
-    writeInput().catch(() => undefined), traceDone,
-  ]);
+  const [bytes, exitCode] = await Promise.all([new Response(processHandle.stdout).bytes(), processHandle.exited, writeInput().catch(() => undefined)]);
   if (exitCode === 0) return { kind: "ok", bytes };
   if (exitCode === 2) return { kind: "missing" };
   if (exitCode === 4) return { kind: "oversized" };
