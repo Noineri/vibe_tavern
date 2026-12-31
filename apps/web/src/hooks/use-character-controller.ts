@@ -1,5 +1,5 @@
 import { useState, type ChangeEvent, type DragEvent } from "react";
-import type { ChatId, ChatMode, PronounForms } from "@vibe-tavern/domain";
+import { CHAT_EXPORT_FORMAT, type ChatExportFormat, type ChatId, type ChatMode, type PronounForms } from "@vibe-tavern/domain";
 import { packMonolith } from "@vibe-tavern/db/codecs";
 import { toast } from "sonner";
 import { getT } from "../i18n/locale-helpers.js";
@@ -26,7 +26,7 @@ import {
   duplicateCharacterAction,
   avatarUploadAction,
   exportCharacterAction,
-  exportChatJsonlAction,
+  exportChatAction,
   exportPromptTraceAction,
 } from "../stores/api-actions/character-actions.js";
 import { fetchBootstrapAction } from "../stores/api-actions/bootstrap-actions.js";
@@ -76,6 +76,7 @@ export interface CharacterControllerActions {
   handleExportCharacter: (characterId: string) => Promise<void>;
   handleExportPng: (characterId: string) => Promise<void>;
   handleExportVtf: (characterId: string) => Promise<void>;
+  handleExportChat: (chatId: ChatId, format: ChatExportFormat) => Promise<void>;
   handleExportChatJsonl: (chatId: ChatId) => Promise<void>;
   handleExportPromptTrace: (traceId: string) => Promise<void>;
   isSavingCharacter: boolean;
@@ -521,15 +522,17 @@ export function useCharacterController(): CharacterControllerActions {
     }
   }
 
-  async function handleExportChatJsonl(chatId: ChatId): Promise<void> {
+  async function handleExportChat(chatId: ChatId, format: ChatExportFormat): Promise<void> {
     try {
-      const text = await exportChatJsonlAction(chatId);
-      const title = useSnapshotStore.getState().activeChat?.title ?? "chat";
-      const safeTitle = title.replace(/[^a-zA-Z0-9_-]/g, "_");
-      downloadTextFile(`${safeTitle}.jsonl`, text, "application/x-ndjson");
+      const { text, fileName, mimeType } = await exportChatAction(chatId, format);
+      downloadTextFile(fileName, text, mimeType);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : getT()("failed_to_export_chat"));
     }
+  }
+
+  async function handleExportChatJsonl(chatId: ChatId): Promise<void> {
+    await handleExportChat(chatId, CHAT_EXPORT_FORMAT.jsonl);
   }
 
   async function handleExportPromptTrace(traceId: string): Promise<void> {
@@ -569,6 +572,7 @@ export function useCharacterController(): CharacterControllerActions {
     handleExportCharacter,
     handleExportPng,
     handleExportVtf,
+    handleExportChat,
     handleExportChatJsonl,
     handleExportPromptTrace,
     isSavingCharacter,

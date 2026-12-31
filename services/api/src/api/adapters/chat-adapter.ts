@@ -1,3 +1,4 @@
+import { getSidebarChatPreviews } from "../../domain/chat/chat-sidebar-preview.js";
 import type { ChatRuntimeApi, SttRuntimeApi } from "../contract/runtime-api.js";
 import type { ChatSendBody } from "../contract/chat-runtime-contracts.js";
 import { brandId, parseStoredAttachments, resolveEffectiveSettings, resolveCoauthorGenerationProfile, normalizeSceneTrackerConfig, applySceneTrackerConfigPatch, findInvalidXmlKeys, SCENE_PROMPT_FORMAT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type ChatBranchId, type MessageId, type MessageVariantId, type PromptPresetId, type SceneTrackerConfigPatch, type CoauthorContextLink, type CoauthorTransport, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
@@ -105,6 +106,8 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	deleteCoauthorReview: ChatRuntimeApi["deleteCoauthorReview"] = (id) => new CoauthorReviewService(this.stores).delete(id);
 
 	// ─── Lifecycle ──────────────────────────────────────────────────────
+
+	getSidebarChatPreviews: ChatRuntimeApi["getSidebarChatPreviews"] = (body) => getSidebarChatPreviews(this.stores, body);
 
 	getChatSnapshot = async (chatId: string): Promise<ChatSwitchResponse> => {
 		return this.sessionRuntime.chatLifecycle.switchChat(brandId<ChatId>(chatId));
@@ -576,8 +579,8 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 
 	// ─── Export ─────────────────────────────────────────────────────────
 
-	exportChatJsonl = (chatId: string) =>
-		this.sessionRuntime.exportChatJsonl(chatId);
+	exportChat = (chatId: string, format: import("@vibe-tavern/domain").ChatExportFormat) =>
+		this.sessionRuntime.exportChat(chatId, format);
 
 	exportPromptTrace = (traceId: string) =>
 		this.sessionRuntime.exportPromptTrace(traceId);

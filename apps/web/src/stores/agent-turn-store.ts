@@ -575,6 +575,8 @@ interface AgentTurnState {
   ) => void;
   /** Drop the active turn's activities for a thread (turn start / switch / Apply / Reject). */
   clearTurn: (kind: AgentKind, threadId: string) => void;
+  /** Drop all ephemeral state for a deleted thread (activities, feed, and todo). */
+  clearThread: (kind: AgentKind, threadId: string) => void;
   /** Read the activities for a thread (empty array if none). */
   getActivities: (kind: AgentKind, threadId: string) => AgentToolActivity[];
   /** TAG-7 (restored PM-7): full-rewrite replace of a thread's live todo
@@ -645,6 +647,22 @@ export const useAgentTurnStore = create<AgentTurnState>((set, get) => ({
       return { turnsByThread: nextActivities, feedByThread: nextFeed };
     });
     // ER-10 wires draft persistence (experience-copilot-draft.ts) — not yet available.
+  },
+  clearThread: (kind, threadId) => {
+    const key = agentThreadKey(kind, threadId);
+    set((s) => {
+      const hasActivities = s.turnsByThread[key] !== undefined;
+      const hasFeed = s.feedByThread[key] !== undefined;
+      const hasTodo = s.todoByThread[key] !== undefined;
+      if (!hasActivities && !hasFeed && !hasTodo) return s;
+      const nextActivities = { ...s.turnsByThread };
+      delete nextActivities[key];
+      const nextFeed = { ...s.feedByThread };
+      delete nextFeed[key];
+      const nextTodo = { ...s.todoByThread };
+      delete nextTodo[key];
+      return { turnsByThread: nextActivities, feedByThread: nextFeed, todoByThread: nextTodo };
+    });
   },
   resolveProposalActivity: (kind, threadId, toolCallId, proposal) => {
     const key = agentThreadKey(kind, threadId);

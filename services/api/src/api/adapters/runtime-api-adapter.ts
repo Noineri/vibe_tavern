@@ -307,6 +307,9 @@ export class RuntimeApiAdapter implements RuntimeApi {
 			sidechatSkillService,
 			attachmentAssetLoader,
 			(assetId) => assetService.cleanup(assetId),
+			undefined,
+			undefined,
+			({ name, content, mimeType }) => assetService.upload(new File([content], name, { type: mimeType })),
 		);
 		// AFP-11: the additive feed/detail reads over the AFP-10 domain
 		// projection (store-only — no services, no orchestrators).

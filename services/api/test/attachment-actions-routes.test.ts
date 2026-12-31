@@ -143,6 +143,18 @@ describe("chat attachment action routes (CA-2b)", () => {
     expect(h.execute).not.toHaveBeenCalled();
   });
 
+  test("encoded attachment IDs update the selected file without touching its neighbor", async () => {
+    const harness = await setup();
+    const selected = { ...await harness.file(), id: "folder/file" };
+    const neighbor = { ...await harness.file(), id: "file" };
+    const message = await harness.seed([selected, neighbor]);
+    const response = await harness.request(message.id, encodeURIComponent(selected.id), "include-in-prompt", "_", {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ includeInPrompt: false }),
+    });
+    expect(response.status).toBe(200);
+    expect((await harness.dto(message.id)).attachments).toEqual([{ ...selected, includeInPrompt: false }, neighbor]);
+  });
+
   test("text file exclude and restore persist with the existing ok response; ordinary image stays refused", async () => {
     const h = await setup();
     const attachment = await h.file();

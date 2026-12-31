@@ -12,8 +12,8 @@ import type { ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import type { AgentMessageAction, AgentMessageMarkup } from "../../../lib/agent-host-registry.js";
 import { AttachmentGrid } from "../../chat/AttachmentGrid.js";
 import { PENDING_USER_MESSAGE_ID } from "./agent-synthetic-message.js";
-import { AgentFileAttachment } from "./agent-file-attachment.js";
-import { AgentPromptAttachment } from "./agent-prompt-attachment.js";
+import { AgentFileAttachment, PendingFileAttachmentChip } from "./agent-file-attachment.js";
+import { AgentPromptAttachment, PendingPromptAttachmentChip } from "./agent-prompt-attachment.js";
 import { agentLightboxActions } from "./agent-lightbox-actions.js";
 import { useAgentAttachmentActions } from "./agent-attachment-actions-context.js";
 import { useOptionalAgentFeedRowUiState } from "./agent-feed-ui-state.js";
@@ -92,6 +92,10 @@ export interface AgentMessageBlockProps {
   /** Explicit persisted/current sidechat authority from the history producer;
    * never supplied to optimistic/live rows, even a closed streaming chunk. */
   quoteSource?: { label: string; isCurrent: () => boolean };
+  /** Optimistic preset chips rendered on the pending user row before settlement. */
+  pendingPromptPresets?: readonly { presetId: string; displayName: string }[];
+  /** Optimistic character snapshot chips rendered on the pending user row before save. */
+  pendingCharacterFiles?: readonly { characterId: string; fileName: string }[];
 }
 
 export const AgentMessageBlock = memo(function AgentMessageBlock({
@@ -107,6 +111,8 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   isBusy = false,
   isStreaming = false,
   quoteSource,
+  pendingPromptPresets,
+  pendingCharacterFiles,
 }: AgentMessageBlockProps) {
   // AP-12: block-local editing state — the draft itself lives in
   // `AgentEditMessage` (local useState; the agent shell has no chat store
@@ -163,16 +169,20 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   const attachments = message.attachments;
   const hasAttachments = attachments !== undefined && attachments.length > 0;
   const promptAttachments = isUser ? message.promptAttachments ?? [] : [];
+  const pendingPresets = isUser ? pendingPromptPresets ?? [] : [];
+  const pendingCharacters = isUser ? pendingCharacterFiles ?? [] : [];
 
   // Tool-call carrier assistant turns have empty `content`; their activity is
   // surfaced inline by the message list (`CopilotActivityCard`), so render
   // nothing here (a zero-height bubble would be visually orphaned). CA-4f: a
   // message WITH attachments is never hidden — an attachment-only user row
   // still renders its chips.
-  if (message.content.trim().length === 0 && !hasAttachments && promptAttachments.length === 0) return null;
-  const promptAttachmentGrid = promptAttachments.length > 0 ? (
+  if (message.content.trim().length === 0 && !hasAttachments && promptAttachments.length === 0 && pendingPresets.length === 0 && pendingCharacters.length === 0) return null;
+  const promptAttachmentGrid = promptAttachments.length > 0 || pendingPresets.length > 0 || pendingCharacters.length > 0 ? (
     <div className="mt-2 flex flex-wrap gap-2">
+      {pendingCharacters.map((char, index) => <PendingFileAttachmentChip key={`pending-char-${char.characterId}-${index}`} name={char.fileName} />)}
       {promptAttachments.map((attachment, index) => <AgentPromptAttachment key={`${attachment.presetId}-${index}`} attachment={attachment} />)}
+      {pendingPresets.map((preset, index) => <PendingPromptAttachmentChip key={`pending-${preset.presetId}-${index}`} label={preset.displayName} />)}
     </div>
   ) : null;
 

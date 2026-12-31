@@ -7,6 +7,7 @@ import { logSendDebug } from "../../shared/send-debug-log.js";
 import * as schemas from "@vibe-tavern/api-contracts";
 import { userMessageSavedFlag } from "../../domain/chat/user-message-saved.js";
 import { AgentRunActiveError } from "../../domain/agent/agent-run-registry.js";
+import { CHAT_EXPORT_FORMAT } from "@vibe-tavern/domain";
 import type { ChatGenerationTurn } from "../contract/chat-runtime-contracts.js";
 import { createRouteAbortBridge, writeAgentSseEvents } from "./agent-sse-transport.js";
 
@@ -24,6 +25,12 @@ async function startChatGenerationSse(c: Context, runtime: ChatRuntimeApi, chatI
 
 export function createChatRoutes(runtime: ChatRuntimeApi) {
   return new Hono()
+    .post("/api/chats/sidebar-previews", async (c, next) => {
+      c.header("Cache-Control", "no-store");
+      await next();
+    }, zValidator("json", schemas.sidebarChatPreviewRequestSchema), async (c) => {
+      return c.json(await runtime.getSidebarChatPreviews(c.req.valid("json")));
+    })
     .get("/api/chats/:chatId", async (c) => {
       return c.json(await runtime.getChatSnapshot(c.req.param("chatId")));
     })
@@ -79,11 +86,25 @@ export function createChatRoutes(runtime: ChatRuntimeApi) {
       return c.json(await runtime.cloneChat(c.req.param("chatId")));
     })
     .get("/api/chats/:chatId/export.jsonl", async (c) => {
-      return c.text(
-        await runtime.exportChatJsonl(c.req.param("chatId")),
-        200,
-        { "Content-Type": "application/x-ndjson; charset=utf-8" },
-      );
+      const result = await runtime.exportChat(c.req.param("chatId"), CHAT_EXPORT_FORMAT.jsonl);
+      return c.text(result.content, 200, {
+        "Content-Type": result.mimeType,
+        "Content-Disposition": result.contentDisposition,
+      });
+    })
+    .get("/api/chats/:chatId/export.txt", async (c) => {
+      const result = await runtime.exportChat(c.req.param("chatId"), CHAT_EXPORT_FORMAT.txt);
+      return c.text(result.content, 200, {
+        "Content-Type": result.mimeType,
+        "Content-Disposition": result.contentDisposition,
+      });
+    })
+    .get("/api/chats/:chatId/export.md", async (c) => {
+      const result = await runtime.exportChat(c.req.param("chatId"), CHAT_EXPORT_FORMAT.md);
+      return c.text(result.content, 200, {
+        "Content-Type": result.mimeType,
+        "Content-Disposition": result.contentDisposition,
+      });
     })
     .get("/api/prompt-traces/:traceId/export", async (c) => {
       const data = await runtime.exportPromptTrace(c.req.param("traceId"));

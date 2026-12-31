@@ -472,6 +472,21 @@ describe("selectVariantAction (ordered per-message persist)", () => {
     expect(selectMessageVariantMock.mock.calls.map((c) => c[2])).toEqual([0, 1, 0]);
   });
 
+  test("invalidates previews only after each queued variant is saved", async () => {
+    const gates = gateCalls();
+    const before = useSnapshotStore.getState().previewRevisions["preview-chat"] ?? 0;
+    const first = selectVariantAction(chatId("preview-chat"), "m1", 0);
+    const second = selectVariantAction(chatId("preview-chat"), "m1", 1);
+    await flush();
+    expect(useSnapshotStore.getState().previewRevisions["preview-chat"] ?? 0).toBe(before);
+    gates[0]!.resolve();
+    await flush();
+    expect(useSnapshotStore.getState().previewRevisions["preview-chat"]).toBe(before + 1);
+    gates[1]!.resolve();
+    await Promise.all([first, second]);
+    expect(useSnapshotStore.getState().previewRevisions["preview-chat"]).toBe(before + 2);
+  });
+
   test("waitForPendingVariantSelections waits for the whole queue, not just the in-flight POST", async () => {
     const gates = gateCalls();
     void selectVariantAction(chatId("c2"), "m1", 0);

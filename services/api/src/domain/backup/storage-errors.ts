@@ -120,12 +120,12 @@ export type StatFreeBytes = (path: string) => Promise<number>;
  * is missing (an unmounted volume's root) stay refusals — there is no
  * volume to ask.
  */
-export const statFreeBytes: StatFreeBytes = async (path) => {
+export const statFreeBytes = async (path: string, probe: (path: string) => Promise<{ bavail: number | bigint; bsize: number | bigint }> = statfs): Promise<number> => {
 	if (path === "") throw new Error("the free-space probe needs a path to ask");
 	let candidate = path;
 	for (;;) {
 		try {
-			const stats = await statfs(candidate);
+			const stats = await probe(candidate);
 			return Number(stats.bavail) * Number(stats.bsize);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException | null | undefined)?.code;

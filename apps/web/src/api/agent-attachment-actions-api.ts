@@ -6,6 +6,7 @@
  * (every host's threads live on the same routes), so every host consumes
  * this one client — no per-kind copies.
  */
+import { opaquePathSegment } from "./path-segment.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import { client } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
@@ -28,7 +29,7 @@ export async function summarizeAgentAttachment(
   signal?: AbortSignal,
 ): Promise<Attachment> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"].summarize.$post({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
     json: options,
     ...(signal !== undefined ? { init: { signal } } : {}),
   });
@@ -42,7 +43,7 @@ export async function clearAgentAttachmentSummary(
   attachmentId: string,
 ): Promise<Attachment> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"]["clear-summary"].$post({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
   });
   return unwrapRpc(response);
 }
@@ -55,7 +56,7 @@ export async function setAgentAttachmentIncluded(
   included: boolean,
 ): Promise<{ ok: true }> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"]["include-in-prompt"].$patch({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
     json: { includeInPrompt: included },
   });
   return unwrapRpc(response);
@@ -70,7 +71,7 @@ export async function updateAgentAttachmentDescription(
   description: string,
 ): Promise<{ ok: true }> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"].description.$patch({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
     json: { description },
   });
   return unwrapRpc(response);
@@ -87,7 +88,7 @@ export async function regenerateAgentAttachmentDescription(
   signal?: AbortSignal,
 ): Promise<{ description: string }> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"]["regenerate-description"].$post({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
     json: options,
     ...(signal !== undefined ? { init: { signal } } : {}),
   });
@@ -102,7 +103,7 @@ export async function removeAgentAttachment(
   attachmentId: string,
 ): Promise<{ ok: true }> {
   const response = await client.api["experience-copilot"][":threadId"].messages[":messageId"].attachments[":attachmentId"].$delete({
-    param: { threadId, messageId, attachmentId },
+    param: { threadId, messageId, attachmentId: opaquePathSegment(attachmentId) },
   });
   return unwrapRpc(response);
 }

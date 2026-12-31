@@ -1,4 +1,4 @@
-import type { QuarantineEntry } from "./test-quarantine.js";
+import type { BlockingFailure, FileLevelFailure, QuarantineEntry } from "./test-quarantine.js";
 
 export interface TestSuiteResult {
 	readonly name: string;
@@ -11,6 +11,9 @@ export interface TestSuiteResult {
 	 *  passed — that is the point of the list — so the report lists the debt
 	 *  instead of silently swallowing it. */
 	readonly quarantined?: readonly QuarantineEntry[];
+	/** The JUnit verdict survives Bun's diagnostic section cap. */
+	readonly blocking?: readonly BlockingFailure[];
+	readonly fileLevel?: readonly FileLevelFailure[];
 }
 
 const BUN_FAILURE_PATTERN = /^\(fail\)/;
@@ -234,7 +237,13 @@ function formatFailure(result: TestSuiteResult): string {
 	const stdoutActionable = extractBunFailure(stdout);
 	const stderrActionable = extractBunFailure(stderr);
 	const runnerSummary = extractRunnerSummary(stdout, stderr);
+	const verdictLines = [
+		...(result.blocking ?? []).map((failure) => `${failure.file} · ${failure.name} — ${failure.message}`),
+		...(result.fileLevel ?? []).map((failure) => `${failure.file} · (file-level) — ${failure.message}`),
+	].map(stripTerminalControls);
+	const verdictSummary = verdictLines.length === 0 ? null : `JUnit blocking failures (${verdictLines.length}):\n${verdictLines.join("\n")}`;
 	const actionable = [
+		verdictSummary,
 		runnerSummary,
 		stdoutActionable,
 		stderrActionable,
@@ -250,6 +259,16 @@ function formatFailure(result: TestSuiteResult): string {
 		stderr.trim() === "" ? "" : `[stderr]\n${lastLines(stderr)}`,
 	].filter((part) => part !== "");
 	return [`--- ${result.name} ---`, ...output].join("\n\n");
+}
+
+function suiteBlockerSummary(result: TestSuiteResult): string {
+	const named = result.blocking?.find((failure) => failure.name !== "");
+	const fileLevel = result.fileLevel?.[0];
+	if (!named && !fileLevel) return "";
+	const singleLine = (text: string, maximum: number) => stripTerminalControls(text.replace(/\s+/g, " ")).slice(0, maximum);
+	const file = singleLine(named?.file ?? fileLevel?.file ?? "", 180);
+	const name = singleLine(named?.name ?? "(file-level)", 220);
+	return ` — ${file} · ${name}`;
 }
 
 /**
@@ -274,7 +293,8 @@ export function formatTestReport(results: readonly TestSuiteResult[], wallClockM
 	lines.push("Test summary", "");
 	for (const result of results) {
 		const status = result.exitCode === 0 ? "PASS" : "FAIL";
-		lines.push(`${status}  ${result.name.padEnd(nameWidth)}  ${formatDuration(result.durationMs)}`);
+		const blocker = result.exitCode === 0 ? "" : suiteBlockerSummary(result);
+		lines.push(`${status}  ${result.name.padEnd(nameWidth)}  ${formatDuration(result.durationMs)}${blocker}`);
 	}
 	// The quarantine block rides on the results themselves rather than being
 	// pattern-lifted from suite output (RUNNER_SUMMARY_PATTERNS): a suite can

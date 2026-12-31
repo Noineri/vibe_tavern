@@ -3,9 +3,10 @@
  * the script lifecycle fns in `experience-copilot-api.ts` / `script-agent-api.ts`,
  * but against the SC-0b chat-owner routes:
  *
- *   GET  /api/agent/chats/:chatId/branches/:branchId/:kind/active
- *   GET  /api/agent/chats/:chatId/branches/:branchId/:kind/sessions
- *   POST /api/agent/chats/:chatId/branches/:branchId/:kind/session  { title? }
+ *   GET    /api/agent/chats/:chatId/branches/:branchId/:kind/active
+ *   GET    /api/agent/chats/:chatId/branches/:branchId/:kind/sessions
+ *   POST   /api/agent/chats/:chatId/branches/:branchId/:kind/session  { title? }
+ *   DELETE /api/agent/chats/:chatId/branches/:branchId/:kind/sessions/:threadId
  *
  * The per-thread routes (`/api/experience-copilot/:threadId/...`) stay
  * owner-agnostic, so only these three lifecycle members are chat-specific —
@@ -16,7 +17,7 @@
  */
 import { client } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
-import type { AgentBranchForkSidechatResult, AgentBranchSidechatSummary, AgentThreadEventWire, ExperienceCopilotThreadWire } from "@vibe-tavern/api-contracts";
+import type { AgentBranchForkSidechatResult, AgentBranchSidechatSummary, AgentChatSessionDeleteResult, AgentThreadEventWire, ExperienceCopilotThreadWire } from "@vibe-tavern/api-contracts";
 
 /** The single active thread for a (chat, branch, kind) triple, or null when none exists. */
 export async function getAgentChatActive(
@@ -65,6 +66,20 @@ export async function startAgentChatSession(
   const response = await client.api.agent.chats[":chatId"].branches[":branchId"][":kind"].session.$post({
     param: { chatId, branchId, kind: agentKind },
     json: title ? { title } : {},
+  });
+  return unwrapRpc(response);
+}
+
+/** Delete one chat-owned session within the exact (chat, branch, kind, threadId)
+ *  triple and return the authoritative surviving sessions + active thread. */
+export async function deleteAgentChatSession(
+  chatId: string,
+  branchId: string,
+  agentKind: string,
+  threadId: string,
+): Promise<AgentChatSessionDeleteResult> {
+  const response = await client.api.agent.chats[":chatId"].branches[":branchId"][":kind"].sessions[":threadId"].$delete({
+    param: { chatId, branchId, kind: agentKind, threadId },
   });
   return unwrapRpc(response);
 }

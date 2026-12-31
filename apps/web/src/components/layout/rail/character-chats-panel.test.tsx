@@ -134,6 +134,7 @@ function renderSheet(opts: RenderOptions = {}) {
 	const character = strictTestDouble<CharacterControllerActions>(
 		{
 			handleRenameChat: mock(async (_chatId: ChatId, _title: string): Promise<void> => {}),
+			handleExportChat: mock(async (_chatId: ChatId, _format: string): Promise<void> => {}),
 			handleExportChatJsonl: mock(async (_chatId: ChatId): Promise<void> => {}),
 			handleRemoveChat: mock(async (_chatId: ChatId): Promise<void> => {}),
 			getChatRemovalMode: mock((_chatId: ChatId) => removalMode),
@@ -308,9 +309,9 @@ describe("CharacterChatsSheet — chat list, search and empty states", () => {
 			],
 		});
 		const stamps = (title: string) => [...chatRow(view, title).querySelectorAll("span.tabular-nums")].map((s) => s.textContent);
-		expect(stamps("Moonlit Harbor")).toEqual([formatRelativeTime(recent), "187 msgs_short"]);
-		expect(stamps("Winter Market")).toEqual([formatRelativeTime("2026-01-01T00:00:00Z"), "1 msgs_short"]);
-		expect(formatRelativeTime(recent)).not.toBe("");
+		expect(stamps("Moonlit Harbor")).toEqual([formatRelativeTime(recent, "en"), "187 msgs_short"]);
+		expect(stamps("Winter Market")).toEqual([formatRelativeTime("2026-01-01T00:00:00Z", "en"), "1 msgs_short"]);
+		expect(formatRelativeTime(recent, "en")).not.toBe("");
 		expect(view.queryByText("Moonlit Harbor subtitle")).toBeNull();
 		expect(view.queryByText("Winter Market subtitle")).toBeNull();
 	});
@@ -490,9 +491,9 @@ describe("CharacterChatsSheet — branches block", () => {
 			],
 		});
 		const second = (label: string) => branchRow(view, label).row.querySelectorAll("span.truncate")[1]?.textContent;
-		expect(second("Main thread")).toBe(`556 msgs_short · ${formatShortDate(created)}`);
-		expect(second("Side thread")).toBe(`0 msgs_short · ${formatShortDate(created)}`);
-		expect(formatShortDate(created)).not.toBe("");
+		expect(second("Main thread")).toBe(`556 msgs_short · ${formatShortDate(created, "en")}`);
+		expect(second("Side thread")).toBe(`0 msgs_short · ${formatShortDate(created, "en")}`);
+		expect(formatShortDate(created, "en")).not.toBe("");
 	});
 });
 
@@ -637,7 +638,7 @@ describe("CharacterChatsSheet — Co-Author rows", () => {
 		expect(active.querySelector('div[class*="w-[3px]"]')).toBeTruthy();
 		expect(chatRow(view, "Winter Market").className).not.toContain("bg-accent-dim");
 		expect([...active.querySelectorAll("span.tabular-nums")].map((s) => s.textContent))
-			.toEqual([formatRelativeTime("2026-01-01T00:00:00Z"), "3 msgs_short"]);
+			.toEqual([formatRelativeTime("2026-01-01T00:00:00Z", "en"), "3 msgs_short"]);
 		// «↳ label» still reads under the inactive chat that has one.
 		expect(view.getByText("↳ Alt timeline")).toBeTruthy();
 		// No badge, block, header or actions anywhere.
@@ -687,6 +688,8 @@ describe("CharacterChatsSheet — chat menu (nested action sheet)", () => {
 		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
 		expect(view.getByText("sidebar_rename")).toBeTruthy();
 		expect(view.getByText("sidebar_export_jsonl")).toBeTruthy();
+		expect(view.getByText("sidebar_export_txt")).toBeTruthy();
+		expect(view.getByText("sidebar_export_md")).toBeTruthy();
 		expect(view.getByText("delete")).toBeTruthy();
 		expect(view.getByText("cancel")).toBeTruthy();
 		const titles = [...view.baseElement.querySelectorAll("h2")].map((h) => h.textContent);
@@ -708,13 +711,23 @@ describe("CharacterChatsSheet — chat menu (nested action sheet)", () => {
 		expect(view.getByText("sidebar_rename")).toBeTruthy();
 		expect(view.getByText("delete")).toBeTruthy();
 		expect(view.queryByText("sidebar_export_jsonl")).toBeNull();
+		expect(view.queryByText("sidebar_export_txt")).toBeNull();
+		expect(view.queryByText("sidebar_export_md")).toBeNull();
 	});
 
-	it("export JSONL runs the character controller for that chat", () => {
+	it("export JSONL, TXT, and MD run the character controller for that chat and format", () => {
 		const view = renderSheet();
 		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
 		fireEvent.click(view.getByText("sidebar_export_jsonl"));
-		expect(view.character.handleExportChatJsonl).toHaveBeenCalledWith(CHAT_2);
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "jsonl");
+
+		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
+		fireEvent.click(view.getByText("sidebar_export_txt"));
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "txt");
+
+		fireEvent.click(chatMenuButton(chatRow(view, "Winter Market")));
+		fireEvent.click(view.getByText("sidebar_export_md"));
+		expect(view.character.handleExportChat).toHaveBeenCalledWith(CHAT_2, "md");
 	});
 
 	it("delete raises the destroy confirmation for that chat (clear wording when the controller says so)", () => {

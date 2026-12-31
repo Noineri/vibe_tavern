@@ -9,6 +9,10 @@ import { setTokenCountFn } from "@vibe-tavern/prompt-pipeline";
 import { StaticPromptResolver } from "../src/domain/prompt/prompt-resolver.js";
 import { RegexHookService } from "../src/domain/regex/regex-hook-service.js";
 import {
+	createEmptySidechatHeldContext,
+	type SidechatHeldContext,
+} from "../src/domain/sidechat/rp-prompt-view.js";
+import {
 	buildSidechatPromptReadTools,
 	runGrantedPromptRead,
 	SIDECHAT_PROMPT_READ_TOOL_NAME,
@@ -31,6 +35,7 @@ import {
 
 let stores: StoreContainer;
 let characterId: string;
+let personaId: string;
 
 beforeAll(async () => {
 	const dataRoot = await mkdtemp(join(tmpdir(), "vt-sidechat-prompt-read-"));
@@ -42,6 +47,7 @@ beforeAll(async () => {
 		defaultForNewChats: true,
 	});
 	expect(persona.name).toBe("Sable");
+	personaId = persona.id;
 	const character = await stores.characters.create({
 		name: "Theron",
 		description: "A brooding ranger.",
@@ -59,12 +65,16 @@ afterAll(() => {
 
 /** A chat + active branch with one user message and one assistant reply (the
  *  tool's subject), plus the deps/state pair over the real stores. */
-async function makeFixture(replyText: string): Promise<{
+async function makeFixture(replyText: string, promptPresetId: string | null = null): Promise<{
 	chatId: ChatId;
 	branchId: ChatBranchId;
 	replyId: string;
 }> {
-	const chat = await stores.chats.createChat({ characterId, title: "SC-23e fixture" });
+	const chat = await stores.chats.createChat({
+		characterId,
+		title: "SC-23e fixture",
+		promptPresetId,
+	});
 	const branchId = chat.activeBranchId;
 	await stores.messages.addMessage({
 		chatId: brandId<ChatId>(chat.id),
@@ -105,12 +115,28 @@ async function selectedVariantOf(messageId: string): Promise<string> {
 	return selected.id;
 }
 
+/** Build a verified context inventory mirroring the fixture's character,
+ *  persona, and branch messages (or empty when omitted/explicitly blank). */
+async function fixtureHeldContext(branchId: ChatBranchId): Promise<SidechatHeldContext> {
+	const branchMessages = await stores.messages.getMessages(branchId);
+	return {
+		...createEmptySidechatHeldContext(),
+		character: { id: characterId, texts: new Set(["Character: Theron\nA brooding ranger."]) },
+		persona: { id: personaId, text: "User persona (Sable, she/her): A wandering cartographer." },
+		historyTextsByMessageId: new Map(branchMessages.map((m) => [m.id, new Set([m.content])])),
+	};
+}
+
 /** The tool family over the real stores with ALL toggles on. */
-function tools(state: { chatId: ChatId; branchId: ChatBranchId; heldLoreEntryIds?: ReadonlySet<string> }) {
+function tools(state: { chatId: ChatId; branchId: ChatBranchId; heldContext?: SidechatHeldContext }) {
 	return buildSidechatPromptReadTools({
 		toolSet: { [SIDECHAT_PROMPT_READ_TOOL_NAME]: true },
 		deps: { messages: stores.messages, traces: stores.traces },
-		state: { chatId: state.chatId, branchId: state.branchId, heldLoreEntryIds: state.heldLoreEntryIds ?? new Set() },
+		state: {
+			chatId: state.chatId,
+			branchId: state.branchId,
+			heldContext: state.heldContext ?? createEmptySidechatHeldContext(),
+		},
 	});
 }
 
@@ -127,7 +153,7 @@ describe("buildSidechatPromptReadTools (SC-23e)", () => {
 		const off = buildSidechatPromptReadTools({
 			toolSet: {},
 			deps: deps(),
-			state: { chatId, branchId, heldLoreEntryIds: new Set() },
+			state: { chatId, branchId, heldContext: createEmptySidechatHeldContext() },
 		});
 		expect(Object.keys(off)).toEqual([]);
 	});
@@ -137,7 +163,8 @@ describe("buildSidechatPromptReadTools (SC-23e)", () => {
 		const variantId = await selectedVariantOf(replyId);
 		await saveLinkedTrace(chatId, branchId, replyId, variantId);
 
-		const result = (await tools({ chatId, branchId })[SIDECHAT_PROMPT_READ_TOOL_NAME]!.execute(
+		const heldContext = await fixtureHeldContext(branchId);
+		const result = (await tools({ chatId, branchId, heldContext })[SIDECHAT_PROMPT_READ_TOOL_NAME]!.execute(
 			{ position: 1 },
 			{ toolCallId: "tc_test_1" },
 		)) as SidechatPromptReadMarkerResult;
@@ -153,7 +180,7 @@ describe("buildSidechatPromptReadTools (SC-23e)", () => {
 		// the granted run pins the number against the same text.
 		const granted = await runGrantedPromptRead(
 			deps(),
-			{ chatId, branchId, heldLoreEntryIds: new Set() },
+			{ chatId, branchId, heldContext },
 			{ position: 1 },
 		);
 		if (granted.status !== "granted") throw new Error("fixture: expected the granted view");
@@ -223,33 +250,87 @@ describe("buildSidechatPromptReadTools (SC-23e)", () => {
 });
 
 describe("runGrantedPromptRead (the allow half)", () => {
-	it("returns the real <rp_prompt> view of the linked trace against the CURRENT held set", async () => {
+	it("returns the real <rp_prompt> view of the linked trace against the CURRENT verified held context", async () => {
 		const { chatId, branchId, replyId } = await makeFixture("The granted reply text.");
 		await saveLinkedTrace(chatId, branchId, replyId, await selectedVariantOf(replyId));
+		const heldContext = await fixtureHeldContext(branchId);
 
 		const granted = await runGrantedPromptRead(
 			deps(),
-			{ chatId, branchId, heldLoreEntryIds: new Set() },
+			{ chatId, branchId, heldContext },
 			{ position: 1 },
 		);
 		expect(granted.status).toBe("granted");
-		// The view is the shared renderer's grammar over the TRACE's frozen
-		// payload: the wrapper names the trace's preset; held material
-		// collapses to placeholders (the default assembly merges persona into
-		// the card entry — the payload-faithful `persona+character` label).
+		// Verified held material collapses to placeholders (the default assembly
+		// merges persona into the card entry — payload-faithful `persona+character`).
 		expect(granted.prompt).toContain("<rp_prompt");
 		expect(granted.prompt).toContain('<known layer="persona+character" role="system"/>');
 		expect(granted.prompt).toContain('<known layer="history" positions="0–1"/>');
 		expect(granted.prompt).toContain("</rp_prompt>");
 		expect(granted.promptTokens).toBeGreaterThan(0);
 		expect(granted.variantNumber).toBe(1);
+
+		// Without matching heldContext, nothing collapses by layer type alone.
+		const unverified = await runGrantedPromptRead(
+			deps(),
+			{ chatId, branchId, heldContext: createEmptySidechatHeldContext() },
+			{ position: 1 },
+		);
+		expect(unverified.status).toBe("granted");
+		expect(unverified.prompt).not.toContain("<known ");
+		expect(unverified.prompt).toContain("A brooding ranger.");
+		expect(unverified.prompt).toContain("A wandering cartographer.");
+		expect(unverified.prompt).toContain("We enter the tavern.");
+	});
+
+	it("two swipes under the same preset name stay distinct across live preset edits; RP trace payloads stay unchanged", async () => {
+		const preset = await stores.presets.create({
+			name: "Shared Preset",
+			systemPrompt: "SWIPE-1-BODY",
+		});
+		const { chatId, branchId, replyId } = await makeFixture("Swipe one text.", preset.id);
+		const second = await stores.messages.addVariant(replyId, "Swipe two text.", "stop", null, null, "model-x", "Shared Preset");
+		const variants = await stores.messages.getVariants(replyId);
+		const first = variants.find((variant) => variant.variantIndex === 0)!;
+		await saveLinkedTrace(chatId, branchId, replyId, first.id);
+		const traceOneBefore = await stores.traces.getTraceByVariant(chatId, branchId, first.id);
+
+		await stores.presets.update(preset.id, { systemPrompt: "SWIPE-2-BODY" });
+		await saveLinkedTrace(chatId, branchId, replyId, second.id);
+		const traceTwoBefore = await stores.traces.getTraceByVariant(chatId, branchId, second.id);
+
+		// Live preset changes again after both swipes were generated.
+		await stores.presets.update(preset.id, { systemPrompt: "LIVE-EDITED-BODY" });
+		const heldContext = await fixtureHeldContext(branchId);
+
+		// Swipe 2 is selected; explicitly requesting variant 1 reads swipe 1's trace.
+		const swipeOne = await runGrantedPromptRead(deps(), { chatId, branchId, heldContext }, { position: 1, variant: 1 });
+		if (swipeOne.status !== "granted") throw new Error("expected granted swipe 1 trace");
+		expect(swipeOne.variantNumber).toBe(1);
+		expect(swipeOne.presetName).toBe("Shared Preset");
+		expect(swipeOne.prompt).toContain("SWIPE-1-BODY");
+		expect(swipeOne.prompt).not.toContain("SWIPE-2-BODY");
+		expect(swipeOne.prompt).not.toContain("LIVE-EDITED-BODY");
+
+		// Omitting variant reads the currently selected swipe (number 2).
+		const swipeTwo = await runGrantedPromptRead(deps(), { chatId, branchId, heldContext }, { position: 1 });
+		if (swipeTwo.status !== "granted") throw new Error("expected granted swipe 2 trace");
+		expect(swipeTwo.variantNumber).toBe(2);
+		expect(swipeTwo.presetName).toBe("Shared Preset");
+		expect(swipeTwo.prompt).toContain("SWIPE-2-BODY");
+		expect(swipeTwo.prompt).not.toContain("SWIPE-1-BODY");
+		expect(swipeTwo.prompt).not.toContain("LIVE-EDITED-BODY");
+
+		// Stored RP traces are completely untouched.
+		expect((await stores.traces.getTraceByVariant(chatId, branchId, first.id))?.finalPayload).toEqual(traceOneBefore?.finalPayload);
+		expect((await stores.traces.getTraceByVariant(chatId, branchId, second.id))?.finalPayload).toEqual(traceTwoBefore?.finalPayload);
 	});
 
 	it("a vanished link at answer time degrades to the honest unknown — never a denial the user did not choose", async () => {
 		const { chatId, branchId } = await makeFixture("A reply whose trace never existed.");
 		const granted = await runGrantedPromptRead(
 			deps(),
-			{ chatId, branchId, heldLoreEntryIds: new Set() },
+			{ chatId, branchId, heldContext: createEmptySidechatHeldContext() },
 			{ position: 1 },
 		);
 		expect(granted.status).toBe("unknown_prompt");
@@ -259,7 +340,7 @@ describe("runGrantedPromptRead (the allow half)", () => {
 	it("a corrupted recorded input is refused, never re-run on guessed args", async () => {
 		const { chatId, branchId } = await makeFixture("Any reply.");
 		await expect(
-			runGrantedPromptRead(deps(), { chatId, branchId, heldLoreEntryIds: new Set() }, { position: "one" }),
+			runGrantedPromptRead(deps(), { chatId, branchId, heldContext: createEmptySidechatHeldContext() }, { position: "one" }),
 		).rejects.toThrow("not the tool's input shape");
 	});
 });
@@ -288,7 +369,7 @@ describe("runGrantedPromptRead family contract (DMT-23)", () => {
 		await saveLinkedTrace(chatId, branchId, replyId, await selectedVariantOf(replyId));
 		const granted = await runGrantedPromptRead(
 			deps(),
-			{ chatId, branchId, heldLoreEntryIds: new Set() },
+			{ chatId, branchId, heldContext: await fixtureHeldContext(branchId) },
 			{ position: 1 },
 		);
 		expect(granted.status).toBe("granted");

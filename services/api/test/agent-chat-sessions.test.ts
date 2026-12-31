@@ -10,6 +10,7 @@ import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot
 import { createAgentChatSessionsRoutes } from "../src/api/routes/agent-chat-sessions.js";
 import { createExperienceCopilotRoutes } from "../src/api/routes/experience-copilot.js";
 import { isDomainError, httpStatusForDomainError, domainErrorToJson } from "../src/shared/errors.js";
+import { createChatOwnerLifecycle } from "../src/api/adapters/experience-copilot-adapter-chat-owner.js";
 import { registerAgentKind, AgentKindNotWiredError } from "../src/domain/agent/agent-kind-registry.js";
 import type { AgentKind } from "../src/domain/agent/agent-kind.js";
 // Side-effect imports: register the built-in kinds so the script-owned
@@ -394,5 +395,159 @@ describe("a chat thread's stream dispatches to its agent_kind (SC-0b)", () => {
     const body = (await res.json()) as { error: string; code: string };
     expect(body.code).toBe("UNKNOWN_AGENT_KIND");
     expect(body.error).toContain("acs-unregistered-kind");
+  });
+});
+
+describe("DELETE chat-owned session (SIDECHAT_SESSION_REMOVAL_REPORT)", () => {
+  test("deletes archived and active sessions, handles duplicate titles, promotes newest sibling, and clears empty state", async () => {
+    const chat = await newChat("Delete sessions");
+    const first = (await (await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Dup" })).json()) as WireThread;
+    const second = (await (await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Dup" })).json()) as WireThread;
+    const third = (await (await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Newest" })).json()) as WireThread;
+
+    // Delete archived `first` by exact id — `second` (same title) and active `third` survive.
+    const delArchived = await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${first.id}`, { method: "DELETE" });
+    expect(delArchived.status).toBe(200);
+    const archivedBody = (await delArchived.json()) as {
+      deletedThreadId: string; wasActive: boolean; sessions: WireThread[]; activeThread: WireThread | null;
+    };
+    expect(archivedBody.deletedThreadId).toBe(first.id);
+    expect(archivedBody.wasActive).toBe(false);
+    expect(archivedBody.activeThread?.id).toBe(third.id);
+    expect(archivedBody.sessions.map((s) => s.id).sort()).toEqual([second.id, third.id].sort());
+
+    // Delete active `third` — promotes `second`.
+    const delActive = await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${third.id}`, { method: "DELETE" });
+    expect(delActive.status).toBe(200);
+    const activeBody = (await delActive.json()) as typeof archivedBody;
+    expect(activeBody.wasActive).toBe(true);
+    expect(activeBody.activeThread?.id).toBe(second.id);
+    expect(activeBody.sessions.map((s) => s.id)).toEqual([second.id]);
+
+    // Delete last `second` — activeThread becomes null and creating a new session still works.
+    const delLast = await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${second.id}`, { method: "DELETE" });
+    expect(delLast.status).toBe(200);
+    const lastBody = (await delLast.json()) as typeof archivedBody;
+    expect(lastBody.wasActive).toBe(true);
+    expect(lastBody.activeThread).toBeNull();
+    expect(lastBody.sessions).toEqual([]);
+
+    // Second-device stale delete returns 404.
+    const stale = await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${second.id}`, { method: "DELETE" });
+    expect(stale.status).toBe(404);
+
+    // Creating a new session after empty state succeeds.
+    const recreated = await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Fresh" });
+    expect(recreated.status).toBe(200);
+    expect(((await recreated.json()) as WireThread).title).toBe("Fresh");
+  });
+
+  test("rejects wrong owner, script thread, unknown kind, and script-owned kind", async () => {
+    const chat = await newChat("Delete scope");
+    const other = await newChat("Other owner");
+    const seedMsg = await stores.messages.addMessage({
+      chatId: chat.id,
+      branchId: chat.activeBranchId as string,
+      role: "user",
+      authorType: "user",
+      content: "seed",
+    });
+    const otherBranch = await stores.chats.forkBranch(chat.id, seedMsg.id);
+    const thread = (await (await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Scoped" })).json()) as WireThread;
+    const scriptThread = await stores.experienceCopilot.startNewSession("script_del_scope", "Script");
+
+    expect((await chatRoutes.request(`${chatUrl(other, FAKE_CHAT_KIND_ID)}/sessions/${thread.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID, otherBranch.id)}/sessions/${thread.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await chatRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${scriptThread.id}`, { method: "DELETE" })).status).toBe(404);
+    expect((await chatRoutes.request(`${chatUrl(chat, "no-such-kind")}/sessions/${thread.id}`, { method: "DELETE" })).status).toBe(400);
+    expect((await chatRoutes.request(`${chatUrl(chat, "script")}/sessions/${thread.id}`, { method: "DELETE" })).status).toBe(400);
+    expect(await stores.experienceCopilot.getById(thread.id)).not.toBeNull();
+    expect(await stores.experienceCopilot.getById(scriptThread.id)).not.toBeNull();
+  });
+
+  test("returns 409 while an agent run or compaction is active on the target thread", async () => {
+    const chat = await newChat("Busy delete");
+    const branchId = chat.activeBranchId as string;
+    const thread = (await (await postSession(chat, FAKE_CHAT_KIND_ID, { title: "Generating" })).json()) as WireThread;
+
+    const adapter = new ExperienceCopilotAdapter(stores);
+    const localRoutes = mountDomainErrorMapping(createAgentChatSessionsRoutes(adapter));
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => { releaseRun = resolve; });
+    const handle = adapter.agentRuns.start(
+      thread.id,
+      { kind: "chat", chatId: chat.id, branchId, agentKind: FAKE_CHAT_KIND_ID },
+      async function* () {
+        await runGate;
+      },
+    );
+    try {
+      const res = await localRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${thread.id}`, { method: "DELETE" });
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { error: { details?: { reason?: string } } };
+      expect(body.error.details?.reason).toBe("agent_run_active");
+      expect(await stores.experienceCopilot.getById(thread.id)).not.toBeNull();
+    } finally {
+      releaseRun();
+      await handle.done;
+    }
+
+    // Compaction lock refusal.
+    const compactionLifecycle = createChatOwnerLifecycle({
+      db: stores.db,
+      experienceCopilot: stores.experienceCopilot,
+      chatAgentSettings: stores.chatAgentSettings,
+      chats: stores.chats,
+      kindAutoCompactDefault: async () => true,
+      compactionKinds: new Map([[FAKE_CHAT_KIND_ID, { isRunning: (id) => id === thread.id }]]),
+    });
+    let compactionErr: unknown;
+    try {
+      await compactionLifecycle.deleteSession(chat.id, branchId, FAKE_CHAT_KIND_ID, thread.id);
+    } catch (err) {
+      compactionErr = err;
+    }
+    expect(isDomainError(compactionErr)).toBe(true);
+    if (isDomainError(compactionErr)) {
+      expect(httpStatusForDomainError(compactionErr)).toBe(409);
+      expect(compactionErr.details?.reason).toBe("compaction_in_progress");
+    }
+    expect(await stores.experienceCopilot.getById(thread.id)).not.toBeNull();
+  });
+
+  test("cleans up only unreferenced attachment assets and keeps the HTTP delete successful if disk cleanup throws", async () => {
+    const chat = await newChat("Asset cleanup");
+    const t1 = await stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId as string, FAKE_CHAT_KIND_ID, "T1");
+    const t2 = await stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId as string, FAKE_CHAT_KIND_ID, "T2");
+    await stores.experienceCopilot.appendMessage(t1.id, {
+      role: "user",
+      content: "files",
+      attachments: [
+        { id: "a1", type: "image", name: "shared.png", mimeType: "image/png", sizeBytes: 10, assetId: "asset_shared_api", includeInPrompt: true },
+        { id: "a2", type: "image", name: "solo.png", mimeType: "image/png", sizeBytes: 10, assetId: "asset_solo_api", includeInPrompt: true },
+      ],
+    });
+    await stores.experienceCopilot.appendMessage(t2.id, {
+      role: "user",
+      content: "shared ref",
+      attachments: [
+        { id: "a3", type: "image", name: "shared.png", mimeType: "image/png", sizeBytes: 10, assetId: "asset_shared_api", includeInPrompt: true },
+      ],
+    });
+
+    const cleaned: string[] = [];
+    const adapter = new ExperienceCopilotAdapter(
+      stores, undefined, undefined, undefined, undefined, undefined,
+      async (assetId) => {
+        cleaned.push(assetId);
+        if (assetId === "asset_solo_api") throw new Error("simulated unlink failure");
+      },
+    );
+    const localRoutes = mountDomainErrorMapping(createAgentChatSessionsRoutes(adapter));
+    const res = await localRoutes.request(`${chatUrl(chat, FAKE_CHAT_KIND_ID)}/sessions/${t1.id}`, { method: "DELETE" });
+    expect(res.status).toBe(200);
+    expect(cleaned).toEqual(["asset_solo_api"]);
+    expect(await stores.experienceCopilot.getById(t1.id)).toBeNull();
+    expect(await stores.experienceCopilot.getById(t2.id)).not.toBeNull();
   });
 });

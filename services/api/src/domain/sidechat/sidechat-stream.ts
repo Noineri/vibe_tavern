@@ -107,7 +107,7 @@
 import { streamText, hasToolCall, type ToolSet } from "ai";
 import type { LanguageModel } from "ai";
 import type { ProviderProfile, AppDb, ExperienceCopilotStore, ExperienceCopilotThread } from "@vibe-tavern/db";
-import type { AgentPlan, AgentPlanOwner, PromptAttachment } from "@vibe-tavern/domain";
+import type { AgentPlan, AgentPlanOwner, Attachment, PromptAttachment } from "@vibe-tavern/domain";
 import { brandId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
 import type {
   CopilotProfile,
@@ -168,6 +168,7 @@ import { COPILOT_CONTEXT_BUDGET_TOKENS, COPILOT_RESPONSE_RESERVE_TOKENS, COPILOT
 import { RpSyncThreadNotChatOwnedError, syncBeforeUserMessage, type RpSyncDeps } from "./rp-sync.js";
 import { attachVariantsBeforeUserMessage, type VariantAttachDeps } from "./sidechat-variant-attach.js";
 import type { AttachedVariantPair, RpBranchView } from "./rp-branch-view.js";
+import { createEmptySidechatHeldContext, type SidechatHeldContext } from "./rp-prompt-view.js";
 import {
   loadSidechatContext,
   resolveSidechatPromptAttachments,
@@ -183,6 +184,11 @@ import {
   type DirectorSwipeGenerationDelegate,
 } from "./sidechat-swipe-executor.js";
 import type { ExperienceCopilotStreamRequest, ExperienceCopilotStreamEvent } from "../interactive/copilot/experience-copilot-stream-contract.js";
+import {
+  cleanupUnreferencedCreatedAssets,
+  resolveSidechatCharacterAttachments,
+  type SidechatTextAttachmentUploader,
+} from "./sidechat-character-attachments.js";
 import { buildSidechatCoreDeps } from "./sidechat-core-deps.js";
 
 // ─── Dependencies ────────────────────────────────────────────────────────────
@@ -192,6 +198,10 @@ export interface SidechatStreamDeps {
    *  Absent in standalone harnesses: built-in sidechat skills only. */
   readonly skillLibrary?: Pick<SkillLibraryService, "listCatalog" | "roots">;
   readonly resolveVisionAssets?: AgentStreamDeps['resolveVisionAssets'];
+  /** Optional character-snapshot lookup/storage seams for `@` file attachments. */
+  readonly getCharacterById?: (id: string) => Promise<{ id: string; name: string } | null>;
+  readonly uploadTextAttachment?: SidechatTextAttachmentUploader;
+  readonly cleanupAsset?: (assetId: string) => void | Promise<void>;
   /** The shared agent-thread store (thread + message persistence — the
    *  sidechat's threads live in the same store as every kind's). */
   readonly store: ExperienceCopilotStore;
@@ -380,7 +390,7 @@ export async function* streamSidechatTurn(
   // reply-prompt read tool's state (the marker's and the granted re-run's
   // held set are the CURRENT turn's, so lore edits show on the next ask).
   let turnBranchView: RpBranchView | null = null;
-  let turnHeldLoreEntryIds: ReadonlySet<string> = new Set();
+  let turnHeldContext: SidechatHeldContext = createEmptySidechatHeldContext();
   // DMT-24b: the granted swipe run's ABSORBED outcome — written by the
   // runWaitTool seam (the executor reads the delegate result), read after the
   // loop completes to emit the answer stream's tail frame. Per-turn state of
@@ -393,16 +403,21 @@ export async function* streamSidechatTurn(
   const turnSwipeState: {
     runFailure: { toolCallId: string; outcome: DirectorSwipeRunOutcome } | null;
   } = { runFailure: null };
+  const isSidechatContentTurn = (req: ExperienceCopilotStreamRequest): boolean =>
+    isAgentContentTurn(req) || Boolean(req.characterAttachments?.length);
+  const createdCharacterAssetIds: string[] = [];
+  let userMessageSaved = false;
   const seams: AgentStreamSeams<
     ExperienceCopilotStreamRequest,
     ExperienceCopilotThread,
-    SidechatContextPackage & { promptAttachments: PromptAttachment[] },
+    SidechatContextPackage & { characterAttachments: Attachment[]; promptAttachments: PromptAttachment[] },
     CopilotProfile,
     SidechatAssembledPrompt & { readonly skillRoots: readonly string[] }
   > = {
     logChannelPrefix: "api.sidechat-ooc",
     threadLabel: "ExperienceCopilotThread",
     limits,
+    isContentTurn: isSidechatContentTurn,
 
     // ── The kind's turn: RP sync FIRST, then the SC-17 variant-attach freeze
     //  (only on turns that carry `attachedVariants`), then the SC-3b load
@@ -414,12 +429,27 @@ export async function* streamSidechatTurn(
     loadContext: async (thread) => {
       const loaded = await loadSidechatTurnContext(deps, thread.id, request.attachedVariants);
       turnBranchView = loaded.branchView;
-      turnHeldLoreEntryIds = loaded.heldLoreEntryIds;
-      const promptAttachments = isAgentContentTurn(request)
-        ? await resolveSidechatPromptAttachments(deps.context, thread.id, request.promptAttachments ?? [], loaded.heldLoreEntryIds)
+      turnHeldContext = loaded.heldContext;
+      const contentTurn = isSidechatContentTurn(request);
+      const characterAttachments = contentTurn && request.characterAttachments?.length
+        ? await resolveSidechatCharacterAttachments(
+          {
+            experienceCopilot: deps.context.experienceCopilot,
+            characters: deps.context.characters,
+            getCharacterById: deps.getCharacterById,
+            uploadTextAttachment: deps.uploadTextAttachment,
+          },
+          thread.id,
+          request.characterAttachments,
+          { signal, onAssetCreated: (assetId) => createdCharacterAssetIds.push(assetId) },
+        )
         : [];
-      return { ...loaded, promptAttachments };
+      const promptAttachments = contentTurn
+        ? await resolveSidechatPromptAttachments(deps.context, thread.id, request.promptAttachments ?? [])
+        : [];
+      return { ...loaded, characterAttachments, promptAttachments };
     },
+    userAttachments: (context) => context.characterAttachments,
     userPromptAttachments: (context) => context.promptAttachments,
 
     // ── Agent profile: sidechat threads are ALWAYS chat-owned (the kind
@@ -469,7 +499,7 @@ export async function* streamSidechatTurn(
         skillCatalog: skills.entries,
         context,
         history,
-        hasUserPush: isAgentContentTurn(request),
+        hasUserPush: isSidechatContentTurn(request),
         attachedContextBlock,
         recencyAnchorText: getAgentKind("sidechat-ooc").recencyAnchorText,
         contextBudgetTokens: limits.contextBudgetTokens,
@@ -515,7 +545,7 @@ export async function* streamSidechatTurn(
       const promptReadState: SidechatPromptReadTurnState = {
         chatId: brandId<ChatId>(thread.chatId),
         branchId: brandId<ChatBranchId>(thread.branchId),
-        heldLoreEntryIds: kindContext.heldLoreEntryIds,
+        heldContext: kindContext.heldContext,
       };
       const search =
         deps.searchStoreReads !== undefined
@@ -708,7 +738,7 @@ export async function* streamSidechatTurn(
         {
           chatId: brandId<ChatId>(thread.chatId),
           branchId: brandId<ChatBranchId>(thread.branchId),
-          heldLoreEntryIds: turnHeldLoreEntryIds,
+          heldContext: turnHeldContext,
         },
         toolInput,
       );
@@ -717,21 +747,28 @@ export async function* streamSidechatTurn(
 
   const streamDeps = buildSidechatCoreDeps(deps, () => autoCompactPressure);
 
-  for await (const event of streamAgentTurn(request, streamDeps, seams, signal)) {
-    if (event.event === "finish" && isAgentContentTurn(request) && request.promptAttachments?.length) {
-      const finish = JSON.parse(event.data) as { finishReason?: string };
-      if (finish.finishReason !== "error") {
-        const carried = new Set(request.promptAttachments.map((item) => item.presetId));
-        const links = await deps.store.getContextLinks(request.threadId);
-        // Cleanup consumes only links present now. An older full-replace PATCH
-        // may reintroduce a pending selection, but it is inert until a future
-        // send carries it: saved snapshots never depend on session links.
-        await deps.store.setContextLinks(request.threadId, links.filter(
-          (link) => link.targetType !== "prompt_preset" || !carried.has(link.targetId),
-        ));
+  try {
+    for await (const event of streamAgentTurn(request, streamDeps, seams, signal)) {
+      if (event.event === "user-message-saved") userMessageSaved = true;
+      if (event.event === "finish" && isSidechatContentTurn(request) && request.promptAttachments?.length) {
+        const finish = JSON.parse(event.data) as { finishReason?: string };
+        if (finish.finishReason !== "error" && finish.finishReason !== "cancelled") {
+          const carried = new Set(request.promptAttachments.map((item) => item.presetId));
+          const links = await deps.store.getContextLinks(request.threadId);
+          // Cleanup consumes only links present now. An older full-replace PATCH
+          // may reintroduce a pending selection, but it is inert until a future
+          // send carries it: saved snapshots never depend on session links.
+          await deps.store.setContextLinks(request.threadId, links.filter(
+            (link) => link.targetType !== "prompt_preset" || !carried.has(link.targetId),
+          ));
+        }
       }
+      yield event;
     }
-    yield event;
+  } finally {
+    if (!userMessageSaved) {
+      await cleanupUnreferencedCreatedAssets(deps.store, createdCharacterAssetIds, deps.cleanupAsset);
+    }
   }
 
   // ── DMT-24b: the swipe run's absorbed outcome as the answer stream's tail ──

@@ -63,13 +63,39 @@ export async function syncBootstrapSnapshotForActiveChat(
   }
 }
 
+let messageEditorSelectionRevision = 0;
+
+/** Invalidate settings snapshots that started before an editor selection changed. */
+export function recordMessageEditorSelectionChange(): void {
+  messageEditorSelectionRevision += 1;
+}
+
+function preserveNewerMessageEditorSelection(
+  settings: UiSettingsRecord,
+  current: UiSettingsRecord | undefined,
+  revisionAtStart: number,
+): UiSettingsRecord {
+  if (!current || revisionAtStart === messageEditorSelectionRevision) return settings;
+  return {
+    ...settings,
+    messageEditorProviderId: current.messageEditorProviderId,
+    messageEditorModelName: current.messageEditorModelName,
+  };
+}
+
 export async function fetchBootstrapAction(options?: { silent?: boolean; skipSnapshotSync?: boolean }): Promise<void> {
   if (!options?.silent) useBootstrapStore.setState({ isLoading: true });
+  const revisionAtStart = messageEditorSelectionRevision;
   try {
     const boot = await bootstrapApp();
+    const currentSettings = useBootstrapStore.getState().data?.uiSettings;
+    const appliedBoot = {
+      ...boot,
+      uiSettings: preserveNewerMessageEditorSelection(boot.uiSettings, currentSettings, revisionAtStart),
+    };
 
     // Update the bootstrap store with the new data
-    useBootstrapStore.setState({ data: boot });
+    useBootstrapStore.setState({ data: appliedBoot });
 
     // Sync snapshot if present into the canonical snapshot store.
     // Bootstrap always returns the server's initial chat, but the frontend may
@@ -133,10 +159,17 @@ export async function patchUiSettingsAction(
   patch: UiSettingsPatch,
   updateFn: typeof updateUiSettings = updateUiSettings,
 ): Promise<UiSettingsRecord> {
+  const updatesEditorSelection = "messageEditorProviderId" in patch || "messageEditorModelName" in patch;
+  if (updatesEditorSelection) recordMessageEditorSelectionChange();
+  const revisionAtStart = messageEditorSelectionRevision;
   const updated = await updateFn(patch);
+  if (updatesEditorSelection) recordMessageEditorSelectionChange();
   const current = useBootstrapStore.getState().data;
   if (current) {
-    useBootstrapStore.setState({ data: { ...current, uiSettings: updated } });
+    const uiSettings = updatesEditorSelection
+      ? updated
+      : preserveNewerMessageEditorSelection(updated, current.uiSettings, revisionAtStart);
+    useBootstrapStore.setState({ data: { ...current, uiSettings } });
   }
   return updated;
 }

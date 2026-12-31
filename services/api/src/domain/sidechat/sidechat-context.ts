@@ -5,7 +5,6 @@ import {
 	type ChatBranchId,
 	type ChatId,
 	type ExperienceCopilotThreadId,
-	type PromptPresetId,
 	type PromptAttachment,
 	type StoryClock,
 	type StoryDeck,
@@ -13,15 +12,16 @@ import {
 	normalizeSceneTrackerConfig,
 	SCENE_PROMPT_FORMAT,
 } from "@vibe-tavern/domain";
-import type {
-	CharacterStore,
-	ChatStore,
-	ChatSummaryStore,
-	ExperienceCopilotStore,
-	MessageStore,
-	PresetStore,
-	PromptTrace,
-	PromptTraceStore,
+import {
+	parseProfileMd,
+	type CharacterStore,
+	type ChatStore,
+	type ChatSummaryStore,
+	type ExperienceCopilotStore,
+	type MessageStore,
+	type PresetStore,
+	type PromptTrace,
+	type PromptTraceStore,
 } from "@vibe-tavern/db";
 import {
 	buildAssemblyVariableContext,
@@ -43,11 +43,12 @@ import {
 	RpSyncThreadNotChatOwnedError,
 } from "./rp-sync.js";
 import { coverRpSyncPayload, createRpSummaryCoverage } from "./rp-summary-coverage.js";
+import { selectIncludedChatSummaries } from "../prompt/chat-summary-selection.js";
 import {
-	renderRpPromptView,
-	type RpPromptViewLayer,
 	type RpPromptViewMessage,
+	type SidechatHeldContext,
 } from "./rp-prompt-view.js";
+import { renderPresetStructureView } from "./preset-structure-view.js";
 import {
 	renderCharacterSection,
 	renderCurrentSceneSection,
@@ -287,13 +288,10 @@ export interface SidechatContextPackage {
 	 *  guard against a history that no longer matches the timeline (e.g. a
 	 *  compaction digest split, which Wave 2 does not wire here yet). */
 	readonly messageCount: number;
-	/** SC-23e: the sidechat's held lore entry ids — the ids its `active_lore`
-	 *  section shows (the one derivation, from the same rows the section
-	 *  rendered). The RP prompt view collapses exactly these lore layers to
-	 *  placeholders; the reply-prompt read tool renders its trace view against
-	 *  THIS set, so the marker and the granted prompt agree with what the
-	 *  sidechat already holds this turn. */
-	readonly heldLoreEntryIds: ReadonlySet<string>;
+	/** Verified content inventory of what Sidechat actually renders this turn;
+	 *  `read_message_prompt` collapses a trace block to `<known …/>` only when
+	 *  its text and identity match this inventory. */
+	readonly heldContext: SidechatHeldContext;
 }
 
 /**
@@ -346,29 +344,39 @@ export async function loadSidechatContext(
 	const macroEngine = createFullMacroEngine(built.context.macroVariableScope);
 	const baseVariableContext = buildAssemblyVariableContext(built.context);
 
+	const resolvedProfileMd = macroEngine.resolve(
+		await deps.characters.getProfileMdText(built.context.character.id),
+		baseVariableContext,
+	);
 	const characterSection = renderCharacterSection({
 		name: built.context.character.name,
-		card: macroEngine.resolve(await deps.characters.getProfileMdText(built.context.character.id), baseVariableContext),
+		card: resolvedProfileMd,
 	});
+	const heldCharacter = characterSection === null
+		? null
+		: { id: built.context.character.id, texts: buildHeldCharacterTexts(built.context.character.name, resolvedProfileMd) };
 
 	const persona = built.context.persona;
-	const personaSection = persona === null || persona === undefined
+	const resolvedPersonaText = persona === null || persona === undefined
+		? null
+		: macroEngine.resolve(persona.description, baseVariableContext);
+	const personaSection = persona === null || persona === undefined || resolvedPersonaText === null
 		? null
 		: renderPersonaSection({
 			name: persona.name,
 			pronouns: persona.pronouns ?? null,
-			text: macroEngine.resolve(persona.description, baseVariableContext),
+			text: resolvedPersonaText,
 		});
+	const heldPersona = persona === null || persona === undefined || personaSection === null || resolvedPersonaText === null
+		? null
+		: { id: persona.id, text: PROMPT_FORMAT.personaBlock(persona.name, resolvedPersonaText, persona.pronouns) };
 
 	const loreRows = await loadLoreEntries(deps, chatId, branchId);
 	const loreSection = renderLoreSection(loreRows);
-	// SC-23c: the sidechat's held lore set — the ids its active_lore section
-	// shows. The RP prompt view collapses exactly these lore layers to
-	// placeholders; a lore entry OUTSIDE this set renders in full there (the
-	// difference is the point).
-	const heldLoreEntryIds = new Set(loreRows.map((row) => row.id));
+	const heldLoreById = new Map(loreRows.map((row) => [row.id, { title: row.title, text: row.text }]));
 
-	const objectivesSection = renderObjectivesSection(loadObjectivesInput(chat));
+	const objectivesInput = loadObjectivesInput(chat);
+	const objectivesSection = renderObjectivesSection(objectivesInput);
 
 	// DR-4b: the thread's branch plan — the `<story_plan>` section renders for
 	// EVERY sidechat profile whenever the plan is non-empty (the OOC assistant
@@ -393,7 +401,9 @@ export async function loadSidechatContext(
 	);
 	const storyTimeLine = storyClock === null ? null : renderStoryTimeLine(storyClock);
 
-	const sceneSection = renderCurrentSceneSection(await loadCurrentSceneText(deps, chat, branchId));
+	const currentSceneText = await loadCurrentSceneText(deps, chat, branchId);
+	const sceneSection = renderCurrentSceneSection(currentSceneText);
+	const heldSceneStateText = currentSceneText === "" ? null : PROMPT_FORMAT.sceneState(currentSceneText);
 
 	// Static package (SC-4d): the five settled sections only — no timeline
 	// section exists anymore; the timeline walk below feeds the MESSAGE FLOW.
@@ -424,9 +434,20 @@ export async function loadSidechatContext(
 	// batch and an enabled summary renders once at its first covered
 	// position — one stored event can become several rendered rows.
 	const timeline = await deps.experienceCopilot.listTimeline(threadId);
-	const coverage = createRpSummaryCoverage(
-		await deps.chatSummaries.listByChatBranch(chatId, branchId),
+	const branchSummaries = await deps.chatSummaries.listByChatBranch(chatId, branchId);
+	const coverage = createRpSummaryCoverage(branchSummaries);
+	const heldSummariesById = new Map(
+		selectIncludedChatSummaries(branchSummaries).map((s) => [s.id, PROMPT_FORMAT.summaryMemory(s.source, s.content)]),
 	);
+	const historyTextsByMessageId = new Map<string, Set<string>>();
+	const recordHeldHistory = (messageId: string, text: string): void => {
+		let texts = historyTextsByMessageId.get(messageId);
+		if (texts === undefined) {
+			texts = new Set<string>();
+			historyTextsByMessageId.set(messageId, texts);
+		}
+		texts.add(text);
+	};
 	let messageCount = 0;
 	const eventMessages: SidechatEventMessage[] = [];
 	for (const entry of timeline) {
@@ -441,6 +462,9 @@ export async function loadSidechatContext(
 		if (mapped.kind === "profile_changed") continue;
 		if (mapped.kind === "rp_sync") {
 			for (const row of coverRpSyncPayload(mapped.payload, coverage)) {
+				if (row.kind === "rp_sync") {
+					for (const message of row.payload.messages) recordHeldHistory(message.id, message.text);
+				}
 				eventMessages.push({
 					precedingMessages: messageCount,
 					content: renderTimelineEvent(row, rpAttachmentBlocks),
@@ -448,6 +472,10 @@ export async function loadSidechatContext(
 				});
 			}
 			continue;
+		}
+		if (mapped.kind === "selection_changed") {
+			recordHeldHistory(mapped.payload.messageId, mapped.payload.previous.text);
+			recordHeldHistory(mapped.payload.messageId, mapped.payload.current.text);
 		}
 		eventMessages.push({
 			precedingMessages: messageCount,
@@ -466,7 +494,17 @@ export async function loadSidechatContext(
 		});
 	}
 
-	return { staticPackage, storyPlanSection, storyDeckSection, eventMessages, messageCount, heldLoreEntryIds };
+	const heldContext: SidechatHeldContext = {
+		character: heldCharacter,
+		persona: heldPersona,
+		loreById: heldLoreById,
+		summariesById: heldSummariesById,
+		objectiveTaskText: objectivesInput.taskText,
+		objectiveLongTermText: objectivesInput.longTermText,
+		sceneStateText: heldSceneStateText,
+		historyTextsByMessageId,
+	};
+	return { staticPackage, storyPlanSection, storyDeckSection, eventMessages, messageCount, heldContext };
 }
 
 // ─── Active lore (the branch's latest prompt trace) ──────────────────────────
@@ -514,49 +552,28 @@ async function loadLoreEntries(
 	return entries;
 }
 
-// ─── Pinned prompt presets (SC-23c — the RP prompt view arm) ────────────────
+// ─── Pinned prompt presets (authored canvas snapshot) ───────────────────────
 
-/** The branch message row subset the preset arm reads (the whole-branch read
- *  limit + the position map for the view's history placeholders). */
-type BranchMessageRow = { id: string; position: number };
-
-/** Resolve selected preset identities to message-owned RP reference views.
- *  The returned snapshots are frozen onto the originating message at send
- *  time and never re-resolved; later preset edits or deletion cannot rewrite them. */
+/** Resolve selected preset identities to message-owned authored canvas
+ *  snapshots. The returned snapshots are frozen onto the originating message
+ *  at send time and never re-resolved; later preset edits or deletion cannot
+ *  rewrite them. No RP assembly, branch read, or trace lookup runs here. */
 export async function resolveSidechatPromptAttachments(
-	deps: SidechatContextDeps,
+	deps: Pick<SidechatContextDeps, "experienceCopilot" | "presets">,
 	threadId: ExperienceCopilotThreadId,
 	selections: readonly { presetId: string }[],
-	heldLoreEntryIds: ReadonlySet<string>,
 ): Promise<PromptAttachment[]> {
 	if (selections.length === 0) return [];
 	const thread = await deps.experienceCopilot.getById(threadId);
 	if (thread === null || !isChatOwnedAgentThread(thread) || thread.branchId === null) {
 		throw new RpSyncThreadNotChatOwnedError(threadId);
 	}
-	const chatId = brandId<ChatId>(thread.chatId);
-	const branchId = brandId<ChatBranchId>(thread.branchId);
-	const branchMessages: readonly BranchMessageRow[] = await deps.messages.getMessages(branchId);
-	const positionByMessageId = new Map(branchMessages.map((message) => [message.id, message.position]));
 	const snapshots: PromptAttachment[] = [];
 	for (const selection of selections) {
 		const preset = await deps.presets.getById(selection.presetId);
 		if (preset === null) continue;
-		const assembled = await deps.assembly.assembleForChat({
-			chatId, branchId, model: "", dryRun: true,
-			recentMessageLimit: branchMessages.length,
-			presetId: brandId<PromptPresetId>(selection.presetId),
-		});
-		const promptText = renderRpPromptView({
-			presetName: preset.name,
-			messages: mapFinalPayloadMessages(assembled.prompt.finalPayload, positionByMessageId, `preset ${selection.presetId} assembly`),
-			layers: assembled.prompt.layers,
-			heldLoreEntryIds,
-		});
-		// Empty payloads have no reference view and therefore no snapshot: the
-		// confirmed indicator must show only material actually included, just as
-		// for a dangling preset. The successful turn still consumes selection.
-		if (promptText !== null) snapshots.push({ presetId: selection.presetId, displayName: preset.name, promptText });
+		const promptText = renderPresetStructureView(preset);
+		snapshots.push({ presetId: selection.presetId, displayName: preset.name, promptText });
 	}
 	return snapshots;
 }
@@ -705,9 +722,30 @@ function renderStoryTimeLine(clock: StoryClock): string {
 
 type ChatRow = NonNullable<Awaited<ReturnType<ChatStore["getById"]>>>;
 
+/** Extract the exact formatted character texts actually present in the
+ *  macro-resolved `profile.md` rendered into `<character>`. Character
+ *  instructions and legacy personality live outside `profile.md`. */
+function buildHeldCharacterTexts(characterName: string, resolvedProfileMd: string): Set<string> {
+	const texts = new Set<string>();
+	const parsed = parseProfileMd(resolvedProfileMd);
+	const base = [PROMPT_FORMAT.characterHeader(characterName), parsed.profile.description]
+		.map((part) => part.trim())
+		.filter(Boolean)
+		.join("\n");
+	if (base !== "") texts.add(base);
+	if (parsed.profile.scenario?.trim()) texts.add(PROMPT_FORMAT.scenarioHeader(parsed.profile.scenario));
+	if (parsed.profile.mesExample?.trim()) texts.add(PROMPT_FORMAT.exampleMessages(parsed.profile.mesExample));
+	return texts;
+}
+
 /** The objectives section input: `mode` straight off the state, the text from
  *  the RP prompt's own objective derivations and wording. */
-function loadObjectivesInput(chat: ChatRow): { mode: "route" | "goals"; text: string } {
+function loadObjectivesInput(chat: ChatRow): {
+	mode: "route" | "goals";
+	text: string;
+	taskText: string | null;
+	longTermText: string | null;
+} {
 	const insightsObjectiveState = chat.insightsObjectiveState;
 	const task = resolveObjectiveTaskContext({
 		insightsConfig: chat.insightsConfig,
@@ -717,16 +755,13 @@ function loadObjectivesInput(chat: ChatRow): { mode: "route" | "goals"; text: st
 		insightsConfig: chat.insightsConfig,
 		insightsObjectiveState,
 	});
+	const longTermText = longTerm !== null ? PROMPT_FORMAT.objectiveLongTerm(longTerm.injectPrompt, longTerm.description) : null;
+	const taskText = task !== null ? PROMPT_FORMAT.objectiveTask(task.injectPrompt, task.description) : null;
 	// Long-term goal above the active task — the order the RP prompt settles
 	// (PROMPT_FORMAT.objectiveLongTerm's contract; the pipeline renders both
 	// goals-mode layers together at the decision point).
-	const text = [
-		longTerm !== null ? PROMPT_FORMAT.objectiveLongTerm(longTerm.injectPrompt, longTerm.description) : null,
-		task !== null ? PROMPT_FORMAT.objectiveTask(task.injectPrompt, task.description) : null,
-	]
-		.filter((line): line is string => line !== null)
-		.join("\n");
-	return { mode: insightsObjectiveState.mode, text };
+	const text = [longTermText, taskText].filter((line): line is string => line !== null).join("\n");
+	return { mode: insightsObjectiveState.mode, text, taskText, longTermText };
 }
 
 // ─── Current scene (the THREAD's branch record) ──────────────────────────────

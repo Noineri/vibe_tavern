@@ -28,6 +28,7 @@
  *
  * Runner: bun:test with scoped happy-dom.
  */
+import { dragPaneWidth } from "../../../../test/drag-pane-width.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import type { ReactNode } from "react";
@@ -49,7 +50,10 @@ import type { ProviderProfileRecord } from "../../../api/types.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { SIDECHAT_WIDTH_KEY } from "./SidechatPanel.js";
-import { useSidechatOpenStore } from "../../../stores/sidechat-open-store.js";
+import { useSidechatOpen, useSidechatOpenStore } from "../../../stores/sidechat-open-store.js";
+import { useSidebarDisplayStore } from "../../../stores/sidebar-display-store.js";
+import { DesktopSidebarLayoutProvider, useDesktopSidebarLayout } from "../../layout/rp-sidebar-layout.js";
+import { ResizableSidePane } from "../../shared/resizable-side-pane.js";
 import { useSidechatCallDirectorStore } from "../../../stores/sidechat-call-director-store.js";
 
 useDomEnv();
@@ -237,6 +241,36 @@ function toggleChevronStyle(toggle: HTMLElement): string {
 // ── Handle open/close ───────────────────────────────────────────────────────
 
 describe("sidechat-panel — handle opens/closes (SC-14)", () => {
+  it("reserves shared shell space until the real panel finishes closing", async () => {
+    const previousWidth = useSidebarDisplayStore.getState().preferredWidth;
+    useSidebarDisplayStore.setState({ preferredWidth: 430 });
+    function LeftPane() {
+      const layout = useDesktopSidebarLayout();
+      if (!layout) throw new Error("Missing sidebar layout");
+      return <ResizableSidePane open defaultWidth={430} minWidth={220} resizeEdge="right" managedWidth={layout.left} panelTestId="left-pane">left</ResizableSidePane>;
+    }
+    function Shell() {
+      const [open] = useSidechatOpen("chat-a");
+      return <DesktopSidebarLayoutProvider shellWidth={1000} viewportWidth={1000} themeWidth={430} rightOpen={open}>
+        <LeftPane /><SidechatPanel />
+      </DesktopSidebarLayoutProvider>;
+    }
+    try {
+      const view = render(withIsolatedI18n(<Shell />));
+      expect(view.getByTestId("left-pane").style.width).toBe("430px");
+      fireEvent.click(view.getByTestId("sidechat-toggle"));
+      await flushSessionLoad();
+      expect(view.getByTestId("left-pane").style.width).toBe("360px");
+      expect(view.getByTestId("sidechat-panel").style.width).toBe("320px");
+      fireEvent.click(view.getByTestId("sidechat-toggle"));
+      expect(view.getByTestId("left-pane").style.width).toBe("360px");
+      endSlideTransition(view.getByTestId("sidechat-slide"));
+      expect(view.getByTestId("left-pane").style.width).toBe("430px");
+    } finally {
+      useSidebarDisplayStore.setState({ preferredWidth: previousWidth });
+    }
+  });
+
   it("closed by default: the `<` tab shows, no panel and no shell mount", () => {
     const { getByTestId, queryByTestId } = render(withIsolatedI18n(<SidechatPanel />));
 
@@ -421,10 +455,9 @@ describe("sidechat-panel — left-border drag (SC-14)", () => {
     expect(panel.style.width).toBe("400px");
 
     // Drag left: clientX 600 → 500 grows the panel by 100.
-    fireEvent.mouseDown(getByTestId("sidechat-resize"), { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 500 });
+    const handle = getByTestId("sidechat-resize");
+    dragPaneWidth(fireEvent, handle, 600, 500);
     expect(panel.style.width).toBe("500px");
-    fireEvent.mouseUp(window);
     expect(localStorage.getItem(SIDECHAT_WIDTH_KEY)).toBe("500");
   });
 
@@ -435,9 +468,8 @@ describe("sidechat-panel — left-border drag (SC-14)", () => {
     await flushSessionLoad();
     const panel = getByTestId("sidechat-panel");
 
-    fireEvent.mouseDown(getByTestId("sidechat-resize"), { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 0 });
-    fireEvent.mouseUp(window);
+    const handle = getByTestId("sidechat-resize");
+    dragPaneWidth(fireEvent, handle, 600, 0);
     expect(panel.style.width).toBe("512px");
     expect(localStorage.getItem(SIDECHAT_WIDTH_KEY)).toBe("512");
   });

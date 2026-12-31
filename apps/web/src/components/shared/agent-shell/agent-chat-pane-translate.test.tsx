@@ -185,6 +185,8 @@ function makeCtrl(over: Partial<AgentController> = {}): AgentController {
     isSending: false,
     pendingUserContent: "",
     pendingUserAttachments: [],
+    pendingUserPromptPresetIds: [],
+    pendingUserCharacterIds: [],
     pendingAskAnswer: null,
     pendingPermissionAnswer: null,
     handleSend: mock(),

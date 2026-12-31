@@ -54,7 +54,7 @@
 | `<AiAssistantShell>` | Hand-built assistant modal chrome | `ai-assistant/AiAssistantShell.tsx` | Shared header/content/footer shell with responsive structured actions |
 | `textarea-helpers` | — | `textarea-helpers.ts` | Shared utilities for textarea behavior (not a component) |
 | `<DiceFaces>` | per-feature dice markup | `dice-faces.tsx` | Shared 2D SVG dice renderer + pure helpers |
-| `<ResizableSidePane>` | per-panel drag/resize code | `resizable-side-pane.tsx` | Resizable side column: persisted width, drag line, width glide open/close |
+| `<ResizableSidePane>` | per-panel drag/resize code | `resizable-side-pane.tsx` | Resizable side column: managed or persisted width, pointer/keyboard handle, transform slide open/close |
 | `<AnimatedDisclosure>` | abrupt conditional body mounts | `AnimatedDisclosure.tsx` | Shared height/opacity open and exit; optional clamped `expandedHeight` and `transition` for resizable bodies |
 | `<CollapsibleDataBlock>` | hand-rolled collapsible settings blocks | `settings/backup-restore/section-chrome.tsx` | The Data section's block that collapses: the whole header row is the toggle, the caret sits left of the label and rotates when open, the body rides `AnimatedDisclosure` and mounts only while expanded; the open state is the caller's |
 | `<RestoreProgressDetail>` | a static busy sentence during a restore | `settings/backup-restore/restore-progress.tsx` | The live display of a restore preparation: the running time, the server's ordered step list with done / running / waiting, and — a confirmed staging only — the lead and the two sentences under the list |
@@ -1190,7 +1190,7 @@ Pane-edge toggles come only from `SidechatHandle` (`chat/sidechat/SidechatHandle
 | Prop | Type | Description |
 |------|------|-------------|
 | `open` | `boolean` | Presence: false starts the close glide, true mounts and opens |
-| `storageKey` | `string` | `usePersistedNumber` key for the one shared width preference |
+| `storageKey` / `managedWidth` | `string` / width control | Choose persisted internal width or a caller-managed width, respectively |
 | `defaultWidth` | `number` | Resting width (px) — also the double-click reset target |
 | `minWidth` | `number` | Static floor (px) — enforced on read, write, drag and reset |
 | `resizeEdge` | `"left" \| "right"` | Which pane edge carries the drag line (drag sign follows the edge) |
@@ -1199,7 +1199,11 @@ Pane-edge toggles come only from `SidechatHandle` (`chat/sidechat/SidechatHandle
 | `className` | `string?` | Extends the pane chrome (`cn` is join-only — appended, never replaced) |
 | `panelTestId` / `resizeHandleTestId` | `string?` | Test hooks for the pane element and the drag line |
 
-Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemove/mouseup pattern), the clamp (static min, max = half the live window, resize re-clamps without touching stored intent), the persisted width, the double-click reset, and the open/close width glide (`transition-[width_0.18s_ease-out]` — the rail flyouts' `flyoutIn` curve; off while held; `motion-reduce:transition-none` + instant mount logic under `prefers-reduced-motion`). Close keeps the pane mounted until its own width `transitionend` (child transitions filtered by target + property; 200 ms timeout fallback), then unmounts.
+The shared 6 px handle supports pointer capture, keyboard resizing, accessible range values and double-click reset.
+With `storageKey`, the pane clamps its persisted width to its minimum and half the live viewport; `managedWidth` delegates width and limits to the caller.
+Opening reserves the final width in one step and slides the clipped content with a 0.25 s transform; closing holds the width until the transform transition ends or the 280 ms fallback fires.
+Dragging and reduced-motion mode disable the slide, and `keepMounted` retains children in a hidden zero-width pane after closing.
+The RP shell uses managed widths to coordinate its sidebar with Sidechat; other consumers retain their own persisted sizing.
 
 **When to use:** any side column that resizes and glides (sidechat, SC-16c panes). NOT for overlays/popovers (use `Modal`/Radix) or mobile sheets (use `BottomSheet`/`ActionSheet`).
 

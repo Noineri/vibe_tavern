@@ -179,6 +179,20 @@ it("a plan-bound RP composer does not show a persistent status or Usage link", a
   }
 });
 
+it("keeps the composer and its open prefill when its column changes width", () => {
+  fakeData.draft = "A retained draft";
+  const view = render(<div style={{ width: 700 }}><InputArea /></div>);
+  const composer = view.getByDisplayValue("A retained draft");
+  fireEvent.click(view.getByTestId("per-send-prefill-chip"));
+  expect(view.getByTestId("per-send-prefill-chip").getAttribute("aria-expanded")).toBe("true");
+
+  view.rerender(<div style={{ width: 320 }}><InputArea /></div>);
+
+  expect(view.getByDisplayValue("A retained draft")).toBe(composer);
+  expect(view.getByTestId("per-send-prefill-chip").getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByRole("button", { name: "send_unavailable" })).toBeDefined();
+});
+
 describe("InputArea — per-send prefill chip + bubble (LS-8)", () => {
   it("renders the labeled chip and keeps the sandwich order: chat line → bubble → chip row", () => {
     const view = render(<InputArea />);

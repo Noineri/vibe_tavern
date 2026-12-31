@@ -23,7 +23,7 @@
  * than threading a wall of individual handlers.
  */
 import { useEffect, useRef, useState } from "react";
-import type { ChatBranch, ChatBranchId } from "@vibe-tavern/domain";
+import { CHAT_EXPORT_FORMAT, type ChatBranch, type ChatBranchId } from "@vibe-tavern/domain";
 import type { ChatListItem } from "@vibe-tavern/api-contracts";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Icons } from "../../shared/icons.js";
@@ -40,6 +40,8 @@ import { SidebarChatRename } from "./SidebarChatRename.js";
 import { openDeleteBranchConfirm } from "../../../lib/branch-sidechat-confirm.js";
 
 export interface RichChatRowProps {
+  roomy?: boolean;
+  preview?: string;
   chatItem: ChatListItem;
   isActive: boolean;
   /** Branches of the ACTIVE chat (only consulted when `isActive`). */
@@ -52,6 +54,8 @@ export interface RichChatRowProps {
 
 export function RichChatRow({
   chatItem,
+  roomy,
+  preview,
   isActive,
   branches,
   activeBranchId,
@@ -59,7 +63,7 @@ export function RichChatRow({
   character,
   setConfirmDestroy,
 }: RichChatRowProps) {
-  const { t } = useT();
+  const { t, locale } = useT();
   const [renaming, setRenaming] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [branchPopOpen, setBranchPopOpen] = useState(false);
@@ -92,7 +96,8 @@ export function RichChatRow({
     >
       <div
         className={cn(
-          'relative cursor-pointer rounded px-2.5 py-1.5 transition-colors duration-100',
+          'relative cursor-pointer rounded px-2.5 transition-colors duration-100',
+          roomy ? 'py-3' : 'py-1.5',
           isActive ? 'bg-accent-dim hover:bg-accent-dim' : 'hover:bg-s2',
         )}
         onClick={() => void chat.handleSwitchChat(chatItem.id)}
@@ -130,6 +135,7 @@ export function RichChatRow({
             </CustomTooltip>
           )}
         </div>
+        {preview && <OverflowTooltip text={preview} className="mt-1 text-[calc(var(--ui-fs)-3px)] text-t3" />}
       </div>
 
       {!renaming && (
@@ -166,20 +172,32 @@ export function RichChatRow({
               side="bottom"
               align="end"
               sideOffset={4}
-              className="glass-blur z-[200] w-[190px] rounded-md border border-border2 bg-glass-bg py-1 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+              className="glass-blur z-[200] min-w-[190px] rounded-md border border-border2 bg-glass-bg py-1 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
             >
               <DropdownMenu.Item
-                className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
                 onSelect={() => setRenaming(true)}
               >
                 <Icons.Edit /> {t("sidebar_rename")}
               </DropdownMenu.Item>
 
               <DropdownMenu.Item
-                className="flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
-                onSelect={() => character.handleExportChatJsonl(chatItem.id)}
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.jsonl)}
               >
                 <Icons.Download /> {t("sidebar_export_jsonl")}
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.txt)}
+              >
+                <Icons.Download /> {t("sidebar_export_txt")}
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className="flex cursor-pointer items-center gap-2 whitespace-nowrap px-3 py-[7px] text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors duration-100 hover:bg-s2 hover:text-t1 data-[highlighted]:bg-s2 data-[highlighted]:text-t1 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0"
+                onSelect={() => character.handleExportChat(chatItem.id, CHAT_EXPORT_FORMAT.md)}
+              >
+                <Icons.Download /> {t("sidebar_export_md")}
               </DropdownMenu.Item>
               <DropdownMenu.Separator className="my-1 h-px bg-border" />
               <DropdownMenu.Item
@@ -229,7 +247,7 @@ export function RichChatRow({
                     <SidebarBranchRename branchId={branch.id} initialLabel={branch.label || ""} onRename={(label) => void chat.handleRenameBranch(branch.id, label)} />
                   </div>
                   <div className="overflow-hidden text-ellipsis whitespace-nowrap text-[calc(var(--ui-fs)-3px)] text-t3">
-                    {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt)}
+                    {branch.messageCount ?? 0} {t("msgs_short")} · {formatShortDate(branch.createdAt, locale)}
                   </div>
                 </div>
               );

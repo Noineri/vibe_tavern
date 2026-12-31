@@ -55,20 +55,20 @@ function SummaryRow({ entry }: { entry: CanvasSummaryEntry }) {
     <li className="overflow-hidden rounded border border-border bg-surface">
       <button
         type="button"
-        className="canvas-disclosure-btn flex min-w-0 w-full items-baseline justify-between gap-3 px-2.5 py-2 text-left cursor-pointer transition-colors hover:bg-s2"
+        className="canvas-summary-disclosure min-w-0 w-full px-2.5 py-2 text-left cursor-pointer transition-colors hover:bg-s2"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="min-w-0 truncate font-ui text-[calc(var(--ui-fs)-2px)] text-t1">
+        <span className="canvas-summary-title min-w-0 [overflow-wrap:anywhere] font-ui text-[calc(var(--ui-fs)-2px)] text-t1">
           {entry.label.trim() || t("unnamed")}
         </span>
-        <span className="flex shrink-0 items-center gap-1.5">
+        <span className="canvas-summary-meta flex min-w-0 flex-wrap items-center gap-1.5">
           {range && (
             <span className="font-mono text-[calc(var(--ui-fs)-4px)] text-t4">{range}</span>
           )}
           <SourceBadge source={entry.source} />
-          <span className={cn("text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
         </span>
+        <span className={cn("canvas-summary-arrow text-[calc(var(--ui-fs)-4px)] text-t4 transition-transform", open && "rotate-90")} aria-hidden="true">▶</span>
       </button>
       <AnimatedDisclosure
         open={open}

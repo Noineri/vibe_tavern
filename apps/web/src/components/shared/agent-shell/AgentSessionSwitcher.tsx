@@ -44,6 +44,8 @@ export interface AgentSessionSwitcherProps {
   onActivate: (threadId: string) => void;
   onNew: () => void;
   onRename: (threadId: string, title: string) => void;
+  /** Optional deletion callback (wired by all built-in AgentShell hosts). */
+  onDelete?: (threadId: string, label: string) => void;
 }
 
 /** Session label: the stored title when non-empty, else the numbered locale
@@ -65,6 +67,7 @@ export function AgentSessionSwitcher({
   onActivate,
   onNew,
   onRename,
+  onDelete,
 }: AgentSessionSwitcherProps) {
   const { t } = useT();
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -164,12 +167,43 @@ export function AgentSessionSwitcher({
                 </>
               );
 
-              // Shared shell: relative wrapper + absolutely-positioned pencil.
-              // The pencil must NOT nest inside the row <button> (a button in a
-              // button is invalid HTML and drops clicks) — it overlays the row's
-              // right edge, and `pr-9` keeps the label from running under it.
-              // The pencil stays enabled while streaming: renaming races nothing.
-              const pencil = isRenaming ? null : (
+              // Shared shell: relative wrapper + absolutely-positioned row actions.
+              // Controls must NOT nest inside the row <button> (a button in a
+              // button is invalid HTML and drops clicks). When `onDelete` is
+              // omitted by a minimal test/embedded caller, render the single
+              // pencil + pr-9. Otherwise both pencil and trash stay visible on
+              // desktop and touch with pr-[60px] reserving their 56px slot.
+              const rowPadCls = onDelete ? "pr-[60px]" : "pr-9";
+              const actions = isRenaming ? null : onDelete ? (
+                <div className="absolute right-1.5 top-1.5 z-[1] flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid={`copilot-session-rename-${session.id}`}
+                    aria-label={t("agent_rename_session")}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setRenamingId(session.id);
+                    }}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-t4 transition-colors hover:bg-s1 hover:text-t1 focus-visible:bg-s1 focus-visible:text-t1"
+                  >
+                    <Icons.Edit className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`copilot-session-delete-${session.id}`}
+                    aria-label={t("agent_delete_session")}
+                    disabled={disabled && isActive}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (disabled && isActive) return;
+                      onDelete(session.id, label);
+                    }}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-t4 transition-colors hover:bg-s1 hover:text-danger-text focus-visible:bg-s1 focus-visible:text-danger-text disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-t4"
+                  >
+                    <Icons.Trash className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
                   data-testid={`copilot-session-rename-${session.id}`}
@@ -193,10 +227,10 @@ export function AgentSessionSwitcher({
                     data-testid={`copilot-session-${session.id}`}
                     data-active="true"
                     data-archived={isArchived ? "true" : "false"}
-                    className="relative mx-0.5 flex flex-col rounded-md bg-accent-dim px-2.5 py-1.5 pr-9"
+                    className={cn("relative mx-0.5 flex flex-col rounded-md bg-accent-dim px-2.5 py-1.5", rowPadCls)}
                   >
                     {row}
-                    {pencil}
+                    {actions}
                   </div>
                 );
               }
@@ -216,11 +250,14 @@ export function AgentSessionSwitcher({
                       if (disabled) return;
                       onActivate(session.id);
                     }}
-                    className="flex w-full flex-col rounded-md px-2.5 py-1.5 pr-9 text-left transition-colors focus-visible:bg-s2 disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+                    className={cn(
+                      "flex w-full flex-col rounded-md px-2.5 py-1.5 text-left transition-colors focus-visible:bg-s2 disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent",
+                      rowPadCls,
+                    )}
                   >
                     {row}
                   </button>
-                  {pencil}
+                  {actions}
                 </div>
               );
             })}

@@ -24,7 +24,7 @@
  * the row in hand and passes its id + label.
  */
 import type { ReactNode } from "react";
-import type { ChatBranchId, ChatId } from "@vibe-tavern/domain";
+import { CHAT_EXPORT_FORMAT, type ChatBranchId, type ChatExportFormat, type ChatId } from "@vibe-tavern/domain";
 import type { ChatRemovalMode } from "../../../hooks/use-character-controller.js";
 import type { ConfirmDestroyDialog } from "../../../stores/character-store.js";
 import { Ic } from "../../shared/icons.js";
@@ -44,7 +44,7 @@ export interface RowActionsCharacter {
 	readonly handleExportCharacter: (characterId: string) => Promise<void>;
 	readonly handleDuplicateCharacter: (characterId: string) => Promise<void>;
 	readonly handleDeleteCharacter: (characterId: string) => Promise<void>;
-	readonly handleExportChatJsonl: (chatId: ChatId) => Promise<void>;
+	readonly handleExportChat: (chatId: ChatId, format: ChatExportFormat) => Promise<void>;
 	readonly getChatRemovalMode: (chatId: ChatId) => ChatRemovalMode;
 	readonly handleRemoveChat: (chatId: ChatId) => Promise<void>;
 }
@@ -122,9 +122,13 @@ export function useRowActions({
 				},
 			},
 		];
-		// JSONL chat export is RP-only — the co-author surface does not surface JSONL chat portability.
+		// Chat exports (JSONL portability + TXT/MD transcripts) are RP-only — the co-author surface omits them.
 		if (mode === "rp") {
-			items.push({ icon: <Ic.download />, label: t("sidebar_export_jsonl"), action: () => character.handleExportChatJsonl(chatId) });
+			items.push(
+				{ icon: <Ic.download />, label: t("sidebar_export_jsonl"), action: () => character.handleExportChat(chatId, CHAT_EXPORT_FORMAT.jsonl) },
+				{ icon: <Ic.download />, label: t("sidebar_export_txt"), action: () => character.handleExportChat(chatId, CHAT_EXPORT_FORMAT.txt) },
+				{ icon: <Ic.download />, label: t("sidebar_export_md"), action: () => character.handleExportChat(chatId, CHAT_EXPORT_FORMAT.md) },
+			);
 		}
 		const clearsOnRemove = character.getChatRemovalMode(chatId) === "clear";
 		items.push({

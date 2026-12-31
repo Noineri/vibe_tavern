@@ -8,6 +8,7 @@ export const manualSummaryRunStateSchema = z.object({
   to: z.number().int().min(1),
   label: z.string(),
   startedAt: z.number().int().nonnegative(),
+  attemptId: z.string().min(1).optional(),
 }).nullable();
 export type ManualSummaryRunState = z.infer<typeof manualSummaryRunStateSchema>;
 

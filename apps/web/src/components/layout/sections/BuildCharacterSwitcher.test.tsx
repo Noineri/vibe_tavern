@@ -139,6 +139,7 @@ const CHARACTER_STUB = {
 	handleExportCharacter: NOOP_ASYNC,
 	handleExportPng: NOOP_ASYNC,
 	handleExportVtf: NOOP_ASYNC,
+	handleExportChat: NOOP_ASYNC,
 	handleExportChatJsonl: NOOP_ASYNC,
 	handleExportPromptTrace: NOOP_ASYNC,
 	isSavingCharacter: false,

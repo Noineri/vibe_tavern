@@ -16,6 +16,19 @@
 
 ---
 
+## Sidebar chat previews
+
+### `POST /api/chats/sidebar-previews`
+
+Returns a bounded, read-only projection of eligible RP chats rather than full histories or an expanded bootstrap payload.
+The strict request contains `chatIds` (1–64 unique nonempty IDs) and optional `characterId`; the response is `{ previews: [{ chatId, branchId, messageId, text }] }` and carries `Cache-Control: no-store`.
+Missing, foreign, ineligible or unprojectable chats are omitted.
+The candidate comes from the chat's resolved branch and selected message variant; pending output, reasoning, tools and attachments are excluded.
+Candidates over 4096 code points, unsafe markup or unresolved render context, and messages with an active display regex for their role are omitted; normalized excerpts are capped at 160 code points.
+The frontend calls this endpoint only when the user has enabled previews and an eligible list is open.
+
+---
+
 ## Characters
 
 ### `POST /api/characters`
@@ -207,9 +220,19 @@ Clear all messages from a chat (keeps the chat itself).
 
 Export chat as JSONL (one JSON object per line, SillyTavern-compatible format).
 
-**Query:** `branchId` (optional) to export a specific branch.
+**Response:** `application/x-ndjson; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename derived from the requested chat's title) and the JSONL body.
 
-**Response:** `application/x-ndjson; charset=utf-8` with the JSONL body.
+### `GET /api/chats/:chatId/export.txt`
+
+Export the requested chat's active branch as a readable UTF-8 plain-text transcript (selected variants only, speaker labels, blank-line separation, distinct `[System]` label, readable attachment labels, no reasoning/traces/internal IDs).
+
+**Response:** `text/plain; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename).
+
+### `GET /api/chats/:chatId/export.md`
+
+Export the requested chat's active branch as a readable UTF-8 Markdown transcript (chat title, speaker headings separated by horizontal rules, verbatim Markdown bodies, distinct `[System]` heading, readable attachment labels, no reasoning/traces/internal IDs).
+
+**Response:** `text/markdown; charset=utf-8` with `Content-Disposition` (ASCII fallback + RFC 5987 UTF-8 filename).
 
 ### `GET /api/chats/:chatId/traces`
 
@@ -323,19 +346,24 @@ Native JSON chat calls reserve the same generation slot while executing but keep
 The first standalone regenerate is not a job; queue execution follows its existing regenerate/profile path and remains pinned to the target message's branch.
 Restart fails interrupted running jobs with a retry reason and resumes pending jobs; completed rows are not rerun.
 
-### App-level run discovery and per-chat notifications
+### Unified notifications, run discovery, and per-chat events
 
 | Endpoint | Response |
 |---|---|
+| `GET /api/events` | Unified versioned (`v: 1`) SSE stream per tab and effective gateway: `ready` (issues opaque `connectionId`), `provider.quota.*`, `agent.run`, `model.oracle`, and watched chat events (`summary.*`, `queue.updated`, `openrouter.quota.updated`) |
+| `PUT /api/events/watches` | Replaces the connection's watched chat set (`{ v: 1, connectionId, revision, chatIds }`) and returns `{ v: 1, connectionId, revision, chatIds, summaries: { watermark, active } }`; rejects invalid/duplicate bodies (`400`), revoked tokens (`401`), foreign principals or denied chats (`403`), unknown/closed handles (`404`), and stale revisions (`409`) |
 | `GET /api/agent-runs` | Active `{ threadId, owner, kind, title, startedAt }[]`; startedAt is epoch milliseconds |
-| `GET /api/agent-runs/events` | SSE `ready`, then `agent.run` with `{ threadId, owner, kind, title, state }`; state is started/finished/asking/failed/stopped |
-| `GET /api/chats/:chatId/events` | Existing per-chat SSE: ready, summary.started/generated/failed/cancelled, queue.updated, openrouter.quota.updated |
+| `GET /api/agent-runs/events` | Legacy SSE `ready`, then `agent.run` with `{ threadId, owner, kind, title, state }`; state is started/finished/asking/failed/stopped |
+| `GET /api/chats/:chatId/events` | Legacy per-chat SSE (subscribe-before-`ready`, serialized writes; strips `chatId`, `attemptId`, `seq`, and `source: "auto"`): ready, summary.started/generated/failed/cancelled, queue.updated, openrouter.quota.updated |
 
+The web client uses `GET /api/events` exclusively through `apps/web/src/lib/notification-stream-client.ts` (one physical `EventSource` per tab and effective gateway, authenticated via `appendTokenQuery` and `apiFetch` for `PUT /api/events/watches`).
+Every frame on `GET /api/events` is strictly validated against the `notificationStreamEventSchema` allowlist (`packages/api-contracts/src/notification-stream.ts`).
+Connections start with no watched chats, subscribe to all four producers before emitting `ready`, coalesce repeat invalidations (`queue.updated`, `openrouter.quota.updated`, `provider.quota.account-balance-updated`, `model.oracle` status, heartbeat), and disconnect on queue overflow (`128` pending writes) or token revocation so no slow consumer can block another client or producer.
+Legacy SSE routes (`GET /api/quota/events`, `GET /api/agent-runs/events`, `GET /api/settings/model-oracle/events`, `GET /api/chats/:chatId/events`) remain mounted for already-open clients during this release.
 Chat generations use threadId `chat:<chatId>` and owner `{ kind: "chat", chatId, mode }`; agent-thread owners retain script or chat-branch identities.
-The app lifecycle channel is not a durable notification inbox or a generation-delta stream.
-`queue.updated` carries an empty payload because the channel already identifies the chat; clients refetch its canonical queue, including after reconnect's ready handshake.
-Manual summary events carry `source: "manual"`; generated also carries summaryId/label, and cancelled is quiet.
-Remote EventSource clients authenticate with the same token query convention as the other SSE routes.
+The notification channel is not a durable notification inbox or a generation-delta stream.
+`queue.updated` triggers canonical queue refetch, including on reconnect/watch acknowledgement.
+Summary lifecycle events carry `source` (`"manual"` or `"auto"`), `attemptId`, and monotonic `seq`; `POST /api/chats/:chatId/summaries/generate` returns the same `attemptId` (and `GET` includes optional `attemptId`), so clients settle each attempt once across whichever response arrives first and detect gaps against the watch snapshot's `watermark`.
 `openrouter.quota.updated` is a local read-model invalidation on recorded dispatch or settlement, not a charge or a provider poll.
 
 ### `GET /api/chats/:chatId/quota`

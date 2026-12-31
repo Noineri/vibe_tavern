@@ -1,3 +1,4 @@
+import { testFetch } from "@vibe-tavern/test-fetch";
 /**
  * Rail chat-list tests (RAIL_DRILL_IN RD-3-fix) — two defects found in review.
  *
@@ -32,7 +33,7 @@ import { formatRelativeTime } from "../sidebar-utils.js";
 
 useDomEnv({ failOnNetwork: true });
 
-const { act, fireEvent, render: rtlRender } = await import("@testing-library/react");
+const { act, fireEvent, waitFor, render: rtlRender } = await import("@testing-library/react");
 
 // ── Doubles ──────────────────────────────────────────────────────────────
 
@@ -59,6 +60,7 @@ const CHARACTER_STUB = {
 	handleExportCharacter: NOOP_ASYNC,
 	handleDuplicateCharacter: NOOP_ASYNC,
 	handleDeleteCharacter: NOOP_ASYNC,
+	handleExportChat: NOOP_ASYNC,
 	handleExportChatJsonl: NOOP_ASYNC,
 	handleRemoveChat: NOOP_ASYNC,
 	handleRenameChat: NOOP_ASYNC,
@@ -242,8 +244,8 @@ describe("Rail drawer — chats listed without an active chat", () => {
 	it("every character row shows its real count and newest time (Cora has none)", () => {
 		const view = openRail();
 		expect(useChatStore.getState().activeChatId).toBeNull();
-		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(CHATS[0].updatedAt)}`);
-		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(CHATS[2].updatedAt)}`);
+		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(CHATS[0].updatedAt, "en")}`);
+		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(CHATS[2].updatedAt, "en")}`);
 		expect(rowSummary(view, "Cora")).toBe("rail_no_chats");
 	});
 
@@ -330,5 +332,57 @@ describe("Mobile scrollbar policy — real RP and Co-Author hosts", () => {
 		const sheetList = chatList(sheet, "Moonlit Harbor");
 		expect(sheetList.matches(":not(textarea)")).toBe(true);
 		expect(chatTitles(sheet).sort()).toEqual(["Moonlit Harbor", "Winter Market"]);
+	});
+});
+
+
+describe("Touch chat previews", () => {
+	it("shares the preference and fences requests across both hosts", async () => {
+		const originalFetch = globalThis.fetch;
+		const requests: Array<{ characterId: string; chatIds: string[] }> = [];
+		const resolvers: Array<(response: Response) => void> = [];
+		globalThis.fetch = testFetch((_input, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			return new Promise<Response>((resolve) => resolvers.push(resolve));
+		});
+		try {
+			const view = openRail();
+			fireEvent.click(characterRow(view, "Aria"));
+			const toggle = view.getByRole("switch", { name: "sidebar_chat_previews" });
+			expect(toggle.getAttribute("aria-checked")).toBe("false");
+			expect(requests).toEqual([]);
+			fireEvent.click(toggle);
+			await waitFor(() => expect(requests.length).toBe(1));
+			expect(requests[0]).toEqual({ characterId: ARIA, chatIds: [CHAT_A1, CHAT_A2] });
+			await act(async () => resolvers[0]!(Response.json({ previews: [{ chatId: CHAT_A1, branchId: "branch", messageId: "message", text: "Harbor excerpt" }] })));
+			await waitFor(() => expect(view.getByText("Harbor excerpt")).toBeTruthy());
+			fireEvent.click(view.getByRole("button", { name: "back" }));
+			fireEvent.click(characterRow(view, "Bram"));
+			await waitFor(() => expect(requests.length).toBe(2));
+			fireEvent.click(view.getByRole("button", { name: "back" }));
+			await act(async () => resolvers[1]!(Response.json({ previews: [{ chatId: CHAT_B1, branchId: "branch", messageId: "message", text: "Late excerpt" }] })));
+			expect(view.queryByText("Late excerpt")).toBeNull();
+			const sheet = openTabletSheet(view, "Bram");
+			expect(sheet.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+			await waitFor(() => expect(requests.length).toBe(3));
+			expect(requests[2]).toEqual({ characterId: BRAM, chatIds: [CHAT_B1] });
+			fireEvent.click(sheet.querySelector<HTMLElement>('[aria-label="close"]')!);
+			await act(async () => resolvers[2]!(Response.json({ previews: [{ chatId: CHAT_B1, branchId: "branch", messageId: "message", text: "Dismissed excerpt" }] })));
+			expect(view.queryByText("Dismissed excerpt")).toBeNull();
+			const reopenedSheet = openTabletSheet(view, "Bram");
+			await waitFor(() => expect(requests.length).toBe(4));
+			expect(view.queryByText("Dismissed excerpt")).toBeNull();
+			fireEvent.click(reopenedSheet.querySelector<HTMLElement>('[role="switch"]')!);
+			view.unmount();
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it("does not expose the control in Co-Author", () => {
+		const view = render(<CoauthorRail />);
+		act(() => useNavigationStore.setState({ railForceOpen: 1 }));
+		fireEvent.click(characterRow(view, "Aria"));
+		expect(view.queryByRole("switch", { name: "sidebar_chat_previews" })).toBeNull();
 	});
 });

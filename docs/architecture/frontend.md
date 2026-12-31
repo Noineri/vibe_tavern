@@ -537,6 +537,24 @@ Reserved-but-unimplemented modes (`novel`, `group`) have no package entry and fa
 
 ---
 
+## RP sidebar and character library
+
+The desktop RP shell coordinates the left sidebar and Sidechat through `rp-sidebar-layout.tsx` and `desktop-sidebar-geometry.ts`.
+The sidebar starts at the theme width until resized, retains its requested width locally, and offers pointer and keyboard resizing.
+When space is tight, Sidechat yields first toward its minimum, then the sidebar clamps or becomes the 54 px icon strip; stored preferences return as space permits.
+Manual collapse keeps the icon strip and flyouts, while RP build retains its editor navigation at the selected width.
+Co-Author keeps its separate sidebar and sizing.
+
+In RP play, character actions stay beside the section heading at compact and wide widths, with search and tags directly below.
+Wide width adds a List / Tiles choice and tile size and row density controls beneath the character list; chat section controls remain independent.
+Compact rendering does not replace the preferred wide view.
+The character library has its own search and filters, opens as a desktop dialog or a separate touch sheet, and selects a character only through an explicit pick.
+The touch Rail retains its character-to-chat drill-in.
+
+Chat excerpts are an opt-in device-local display preference, off by default, available in the wide desktop chat footer and touch character chat lists.
+The client requests bounded batches only for eligible visible RP chats while that surface is open, drops stale responses on scope or preference changes, and keeps excerpts in memory rather than browser storage.
+The projection and its omissions are described in [Sidebar chat previews](./api-reference.md#post-apichatssidebar-previews).
+
 ## Play Mode
 
 `PlayMode.tsx` is the chat-focused layout (as opposed to Build Mode's editor layout). It composes `MessageList` + `QueueManager` + `InputArea`. PlayMode is selected by the shell dispatch when the active chat's package resolves its `play` surface (see [Shell Dispatch & Chat Modes](#shell-dispatch--chat-modes) above).

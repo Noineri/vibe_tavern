@@ -19,6 +19,7 @@ import { syncBeforeUserMessage, type RpSyncDeps } from "../src/domain/sidechat/r
 import {
 	assembleSidechatPrompt,
 } from "../src/domain/sidechat/sidechat-assembly.js";
+import { createEmptySidechatHeldContext } from "../src/domain/sidechat/rp-prompt-view.js";
 import {
 	loadSidechatContext,
 	type SidechatContextDeps,
@@ -420,7 +421,7 @@ describe("assembleSidechatPrompt overflow (SC-6)", () => {
 				{ precedingMessages: 1, meterSegment: "rp_messages", content: RP_BLOCK },
 			],
 			messageCount: 1,
-			heldLoreEntryIds: new Set(),
+			heldContext: createEmptySidechatHeldContext(),
 		};
 	}
 

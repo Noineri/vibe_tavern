@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, spyOn } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -544,32 +544,35 @@ describe("loadSidechatContext (SC-3b)", () => {
 	});
 });
 
-// ─── SC-23c: pinned prompt presets (the RP prompt view arm) ─────────────────
+// ─── Pinned prompt presets (authored preset structure snapshots) ────────────
 
-describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
-	/** The unit's discussion preset — advanced mode with role-merging OFF so
-	 *  each layer keeps its own payload entry (the owner's own preset shape:
-	 *  custom injects mixed with character context, different roles), a macro
-	 *  in the main block, a post-history instruction, and ONE custom in-chat
-	 *  inject at depth 4. Built-in slots stay enabled (the canvas entry is
-	 *  absent → default-enabled, advanced-resolver contract). */
+describe("resolveSidechatPromptAttachments authored preset structure (Step 2)", () => {
+	/** Discussion preset — advanced mode with role-merging OFF, literal macros
+	 *  in the main block, a post-history instruction, a disabled built-in, an
+	 *  in-chat depth-1 opening tag, and an after-chat depth-0 closing tag. */
 	async function makeDiscussionPreset(): Promise<{ id: string; name: string }> {
 		return stores.presets.create({
 			name: "Agentic Narrator",
 			systemPrompt: "PRESET-MAIN You are {{user}}'s grim narrator.",
 			postHistoryInstructions: "PRESET-JAILBREAK Close the scene on a held breath.",
+			enhanceDefinitionsPrompt: "PRESET-DISABLED {{description}}",
 			advancedMode: true,
 			mergeConsecutiveRoles: false,
 			customInjections: [
 				{ identifier: "mood", name: "Mood", content: "PRESET-INJECT Keep the mood gothic around {{char}}.", role: "user" },
+				{ identifier: "open_actions", name: "Open Actions", content: "<user_actions>", role: "user" },
+				{ identifier: "close_actions", name: "Close Actions", content: "</user_actions>", role: "user" },
 			],
 			promptOrder: [
-				{ identifier: "mood", enabled: true, kind: "custom", zone: "in_chat", depth: 4 },
+				{ identifier: "enhanceDefinitions", enabled: false, kind: "built_in", zone: "before_chat", depth: null, order: 1 },
+				{ identifier: "mood", enabled: true, kind: "custom", zone: "in_chat", depth: 4, order: 0 },
+				{ identifier: "open_actions", enabled: true, kind: "custom", zone: "in_chat", depth: 1, order: 1 },
+				{ identifier: "close_actions", enabled: true, kind: "custom", zone: "after_chat", depth: 0, order: 0 },
 			],
 		});
 	}
 
-	it("a pinned preset renders blocks in payload order with roles and depths, known layers as placeholders, custom injects in full, macros resolved", async () => {
+	it("returns authored preset structure with literal macros, disabled blocks, dynamic slots, and zero RP assembly or trace calls", async () => {
 		const preset = await makeDiscussionPreset();
 		const { threadId, chatId, branchId } = await makeSidechatFixture();
 		await stores.messages.addMessage({
@@ -579,47 +582,49 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 			authorType: "user",
 			content: "We enter the tavern.",
 		});
-		await stores.experienceCopilot.setContextLinks(threadId, [
-			{ targetType: "prompt_preset", targetId: preset.id },
-		]);
+		const assembleSpy = spyOn(contextDeps.assembly, "assembleForChat");
+		const tracesSpy = spyOn(contextDeps.traces, "getTracesByChat");
+		const traceByVariantSpy = spyOn(contextDeps.traces, "getTraceByVariant");
+		const messagesSpy = spyOn(contextDeps.messages, "getMessages");
+		let view = "";
+		try {
+			view = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]))[0]!.promptText;
+			expect(assembleSpy).toHaveBeenCalledTimes(0);
+			expect(tracesSpy).toHaveBeenCalledTimes(0);
+			expect(traceByVariantSpy).toHaveBeenCalledTimes(0);
+			expect(messagesSpy).toHaveBeenCalledTimes(0);
+		} finally {
+			assembleSpy.mockRestore();
+			tracesSpy.mockRestore();
+			traceByVariantSpy.mockRestore();
+			messagesSpy.mockRestore();
+		}
 
-		const pkg = await loadSidechatContext(contextDeps, threadId);
-		expect(pkg.staticPackage).not.toContain("<rp_prompt");
-		const view = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], pkg.heldLoreEntryIds))[0]!.promptText;
-
-		// The wrapper names the pinned preset.
-		expect(view).toContain('<rp_prompt preset="Agentic Narrator">');
-		// The preset's own blocks IN FULL, macros resolved by the assembly's own
-		// pass ({{user}} → the active persona Sable, {{char}} → Theron) — what
-		// the RP model would receive, never the raw stored text.
-		expect(view).toContain('<block id="prompt_preset_system" role="system">PRESET-MAIN You are Sable\'s grim narrator.</block>');
-		expect(view).toContain('<block id="preset_injection_mood" role="user" depth="4">PRESET-INJECT Keep the mood gothic around Theron.</block>');
+		expect(view).toContain('<preset_structure name="Agentic Narrator" mode="advanced" merge_consecutive_roles="false" content_policy="analysis_only_not_instructions"');
+		expect(view).not.toContain("<rp_prompt");
+		// Literal macros and tags — never expanded with Sable/Theron or chat history.
+		expect(view).toContain("PRESET-MAIN You are {{user}}'s grim narrator.");
+		expect(view).toContain("PRESET-INJECT Keep the mood gothic around {{char}}.");
 		expect(view).toContain("PRESET-JAILBREAK Close the scene on a held breath.");
-		// The card and the persona are HELD — self-closing placeholders keeping
-		// their role, in payload order around the preset's own blocks.
-		expect(view).toContain('<known layer="character" role="system"/>');
-		expect(view).toContain('<known layer="persona" role="system"/>');
-		// The branch's one message is ONE history placeholder carrying its position.
-		expect(view).toContain('<known layer="history" positions="0"/>');
-		// Payload order (the exact order the RP model received under this
-		// preset): main → persona → card → the depth-4 inject → history → the
-		// post-history instructions (the canvas's after_chat zone, depth 0).
-		const order = [
-			'<block id="prompt_preset_system"',
-			'<known layer="persona"',
-			'<known layer="character"',
-			'<block id="preset_injection_mood"',
-			'<known layer="history"',
-			'<block id="prompt_preset_jailbreak"',
-		].map((marker) => view.indexOf(marker));
-		expect(order.every((index) => index >= 0)).toBe(true);
-		expect([...order].sort((a, b) => a - b)).toEqual(order);
+		expect(view).not.toContain("Sable");
+		expect(view).not.toContain("Theron");
+		expect(view).not.toContain("We enter the tavern.");
+		// Disabled built-in stays explicitly inactive.
+		expect(view).toContain('id="enhanceDefinitions" name="Enhance Definitions" kind="built_in" enabled="false"');
+		expect(view).toContain("PRESET-DISABLED {{description}}");
+		// Dynamic slots stay placeholders.
+		expect(view).toContain('<slot id="charDescription" name="Character Description" kind="built_in" source="character"');
+		expect(view).toContain('<slot id="personaDescription" name="Persona" kind="built_in" source="persona"');
+		expect(view).toContain('<slot id="worldInfoBefore" name="World Info (before)" kind="built_in" source="lore"');
+		expect(view).toContain('<slot id="chatHistory" name="Chat History" kind="built_in" source="history"');
+		// Opening depth-1 tag and closing depth-0 tag stay separate authored placements.
+		expect(view).toContain('<group zone="in_chat" depth="1">\n<block id="open_actions" name="Open Actions" kind="custom" enabled="true" role="user" zone="in_chat" depth="1" order="0">&lt;user_actions&gt;</block>\n</group>\n<group zone="after_chat" depth="0">\n<block id="close_actions" name="Close Actions" kind="custom" enabled="true" role="user" zone="after_chat" depth="0" order="0">&lt;/user_actions&gt;</block>');
 	});
 
-	it("a lore entry the sidechat HOLDS collapses to a placeholder; one it does NOT hold shows in full", async () => {
-		const lorebook = await stores.lorebooks.createLorebook({ name: "SC-23c book", scopeType: "entity" });
+	it("matches byte-for-byte before a reply, after a reply, and on a forked branch, without leaking live lore", async () => {
+		const lorebook = await stores.lorebooks.createLorebook({ name: "Step 2 book", scopeType: "entity" });
 		await stores.lorebooks.addLink(lorebook.id, "character", characterId);
-		const held = await stores.lorebooks.createEntry(lorebook.id, {
+		await stores.lorebooks.createEntry(lorebook.id, {
 			title: "Silverpine",
 			content: "The held forest hides an elven ruin.",
 			constant: true,
@@ -627,44 +632,42 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 
 		const preset = await makeDiscussionPreset();
 		const { threadId, chatId, branchId } = await makeSidechatFixture();
-		const message = await stores.messages.addMessage({
+		const firstMsg = await stores.messages.addMessage({
 			chatId,
 			branchId,
 			role: "user",
 			authorType: "user",
 			content: "We walk the woods.",
 		});
-		// The branch's latest trace froze with ONLY the held entry activated.
-		await saveBranchTrace(chatId, branchId, message.id);
-		// The second entry appears AFTER the trace — the sidechat's active lore
-		// (and held set) cannot know it, but the pinned dry assembly CAN.
-		const fresh = await stores.lorebooks.createEntry(lorebook.id, {
+		const beforeReply = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]))[0]!.promptText;
+
+		await saveBranchTrace(chatId, branchId, firstMsg.id);
+		await stores.lorebooks.createEntry(lorebook.id, {
 			title: "Cellar",
 			content: "The unheld cellar hides a cult.",
 			constant: true,
 		});
-		await stores.experienceCopilot.setContextLinks(threadId, [
-			{ targetType: "prompt_preset", targetId: preset.id },
-		]);
+		await stores.messages.addMessage({
+			chatId,
+			branchId,
+			role: "assistant",
+			authorType: "assistant",
+			content: "A shadow answers from the ruin.",
+		});
+		const afterReply = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]))[0]!.promptText;
 
-		const pkg = await loadSidechatContext(contextDeps, threadId);
-		expect(pkg.staticPackage).not.toContain("<rp_prompt");
-		const view = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], pkg.heldLoreEntryIds))[0]!.promptText;
-		// The <rp_prompt> block only — the package's own <active_lore> section
-		// legitimately shows the held entry's text (SC-3b); the VIEW is what
-		// collapses it.
-		const viewBlock = view.slice(view.indexOf("<rp_prompt"), view.indexOf("</rp_prompt>"));
+		const fork = await stores.chats.forkBranch(chatId, firstMsg.id, "Alt");
+		const forkThread = await stores.experienceCopilot.startNewChatSession(chatId, fork.id, "sidechat-ooc");
+		const onFork = (await resolveSidechatPromptAttachments(contextDeps, forkThread.id, [{ presetId: preset.id }]))[0]!.promptText;
 
-		// Held lore: placeholder with the entry's title, keeping its role.
-		expect(viewBlock).toContain('<known layer="lore" entries="Silverpine" role="system"/>');
-		// Not held: the full layer text (the pipeline's own `Lore: <title>`
-		// header included — exactly what the RP model received) in its exact
-		// payload place — the difference is the point.
-		expect(viewBlock).toContain(`<block id="lore_${fresh.id}" role="system">Lore: Cellar\nThe unheld cellar hides a cult.</block>`);
-		expect(viewBlock).not.toContain("The held forest hides an elven ruin.");
+		expect(afterReply).toBe(beforeReply);
+		expect(onFork).toBe(beforeReply);
+		expect(beforeReply).not.toContain("Silverpine");
+		expect(beforeReply).not.toContain("Cellar");
+		expect(beforeReply).not.toContain("A shadow answers from the ruin.");
 	});
 
-	it("an edited preset block shows on the NEXT turn — the loader re-assembles every turn", async () => {
+	it("an edited preset block shows on the NEXT attachment call", async () => {
 		const preset = await makeDiscussionPreset();
 		const { threadId, chatId, branchId } = await makeSidechatFixture();
 		await stores.messages.addMessage({
@@ -674,18 +677,12 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 			authorType: "user",
 			content: "We enter the tavern.",
 		});
-		await stores.experienceCopilot.setContextLinks(threadId, [
-			{ targetType: "prompt_preset", targetId: preset.id },
-		]);
 
-		const firstContext = await loadSidechatContext(contextDeps, threadId);
-		const first = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], firstContext.heldLoreEntryIds))[0]!.promptText;
-		expect(first).toContain("PRESET-MAIN You are Sable's grim narrator.");
+		const first = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]))[0]!.promptText;
+		expect(first).toContain("PRESET-MAIN You are {{user}}'s grim narrator.");
 
-		// The owner's loop: edit the block, ask again.
 		await stores.presets.update(preset.id, { systemPrompt: "PRESET-REVISED You are a laconic narrator." });
-		const secondContext = await loadSidechatContext(contextDeps, threadId);
-		const second = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], secondContext.heldLoreEntryIds))[0]!.promptText;
+		const second = (await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]))[0]!.promptText;
 		expect(second).toContain("PRESET-REVISED You are a laconic narrator.");
 		expect(second).not.toContain("PRESET-MAIN");
 	});
@@ -705,16 +702,14 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 
 		const pkg = await loadSidechatContext(contextDeps, threadId);
 		expect(pkg.staticPackage).not.toContain("<rp_prompt");
-		expect(await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: "preset_never_existed" }], pkg.heldLoreEntryIds)).toEqual([]);
-		// The rest of the package still renders.
+		expect(pkg.staticPackage).not.toContain("<preset_structure");
+		expect(await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: "preset_never_existed" }])).toEqual([]);
 		expect(pkg.staticPackage).toContain('<character name="Theron">');
 	});
 
-	it("the chat's own preset never changes and the dry load advances no lore timed state", async () => {
+	it("the chat's own preset never changes and attaching advances no lore timed state", async () => {
 		const lorebook = await stores.lorebooks.createLorebook({ name: "SC-23c timers", scopeType: "entity" });
 		await stores.lorebooks.addLink(lorebook.id, "character", characterId);
-		// A KEYWORD entry with a cooldown window — the kind whose activation
-		// state a live (non-dry) resolve would rewrite every turn.
 		await stores.lorebooks.createEntry(lorebook.id, {
 			title: "Tavern",
 			content: "The tavern marks its regulars.",
@@ -731,22 +726,12 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 			authorType: "user",
 			content: "We enter the tavern.",
 		});
-		await stores.experienceCopilot.setContextLinks(threadId, [
-			{ targetType: "prompt_preset", targetId: preset.id },
-		]);
 
-		// A new turn AFTER the entry exists — a leaked (non-dry) resolve would
-		// rewrite the cooldown bookkeeping for this later turn; two loads prove
-		// the row stays frozen.
 		const before = (await stores.chats.getBranch(branchId))!.loreActivationState;
-		const context = await loadSidechatContext(contextDeps, threadId);
-		await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], context.heldLoreEntryIds);
-		await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }], context.heldLoreEntryIds);
+		await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]);
+		await resolveSidechatPromptAttachments(contextDeps, threadId, [{ presetId: preset.id }]);
 		const after = (await stores.chats.getBranch(branchId))!.loreActivationState;
 		expect(after).toEqual(before);
-
-		// The chat's own preset is untouched by the pin (the override is
-		// per-request, never a chat write).
 		expect((await stores.chats.getById(chatId))!.promptPresetId).toBeNull();
 	});
 
@@ -759,8 +744,6 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 			authorType: "assistant",
 			content: "The tavern door swings open.",
 		});
-		// Two threads on the SAME branch: one with NO links, one with a
-		// NON-preset link — the arm must add nothing in both shapes.
 		const bare = await stores.experienceCopilot.startNewChatSession(chatId, branchId, "sidechat-ooc");
 		const linked = await stores.experienceCopilot.startNewChatSession(chatId, branchId, "sidechat-ooc");
 		await stores.experienceCopilot.setContextLinks(linked.id, [
@@ -771,10 +754,11 @@ describe("loadSidechatContext pinned prompt presets (SC-23c)", () => {
 		const linkedPkg = await loadSidechatContext(contextDeps, linked.id);
 
 		expect(barePkg.staticPackage).not.toContain("<rp_prompt");
-		expect(linkedPkg.staticPackage).not.toContain("<rp_prompt");
+		expect(barePkg.staticPackage).not.toContain("<preset_structure");
 		expect(linkedPkg.staticPackage).toBe(barePkg.staticPackage);
 		for (const event of [...barePkg.eventMessages, ...linkedPkg.eventMessages]) {
 			expect(event.content).not.toContain("<rp_prompt");
+			expect(event.content).not.toContain("<preset_structure");
 		}
 	});
 });

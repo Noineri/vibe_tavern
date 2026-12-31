@@ -16,3 +16,15 @@ export async function uploadAsset(file: File): Promise<{ assetId: string; url: s
   }
   return response.json();
 }
+
+export async function readAssetText(assetId: string, signal?: AbortSignal): Promise<string> {
+  const baseUrl = getGatewayBaseUrl();
+  const response = await apiFetch(`${baseUrl}/api/assets/${encodeURIComponent(assetId)}`, {
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => "");
+    throw new Error(`Asset read failed (${response.status})${errorBody ? `: ${errorBody}` : ""}`);
+  }
+  return response.text();
+}

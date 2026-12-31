@@ -24,25 +24,25 @@ export function tabAvatarSrc(tab: { id: string; avatarExt: string | null; avatar
 }
 
 /** Short absolute date (e.g. "Jul 3"). Empty for null/invalid input. */
-export function formatShortDate(value: string | null | undefined): string {
+export function formatShortDate(value: string | null | undefined, locale?: string): string {
 	if (!value) return "";
 	const date = new Date(value);
 	if (Number.isNaN(date.getTime())) return "";
-	return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+	return date.toLocaleDateString(locale, { month: "short", day: "numeric" });
 }
 
 /** Relative time (e.g. "2h ago"), falling back to {@link formatShortDate} beyond a week. */
-export function formatRelativeTime(value: string | null | undefined): string {
+export function formatRelativeTime(value: string | null | undefined, locale?: string): string {
 	if (!value) return "";
 	const date = new Date(value);
 	if (Number.isNaN(date.getTime())) return "";
 	const diffSec = (Date.now() - date.getTime()) / 1000;
-	const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+	const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" });
 	if (diffSec < 45) return rtf.format(0, "second");
 	if (diffSec < 3600) return rtf.format(-Math.round(diffSec / 60), "minute");
 	if (diffSec < 86400) return rtf.format(-Math.round(diffSec / 3600), "hour");
 	if (diffSec < 604800) return rtf.format(-Math.round(diffSec / 86400), "day");
-	return formatShortDate(value);
+	return formatShortDate(value, locale);
 }
 
 /**

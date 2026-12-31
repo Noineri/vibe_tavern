@@ -25,6 +25,7 @@ import { mergeSelectedBody } from "../../../lib/coauthor-hunk-merge.js";
 import { parseAgentToolOutput } from "../../../lib/agent-tool-output.js";
 import {
   activateScriptAgentSession,
+  deleteScriptAgentSession,
   deleteScriptAgentTurn,
   editScriptAgentMessage,
   getScriptAgentActive,
@@ -676,6 +677,7 @@ registerAgentHost({
     listSessions: (owner) => listScriptAgentSessions(scriptOwnerId(owner)),
     activateSession: activateScriptAgentSession,
     renameSession: renameScriptAgentSession,
+    deleteSession: (owner, threadId) => deleteScriptAgentSession(scriptOwnerId(owner), threadId),
     setContextLinks: setScriptAgentContextLinks,
   },
   renderEditorPane: (ctx) => (

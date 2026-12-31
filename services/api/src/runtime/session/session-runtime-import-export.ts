@@ -11,7 +11,6 @@ import {
 	flattenV2CompatFields,
 	importCharacterCardV3Json,
 	parseSillyTavernChat,
-	serializeSillyTavernChat,
 	vtfContentToImportedBundle,
 	type ImportedCharacterCardBundle,
 } from "@vibe-tavern/import-export";
@@ -118,38 +117,7 @@ export async function exportCharacter(
 	return flattenV2CompatFields({ data });
 }
 
-export async function exportChatJsonl(
-	deps: ImportExportModuleDeps,
-	chatId: string,
-): Promise<string> {
-	const chat = await deps.stores.chats.getById(chatId as ChatId);
-	if (!chat) {
-		throw notFound("Chat", `Chat '${chatId}' was not found.`);
-	}
-	const messages = await deps.stores.messages.getMessages(chat.activeBranchId);
-
-	const { characterName, userName } = await resolveChatNames(deps, chat.characterId, chat.personaId);
-
-	return serializeSillyTavernChat({
-		userName,
-		characterName,
-		messages: await Promise.all(messages.map(async (message) => {
-			const variants = await deps.stores.messages.getVariants(message.id);
-			const swipes = variants.length > 1 ? variants.map((v) => v.content) : undefined;
-			const selectedVariant = variants.find((v) => v.isSelected);
-			const swipeId = selectedVariant?.variantIndex ?? 0;
-			return {
-				name: message.role === "user" ? userName : characterName,
-				isUser: message.role === "user",
-				isSystem: message.role === "system",
-				content: selectedVariant?.content ?? message.content,
-				sendDate: message.createdAt,
-				swipes,
-				swipeId: swipes ? swipeId : undefined,
-			};
-		})),
-	});
-}
+export { exportChat, exportChatJsonl } from "./session-runtime-chat-export.js";
 
 export async function exportPromptTrace(
 	deps: ImportExportModuleDeps,
@@ -678,20 +646,4 @@ async function importSillyTavernChat(
 			attachedToCharacterName: parsed.metadata.characterName,
 		},
 	};
-}
-
-async function resolveChatNames(
-	deps: ImportExportModuleDeps,
-	characterId: string,
-	personaId: string | null,
-): Promise<{ characterName: string; userName: string }> {
-	let characterName = "Assistant";
-	try {
-		characterName = (await deps.resolver.getCharacter(characterId)).name;
-	} catch { /* character may have been deleted; keep the default "Assistant" name */ }
-	const persona = await deps.resolver.getPersona(
-		personaId ?? (await deps.resolveDefaultPersonaId()) as string,
-	);
-	const userName = persona?.name ?? "User";
-	return { characterName, userName };
 }

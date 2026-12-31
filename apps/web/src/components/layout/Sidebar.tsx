@@ -1,6 +1,8 @@
+import { useSidebarDisplayStore } from "../../stores/sidebar-display-store.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useActivePersonaDisplay } from "./hooks/use-active-persona-display.js";
+import { useSidebarChatPreviews } from "./hooks/use-sidebar-chat-previews.js";
 import { useSidebarChats } from "./hooks/use-sidebar-chats.js";
 import { useSidebarCharacters } from "./hooks/use-sidebar-characters.js";
 import { SidebarHeader } from "./sections/SidebarHeader.js";
@@ -29,6 +31,11 @@ import { CustomTooltip } from "../shared/Tooltip.js";
 import { OverflowTooltip } from "../shared/OverflowTooltip.js";
 import { useBuildPanels } from "../../hooks/use-build-panels.js";
 import { ScrollArea } from "../shared/scroll-area.js";
+import { ResizableSidePane } from "../shared/resizable-side-pane.js";
+import { SIDEBAR_MIN_WIDTH, SIDEBAR_WIDE_THRESHOLD } from "../../lib/desktop-sidebar-geometry.js";
+import { useDesktopSidebarLayout } from "./rp-sidebar-layout.js";
+import { CharacterLibraryDialog } from "../modals/character-library-dialog.js";
+import type { CharacterTab } from "./app-shell-types.js";
 
 export function Sidebar() {
   const { t, tDynamic } = useT();
@@ -38,7 +45,13 @@ export function Sidebar() {
   const character = useCharacterController();
 
   // --- Store subscriptions ---
-  const sidebarCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
+  const manualCollapsed = useNavigationStore((s) => s.sidebarCollapsed);
+  const layout = useDesktopSidebarLayout();
+  const sidebarCollapsed = layout?.collapsed ?? manualCollapsed;
+  const previewsVisible = useSidebarDisplayStore((state) => state.previewsVisible);
+  const setPreviewsVisible = useSidebarDisplayStore((state) => state.setPreviewsVisible);
+  const sidebarDensity = useSidebarDisplayStore((state) => state.density);
+  const framedWide = layout ? layout.left.width >= SIDEBAR_WIDE_THRESHOLD : undefined;
   const mode = useNavigationStore((s) => s.mode);
   const buildTab = useCharacterStore((s) => s.buildTab);
   const setBuildTab = useCharacterStore((s) => s.setBuildTab);
@@ -97,12 +110,21 @@ export function Sidebar() {
     query: chatListQuery,
   });
 
+  const previews = useSidebarChatPreviews({
+    enabled: mode === "play" && !sidebarCollapsed && framedWide === true && previewsVisible,
+    chatIds: sectionChats.filter((chatItem) => chatItem.mode !== "coauthor").map((chatItem) => chatItem.id),
+    characterId: currentCharacterId,
+  });
+
   // --- Store actions ---
   const setSidebarCollapsed = useNavigationStore((s) => s.setSidebarCollapsed);
   const setConfirmDestroy = useCharacterStore((s) => s.setConfirmDestroy);
 
   // --- Local UI state ---
   const [charMenuId, setCharMenuId] = useState<string | null>(null);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryCharacterId, setLibraryCharacterId] = useState<string | null>(null);
+  const libraryTrigger = useRef<HTMLButtonElement | null>(null);
   const [importModal, setImportModal] = useState<"character" | "chat" | null>(null);
   const [charSwitcherOpen, setCharSwitcherOpen] = useState(false);
   const [flyoutCharId, setFlyoutCharId] = useState<string | null>(null);
@@ -122,12 +144,14 @@ export function Sidebar() {
     { key: "persona", label: persona.name, onClick: () => useModalStore.getState().setIsPersonaModalOpen(true), avatar: { src: persona.avatarSrc, fallback: persona.fallback }, expandedSuffix: t("sidebar_your_persona") },
   ];
 
+  const selectCharacter = (tab: CharacterTab) => {
+    useChatStore.getState().setSelectedCharacterId(tab.id);
+    if (tab.chatId) { void chat.handleSwitchChat(tab.chatId); }
+  };
+
   return (
-    <div className={cn(
-        sidebarCollapsed ? 'w-[54px] min-w-[54px]' : 'w-[var(--sw)] min-w-[var(--sw)]',
-        'shrink-0 overflow-hidden border-r border-border bg-surface flex flex-col backdrop-blur-md transition-all duration-[180ms] ease-out'
-      )}>
-        <SidebarHeader sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} t={t} />
+    <SidebarFrame layout={layout} sidebarCollapsed={sidebarCollapsed}>
+        <SidebarHeader sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} expansionUnavailable={layout?.forcedStrip} t={t} />
 
         {sidebarCollapsed && mode === 'play' && (
           <div className="flex min-h-0 flex-1 flex-col items-center">
@@ -210,8 +234,9 @@ export function Sidebar() {
 
         {!sidebarCollapsed && mode === 'play' && (
           <>
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <SidebarSectionsViewport managed={layout !== null}>
             <CharacterListSection
+              framedWide={framedWide}
               t={t}
               characterSortMode={characterSortMode}
               setCharacterSortMode={setCharacterSortMode}
@@ -225,9 +250,11 @@ export function Sidebar() {
               characterTabs={characterTabs}
               visibleCharacterTabs={visibleCharacterTabs}
               isCharacterTabActive={isCharacterTabActive}
-              onSelectCharacter={(tab) => {
-                useChatStore.getState().setSelectedCharacterId(tab.id);
-                if (tab.chatId) { void chat.handleSwitchChat(tab.chatId); }
+              onSelectCharacter={selectCharacter}
+              onOpenLibrary={(trigger, characterId) => {
+                libraryTrigger.current = trigger;
+                setLibraryCharacterId(characterId ?? null);
+                setLibraryOpen(true);
               }}
               onImportCharacter={() => setImportModal("character")}
               character={character}
@@ -237,10 +264,13 @@ export function Sidebar() {
             />
 
             <ChatListSection
-              sectionClassName="flex-1 border-b-0"
+              framedWide={framedWide}
+              sectionClassName={framedWide === undefined ? "flex-1 border-b-0" : "flex-[1_1_0%] border-b-0"}
               header={
                 <ListSectionHeader
                   titleKey="sidebar_chats"
+                  framedWide={framedWide}
+                  total={chats.filter((chatItem) => chatItem.mode !== "coauthor").length}
                   sortMode={chatSortMode}
                   onSortChange={setChatSortMode}
                   searchOpen={chatSearchOpen}
@@ -253,6 +283,9 @@ export function Sidebar() {
                   onCreate={() => { void character.handleCreateChat(currentCharacterId ?? undefined); }}
                 />
               }
+              displayControls={<button type="button" aria-pressed={previewsVisible}
+                className={cn("rounded px-2 py-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 hover:bg-s2 hover:text-t1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent", previewsVisible && "text-accent-t")}
+                onClick={() => setPreviewsVisible(!previewsVisible)}>{t("sidebar_chat_previews")}</button>}
               chats={chats}
               sectionChats={sectionChats}
               activeChatId={activeChatId}
@@ -261,6 +294,8 @@ export function Sidebar() {
               renderRow={(chatItem, isActive) => (
                 <RichChatRow
                   key={chatItem.id}
+                  roomy={framedWide === true && sidebarDensity === "roomy"}
+                  preview={previews[chatItem.id]?.text}
                   chatItem={chatItem}
                   isActive={isActive}
                   branches={branches}
@@ -271,7 +306,7 @@ export function Sidebar() {
                 />
               )}
             />
-            </div>
+            </SidebarSectionsViewport>
 
             <SidebarFooter items={rpFooterItems} />
           </>
@@ -322,6 +357,34 @@ export function Sidebar() {
           </>
         )}
         <SidebarImportModals importModal={importModal} setImportModal={setImportModal} character={character} activeChatId={activeChatId} />
-      </div>
+        <CharacterLibraryDialog open={libraryOpen} touch={false} characters={allCharacters} chats={allChats} initialCharacterId={libraryCharacterId}
+          onClose={() => setLibraryOpen(false)} onSelect={(tab) => { selectCharacter(tab); setLibraryOpen(false); }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const target = libraryTrigger.current?.isConnected ? libraryTrigger.current : document.querySelector<HTMLButtonElement>("[data-library-launcher]");
+            target?.focus();
+          }} />
+      </SidebarFrame>
   );
+}
+
+function SidebarFrame({ children, layout, sidebarCollapsed }: {
+  children: React.ReactNode;
+  layout: ReturnType<typeof useDesktopSidebarLayout>;
+  sidebarCollapsed: boolean;
+}) {
+  if (!layout) return <div className={cn(
+    sidebarCollapsed ? 'w-[54px] min-w-[54px]' : 'w-[var(--sw)] min-w-[var(--sw)]',
+    'shrink-0 overflow-hidden border-r border-border bg-surface flex flex-col backdrop-blur-md transition-all duration-[180ms] ease-out',
+  )}>{children}</div>;
+  return <ResizableSidePane open defaultWidth={SIDEBAR_MIN_WIDTH} minWidth={SIDEBAR_MIN_WIDTH} resizeEdge="right"
+    managedWidth={layout.left} panelTestId="rp-sidebar-panel" resizeHandleTestId="rp-sidebar-resize"
+    className="border-r border-border bg-surface backdrop-blur-md">
+    {children}
+  </ResizableSidePane>;
+}
+
+function SidebarSectionsViewport({ children, managed }: { children: React.ReactNode; managed: boolean }) {
+  if (!managed) return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>;
+  return <ScrollArea scrollbarSize="thin" className="min-h-0 flex-1" contentClassName="flex h-full min-h-full flex-col">{children}</ScrollArea>;
 }

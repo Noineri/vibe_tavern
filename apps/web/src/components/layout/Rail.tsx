@@ -249,6 +249,7 @@ export function Rail({ hidden }: { hidden?: boolean }) {
                 open={expanded}
                 activeCharacterId={activeChatCharacterId}
                 characters={allCharacters}
+                libraryCharacters={allCharacters}
                 visibleCharacters={visibleChars}
                 chats={chats}
                 selectedCharacterId={selectedCharacterId}

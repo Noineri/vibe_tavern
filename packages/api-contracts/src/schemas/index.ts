@@ -40,8 +40,8 @@ export type {
   AgentToolActivity, AgentReviewBufferSnapshot, AgentDanglingCapture,
   AgentReviewRound, AgentReviewEnvelope,
 } from "./agent-review-round-schema.js";
-export { agentChatSessionCreateSchema } from "./agent-chat-session-schema.js";
-export type { AgentChatSessionCreateRequest } from "./agent-chat-session-schema.js";
+export { agentChatSessionCreateSchema, agentChatSessionDeleteResultSchema } from "./agent-chat-session-schema.js";
+export type { AgentChatSessionCreateRequest, AgentChatSessionDeleteResult } from "./agent-chat-session-schema.js";
 export {
   agentBranchForkSidechatRequestSchema,
   agentBranchForkSidechatResultSchema,
@@ -792,3 +792,6 @@ export {
 } from "./image-description-settings-schema.js";
 
 export { openRouterEndpointsLookupSchema, openRouterEndpointSchema, openRouterEndpointsStatusSchema, type OpenRouterEndpointsLookup, type OpenRouterEndpointsStatusDto } from "./provider-schema.js";
+
+export { sidebarChatPreviewRequestSchema, sidebarChatPreviewSchema, sidebarChatPreviewResponseSchema } from "./chat-sidebar-preview-schema.js";
+export type { SidebarChatPreviewRequest, SidebarChatPreviewResponse } from "./chat-sidebar-preview-schema.js";

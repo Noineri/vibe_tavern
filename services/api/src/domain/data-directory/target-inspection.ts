@@ -267,19 +267,48 @@ async function walkTarget(resolved: string): Promise<WalkedTarget> {
 	return { chain, deepestExisting, linkMediated, unreadableAt: null };
 }
 
-/**
- * Inspect a candidate target — the plan's DS-5 preview. Every answer is a
- * value (see the module header for the kinds and their facts); the only
- * throws are the loud input validations and the named STORAGE refusals at
- * the inspection copy's write (OF-1, library-db-preview.ts) — the caller
- * maps both. The target is never written.
- */
-export async function inspectTarget(input: TargetInspectionInput): Promise<TargetInspection> {
-	assertAbsolute("target", input.target);
-	assertAbsolute("activeRoot", input.activeRoot);
-	assertAbsolute("inspectionScratchDir", input.inspectionScratchDir);
+/** The real-path derivation's facts for one spelled path — everything the
+ *  inspection composes on and the copy operation's guard compares by. */
+export interface ResolvedRealTarget {
+	/** The resolve-normalized spelling the derivation started from. */
+	readonly spelled: string;
+	/** The REAL path — the deepest existing node through realpath, the
+	 *  not-yet-existing tail anchored to the real parent. */
+	readonly real: string;
+	/** Whether the spelled path's full chain exists on disk (the tail
+	 *  included). */
+	readonly exists: boolean;
+	/** An existing component of the chain is a symbolic link or junction —
+	 *  the safety table's link-escape input. */
+	readonly linkMediated: boolean;
+}
 
-	const resolved = resolve(input.target);
+/** The real path of a possibly-missing spelled target — the walk's ONE
+ *  derivation (the module header's line: resolve, lstat every existing
+ *  component, the deepest existing node through realpath, then join the
+ *  not-yet-existing tail onto the real parent; a broken link resolves to
+ *  nothing). Exported beside {@link inspectTarget} because the copy
+ *  operation's admission guard compares its target and its inspection's
+ *  spelled target by REAL identity, never spelling — on an aliased machine
+ *  (an 8.3 short name, a SUBST drive, a case alias) one folder carries two
+ *  spellings, and the spelled comparison refused every operation on it.
+ *  The unavailable answers ride the inspection's own shape: a path that
+ *  resolves to no readable folder has no real folder to be identical with,
+ *  and the caller refuses by its own lights. */
+export type RealTargetResolution =
+	| { readonly kind: "resolved"; readonly target: ResolvedRealTarget }
+	| { readonly kind: "unavailable"; readonly reason: UnavailableTargetReason; readonly detail: string; readonly spelled: string };
+
+/** Derive the real path of one absolute spelled path. A relative path is a
+ *  programming error and is refused loudly (the module's own discipline). */
+export async function resolveRealTarget(spelledTarget: string): Promise<RealTargetResolution> {
+	if (spelledTarget.length === 0 || !isAbsolute(spelledTarget)) {
+		throw validation("the real-path derivation needs an absolute spelled path", {
+			reason: "path_not_absolute",
+			value: spelledTarget,
+		});
+	}
+	const resolved = resolve(spelledTarget);
 	const walk = await walkTarget(resolved);
 	if (walk.unreadableAt !== null) {
 		return {
@@ -327,6 +356,27 @@ export async function inspectTarget(input: TargetInspectionInput): Promise<Targe
 			spelled: resolved,
 		};
 	}
+	return {
+		kind: "resolved",
+		target: { spelled: resolved, real: realTarget, exists: targetExists, linkMediated: walk.linkMediated },
+	};
+}
+
+/**
+ * Inspect a candidate target — the plan's DS-5 preview. Every answer is a
+ * value (see the module header for the kinds and their facts); the only
+ * throws are the loud input validations and the named STORAGE refusals at
+ * the inspection copy's write (OF-1, library-db-preview.ts) — the caller
+ * maps both. The target is never written.
+ */
+export async function inspectTarget(input: TargetInspectionInput): Promise<TargetInspection> {
+	assertAbsolute("target", input.target);
+	assertAbsolute("activeRoot", input.activeRoot);
+	assertAbsolute("inspectionScratchDir", input.inspectionScratchDir);
+
+	const resolution = await resolveRealTarget(input.target);
+	if (resolution.kind === "unavailable") return resolution;
+	const { spelled: resolved, real: realTarget, exists: targetExists, linkMediated } = resolution.target;
 
 	// The unsafe families run BEFORE any content is read — the plan's
 	// rejections are about the location, whatever it holds — and on the
@@ -337,7 +387,7 @@ export async function inspectTarget(input: TargetInspectionInput): Promise<Targe
 	const safety = decideTargetSafety({
 		caseInsensitive: FILESYSTEM_IS_CASE_INSENSITIVE,
 		target: realTarget,
-		linkMediated: walk.linkMediated,
+		linkMediated,
 		activeRoot,
 		inUseRoots,
 		programDir,

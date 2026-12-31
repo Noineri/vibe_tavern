@@ -137,6 +137,24 @@ describe("POST deck/:cardId/play — round trip", () => {
 		expect(plan?.tasks[0]?.status).toBe("active");
 	});
 
+	test("an encoded slash selects the exact supplied card and leaves its neighbor", async () => {
+		const isolatedChat = await stores.chats.createChat({
+			characterId: chat.characterId,
+			title: "Special card ID fixture",
+			promptPresetId: null,
+		});
+		const cards = [
+			{ id: "namespace/card", suit: "threat", title: "Selected", body: "Chosen card." },
+			{ id: "card", suit: "mystery", title: "Neighbor", body: "Leave this card." },
+		];
+		expect((await putDeck(isolatedChat.id, isolatedChat.activeBranchId, { cards })).status).toBe(200);
+		const response = await postPlay(isolatedChat.id, isolatedChat.activeBranchId, encodeURIComponent("namespace/card"), {});
+		expect(response.status).toBe(200);
+		const body = await response.json() as { deck: { cards: Array<{ id: string }> }; event: WireEvent };
+		expect(body.event.title).toBe("Selected");
+		expect(body.deck.cards.map((card) => card.id)).toEqual(["card"]);
+	});
+
 	test("an unknown chat → 404", async () => {
 		const res = await postPlay("chat_does_not_exist", chat.activeBranchId, "card_1", {});
 		expect(res.status).toBe(404);

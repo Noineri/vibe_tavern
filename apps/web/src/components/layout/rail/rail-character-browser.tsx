@@ -48,6 +48,8 @@ import { formatRelativeTime, summarizeCharacterChats, summarizeChatsByCharacter,
 import type { CharacterTab } from "../app-shell-types.js";
 import { CharacterChatsPanel } from "./character-chats-panel.js";
 import type { BranchActionsController } from "./character-chats-branches.js";
+import { CharacterLibraryDialog } from "../../modals/character-library-dialog.js";
+import type { CharacterLibraryPanelProps } from "../character-library-panel.js";
 import { CharacterActivityBadge } from "../sections/character-activity-badge.js";
 
 /** The slice of a character the browser reads — a list entry or a tab both fit. */
@@ -80,6 +82,8 @@ export interface RailCharacterBrowserProps {
 	branches: readonly ChatBranch[];
 	activeBranchId: ChatBranchId | null;
 	filters: RailCharacterFilters;
+	/** Available only in the RP rail; Co-Author keeps its existing browser. */
+	libraryCharacters?: CharacterLibraryPanelProps["characters"];
 	/** The hamburger — closes the drawer. */
 	onClose: () => void;
 	onCreateCharacter: () => void;
@@ -108,25 +112,42 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 	// render, so the first painted frame is already the right screen).
 	const [screenCharacterId, setScreenCharacterId] = useState<string | null>(open ? activeCharacterId : null);
 	const [wasOpen, setWasOpen] = useState(open);
+	const [libraryOpen, setLibraryOpen] = useState(false);
 	if (open !== wasOpen) {
 		setWasOpen(open);
 		if (open) setScreenCharacterId(activeCharacterId);
+		else setLibraryOpen(false);
 	}
 
 	// A character that vanished (deleted from its own ⋮ menu) falls back to screen 1.
 	const screenCharacter = screenCharacterId ? props.characters.find((c) => c.id === screenCharacterId) ?? null : null;
 
-	if (screenCharacter) {
-		return <CharacterScreen key={screenCharacter.id} {...props} screenCharacter={screenCharacter} onBack={() => setScreenCharacterId(null)} />;
-	}
+	const openCharacter = (characterId: string) => {
+		useChatStore.getState().setSelectedCharacterId(characterId);
+		setScreenCharacterId(characterId);
+	};
+
 	return (
-		<CharactersScreen
-			{...props}
-			onOpenCharacter={(id) => {
-				useChatStore.getState().setSelectedCharacterId(id);
-				setScreenCharacterId(id);
-			}}
-		/>
+		<>
+			{screenCharacter ? (
+				<CharacterScreen key={screenCharacter.id} {...props} screenCharacter={screenCharacter} onBack={() => setScreenCharacterId(null)} />
+			) : (
+				<CharactersScreen {...props} onOpenCharacter={openCharacter} onOpenLibrary={() => setLibraryOpen(true)} />
+			)}
+			{props.libraryCharacters && (
+				<CharacterLibraryDialog
+					open={open && libraryOpen}
+					touch
+					characters={props.libraryCharacters}
+					chats={props.chats}
+					onClose={() => setLibraryOpen(false)}
+					onSelect={(character) => {
+						setLibraryOpen(false);
+						openCharacter(character.id);
+					}}
+				/>
+			)}
+		</>
 	);
 }
 
@@ -134,13 +155,14 @@ export function RailCharacterBrowser(props: RailCharacterBrowserProps) {
 
 interface CharactersScreenProps extends RailCharacterBrowserProps {
 	onOpenCharacter: (characterId: string) => void;
+	onOpenLibrary: () => void;
 }
 
 function CharactersScreen({
 	visibleCharacters, chats, selectedCharacterId, filters,
-	onClose, onCreateCharacter, onImportCharacter, onOpenCharacter,
+	onClose, onCreateCharacter, onImportCharacter, onOpenCharacter, libraryCharacters, onOpenLibrary,
 }: CharactersScreenProps) {
-	const { t } = useT();
+	const { t, locale } = useT();
 	const characterSortMode = useNavigationStore((s) => s.characterSortMode);
 	const setCharacterSortMode = useNavigationStore((s) => s.setCharacterSortMode);
 
@@ -150,20 +172,13 @@ function CharactersScreen({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col">
-			{/* Header — the drawer's 48px row: hamburger, title, «+» and import */}
-			<div className="flex h-[48px] shrink-0 items-center border-b border-border px-3">
-				{/* A real button (RAIL_DRAWER_BUTTONS): inside the drawer popup a
-				    clickable div is dead under a mouse — the swipe dismissal eats
-				    the click. Icon-only, so it carries the drawer-close name. */}
-				<button
-					type="button"
-					aria-label={t("close")}
-					className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3"
-					onClick={onClose}
-				>
+			{/* Header actions wrap together when large type needs another row. */}
+			<div className="flex min-h-[48px] shrink-0 flex-wrap items-center justify-between gap-y-1 border-b border-border px-3">
+				{/* A real button keeps drawer dismissal working under a mouse. */}
+				<button type="button" aria-label={t("close")} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-[6px] text-t3 transition-colors active:bg-s3" onClick={onClose}>
 					<Ic.menu />
 				</button>
-				<Drawer.Title className="ml-2 min-w-0 flex-1 whitespace-nowrap font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
+				<Drawer.Title className="ml-2 min-w-0 grow [overflow-wrap:anywhere] font-ui text-[calc(var(--ui-fs)+1px)] font-semibold tracking-tight text-t1">
 					{t("characters")}
 				</Drawer.Title>
 				<div className="flex shrink-0 gap-1.5">
@@ -174,9 +189,9 @@ function CharactersScreen({
 
 			{/* Search + sort + tag-filter row. No section header on mobile — just the
 			    controls, compact. Tags open a bottom sheet (the host's TagFilterSheet). */}
-			<div className="flex shrink-0 items-center gap-1.5 px-3 py-2">
+			<div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 px-3 py-2">
 				<SearchInput
-					className="min-w-0 flex-1"
+					className="min-w-0 grow basis-[min(100%,calc(8*var(--ui-fs)+44px))]"
 					value={filters.query}
 					onChange={(e) => filters.onQueryChange(e.target.value)}
 					placeholder={t("search_name_placeholder")}
@@ -201,6 +216,14 @@ function CharactersScreen({
 					)}
 				</div>
 			</div>
+
+			{libraryCharacters && (
+				<div className="flex shrink-0 flex-wrap px-3 pb-2">
+					<button type="button" onClick={onOpenLibrary} className="min-h-[44px] max-w-full cursor-pointer rounded-md border border-border bg-s2 px-3 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] text-t2 active:bg-s3">
+						{t("character_library")}
+					</button>
+				</div>
+			)}
 
 			<div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
 				{visibleCharacters.length === 0 && (
@@ -230,7 +253,7 @@ function CharactersScreen({
 							{/* Name = user data (ellipsizes); line 2 = authored copy (wraps, never cut). */}
 							<span className="flex min-w-0 flex-1 flex-col">
 								<span className="truncate font-ui text-[calc(var(--ui-fs)-1px)] text-t1">{c.name}</span>
-								<span className="font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t3">{summaryLine(t, summaries.get(c.id) ?? NO_CHATS)}</span>
+								<span className="font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t3">{summaryLine(t, summaries.get(c.id) ?? NO_CHATS, locale)}</span>
 							</span>
 							<span aria-hidden className="flex w-5 shrink-0 items-center justify-center text-t4">{Ic.caret("r")}</span>
 						</button>
@@ -242,10 +265,10 @@ function CharactersScreen({
 }
 
 /** «N chats · when», or «No chats» (no time) for a character without any. */
-function summaryLine(t: TFunc, summary: CharacterChatsSummary): string {
+function summaryLine(t: TFunc, summary: CharacterChatsSummary, locale: string): string {
 	if (summary.count === 0) return t("rail_no_chats");
 	const count = t("chat_count", { count: summary.count });
-	const when = formatRelativeTime(summary.newestUpdatedAt);
+	const when = formatRelativeTime(summary.newestUpdatedAt, locale);
 	return when ? `${count} · ${when}` : count;
 }
 
@@ -257,7 +280,7 @@ interface CharacterScreenProps extends RailCharacterBrowserProps {
 }
 
 function CharacterScreen({
-	screenCharacter, chats, activeChatId, branches, activeBranchId,
+	screenCharacter, open, chats, activeChatId, branches, activeBranchId,
 	mode, withBranches, emptyTitleKey, character, chat, setConfirmDestroy, openChatImport,
 	onBack, onOpenCharacterMenu, onSwitchChat, onCreateChat,
 }: CharacterScreenProps) {
@@ -295,6 +318,8 @@ function CharacterScreen({
 			    takes the remaining height and scrolls. */}
 			<div className="flex min-h-0 flex-1 flex-col pt-2">
 				<CharacterChatsPanel
+					open={open}
+					characterId={screenCharacter.id}
 					chats={sectionChats}
 					activeChatId={activeChatId}
 					branches={branches}

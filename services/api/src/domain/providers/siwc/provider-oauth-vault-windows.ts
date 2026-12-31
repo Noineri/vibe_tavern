@@ -25,8 +25,8 @@ try {
   if ($drive.DriveType -notin @('Fixed', 'Removable') -or $drive.DriveFormat -notin @('NTFS', 'ReFS')) { throw 'Cannot prove local ACL support' }
   $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
   for ($dir = [IO.Path]::GetDirectoryName($root); $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
-    $parent = Get-Item -LiteralPath $dir -Force
-    if (-not $parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected parent' }
+    $attributes = [IO.File]::GetAttributes($dir)
+    if (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected parent' }
   }
 
   if (-not [IO.Directory]::Exists($root)) {
@@ -37,9 +37,9 @@ try {
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inheritance, 'None', 'Allow'))
     [void][IO.Directory]::CreateDirectory($root, $security)
   }
-  $directory = Get-Item -LiteralPath $root -Force
-  if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault directory' }
-  Assert-OwnerOnly ($directory.GetAccessControl())
+  $attributes = [IO.File]::GetAttributes($root)
+  if (-not ($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault directory' }
+  Assert-OwnerOnly ([IO.Directory]::GetAccessControl($root))
 
   if ($op -eq 'stage') {
     $security = [Security.AccessControl.FileSecurity]::new()
@@ -54,8 +54,8 @@ try {
       $stream.Flush($true)
     } finally { $stream.Dispose() }
   } else {
-    try { $item = Get-Item -LiteralPath $path -Force } catch [System.Management.Automation.ItemNotFoundException] { exit 2 }
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault file' }
+    try { $attributes = [IO.File]::GetAttributes($path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { exit 2 }
+    if (($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Redirected vault file' }
     $share = [IO.FileShare]::Read -bor [IO.FileShare]::Delete
     try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', $share) } catch [IO.FileNotFoundException] { exit 2 }
     try {

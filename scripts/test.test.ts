@@ -587,6 +587,8 @@ describe("test suite orchestration", () => {
 			const text = output.join("\n");
 			expect(exitCode).toBe(1);
 			expect(text).toContain("FAIL  probe");
+			expect(text).toContain("JUnit blocking failures (1):");
+			expect(text).toContain("unlisted probe");
 			expect(text).toContain("Suites: 0 passed, 1 failed");
 			expect(text).not.toContain("Quarantined failures");
 			} finally {

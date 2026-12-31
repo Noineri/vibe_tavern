@@ -20,12 +20,14 @@ Native JSON chat requests reserve that same slot, so the first non-streaming reg
 `ChatRuntime.withGenerationScope` pins every lazy iterator pull to that branch and isolates pending traces with AsyncLocalStorage; changing the visible branch cannot retarget a producer.
 GET replay uses a run-local `after` cursor (default zero); the log survives completion until the key's next start, or process restart.
 There is no persisted run log and no automatic restart/re-execution of an interrupted ordinary turn; committed history/reviews remain available.
-App-level `GET /api/agent-runs` discovers active runs and `GET /api/agent-runs/events` publishes `agent.run` lifecycle notifications through the existing EventBus.
+App-level `GET /api/agent-runs` discovers active runs, while `domain/events/notification-stream-feature.ts` (wired via `server/notification-features-wiring.ts`) consolidates `provider.quota.*`, `agent.run`, `model.oracle`, and watched `chat.notification` events onto one versioned (`v: 1`) SSE stream (`GET /api/events`) with connection-scoped watch replacement (`PUT /api/events/watches`).
+Legacy per-producer SSE endpoints remain mounted for already-open clients during this release with recovery-safe subscription ordering and legacy payload compatibility.
 Owners distinguish agent-thread script/chat-branch identities from chat-generation `{ kind: "chat", chatId, mode }` identities; Co-Author is not a copilot host.
 
 Manual ranged summaries reuse the registry implementation in an independent `ChatSummaryService` registry keyed `summary:<chatId>` so they do not block replies.
-Their POST waits for the original JSON result while execution survives a closed connection; GET status and POST Stop recover the modal's controls.
-Manual `summary.started/generated/failed/cancelled` notifications use the existing per-chat events channel; cancellation is quiet, and automatic summaries retain their own locks/lifecycle.
+A single `ChatSummaryService` instance is shared with `createChatSummaryFeature` so manual and automatic summaries share one in-memory `activeAttempts` view, monotonic `seq` watermark, and `hasInFlightWork()` busy answer.
+Their POST waits for the original JSON result (returning `attemptId`) while execution survives a closed connection; GET status (with optional `attemptId`) and POST Stop recover the modal's controls.
+Manual and automatic `summary.started/generated/failed/cancelled` notifications ride the unified notification channel when the chat is watched (and the legacy per-chat channel with routing/attempt fields stripped); cancellation is quiet, and automatic summaries retain their own locks/lifecycle.
 
 ### Durable reviews and generate-more jobs
 

@@ -1,8 +1,7 @@
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { isRecord, type AgentThreadOwner } from "@vibe-tavern/domain";
-import { getGatewayBaseUrl } from "../api/client.js";
-import { appendTokenQuery } from "../lib/mobile-token.js";
+import { notificationStreamClient } from "../lib/notification-stream-client.js";
 import { getAgentHost } from "../lib/agent-host-registry.js";
 import { isAgentThreadVisible } from "../lib/agent-run-visibility.js";
 import { useT } from "../i18n/context.js";
@@ -80,12 +79,8 @@ export function useAgentRunEvents(): void {
         });
       } catch (error) { if (mounted) console.warn("[chat-run] completion queue check failed", error); }
     };
-    const source = new EventSource(appendTokenQuery(`${getGatewayBaseUrl()}/api/agent-runs/events`));
-    const onRun = (message: MessageEvent) => {
+    const onRun = (event: { threadId: string; owner: unknown; kind: string; title: string; state: string }) => {
       if (!mounted) return;
-      let event: unknown;
-      try { event = JSON.parse(message.data); } catch { return; }
-      if (!isRecord(event) || typeof event.threadId !== "string" || event.threadId.length === 0 || typeof event.kind !== "string" || typeof event.title !== "string") return;
       const nativeChatId = nativeRunChatId(event);
       if (nativeChatId && ["started", "finished", "failed", "stopped", "asking"].includes(String(event.state))) {
         const running = event.state === "started";
@@ -167,16 +162,16 @@ export function useAgentRunEvents(): void {
       if (state.mode !== previous.mode) acknowledgeVisible();
     });
     acknowledgeVisible();
-    source.addEventListener("agent.run", onRun as EventListener);
-    source.addEventListener("ready", onReady);
+    const unsubscribeStream = notificationStreamClient.subscribe({
+      onReady: () => { void onReady(); },
+      onAgentRun: onRun,
+    });
     return () => {
       mounted = false;
       offChat(); offSnapshot(); offNavigation();
       discovery?.abort();
       useChatRunActivityStore.getState().replaceRunning({});
-      source.removeEventListener("agent.run", onRun as EventListener);
-      source.removeEventListener("ready", onReady);
-      source.close();
+      unsubscribeStream();
     };
   }, []);
 }

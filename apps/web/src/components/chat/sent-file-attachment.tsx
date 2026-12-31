@@ -13,6 +13,7 @@ import { AttachmentTextViewer } from "./attachment-text-viewer.js";
 import { FileAttachmentChip } from "./file-attachment-chip.js";
 
 export interface SentFileAttachmentActions {
+  loadText?(signal: AbortSignal): Promise<string>;
   summarize(signal: AbortSignal): Promise<Attachment>;
   clearSummary(): Promise<Attachment>;
   setIncluded(included: boolean): Promise<void>;
@@ -31,6 +32,7 @@ export function SentFileAttachment({ attachment, actions, onUpdated, onRemoved }
   const isMobile = useIsMobile();
   const [menuOpen, setMenuOpen] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
+  const [viewedFileText, setViewedFileText] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
@@ -41,7 +43,7 @@ export function SentFileAttachment({ attachment, actions, onUpdated, onRemoved }
 
   const summarized = Boolean(attachment.description?.trim());
   const excluded = attachment.includeInPrompt === false;
-  async function run(work: (signal: AbortSignal) => Promise<void>, summary = false, deletion = false) {
+  async function run(work: (signal: AbortSignal) => Promise<void>, summary = false, deletion = false, fallbackError?: string) {
     if (active.current) return;
     const controller = new AbortController();
     active.current = controller;
@@ -51,7 +53,9 @@ export function SentFileAttachment({ attachment, actions, onUpdated, onRemoved }
     try {
       await work(controller.signal);
     } catch (error) {
-      if (!controller.signal.aborted) toast.error(deletion ? t("attachment_delete_failed") : error instanceof Error ? error.message : String(error));
+      if (!controller.signal.aborted) {
+        toast.error(deletion ? t("attachment_delete_failed") : fallbackError ?? (error instanceof Error ? error.message : String(error)));
+      }
     } finally {
       // Cancel frees the chip immediately; a late completion must not unlock
       // or paint over a subsequent action started on the same chip.
@@ -69,6 +73,16 @@ export function SentFileAttachment({ attachment, actions, onUpdated, onRemoved }
     setSummarizing(false);
   }
   const items: ActionSheetItem[] = [
+    ...(actions.loadText
+      ? [{
+        icon: <Icons.FileText />,
+        label: t("attachment_view_file"),
+        action: () => void run(async (signal) => {
+          const text = await actions.loadText!(signal);
+          if (!signal.aborted) setViewedFileText(text);
+        }, false, false, t("attachment_load_failed")),
+      }]
+      : []),
     summarized
       ? { icon: <Icons.Undo />, label: t("attachment_restore_full_text"), action: () => void run(async () => { onUpdated(await actions.clearSummary()); }) }
       : { icon: <Icons.Sparkles />, label: t("attachment_summarize"), action: () => void run(async (signal) => {
@@ -121,6 +135,7 @@ export function SentFileAttachment({ attachment, actions, onUpdated, onRemoved }
       )} />
       {isMobile && <ActionSheet open={menuOpen} onClose={() => setMenuOpen(false)} title={attachment.name} items={items.map((item) => ({ ...item, disabled: busy }))} />}
       <AttachmentTextViewer open={summaryOpen} onClose={() => setSummaryOpen(false)} name={attachment.name} text={attachment.description} />
+      <AttachmentTextViewer open={viewedFileText !== null} onClose={() => setViewedFileText(null)} name={attachment.name} text={viewedFileText} />
       {confirmDeleteOpen && <DestructiveConfirmModal title={t("attachment_delete_title")} body={t("attachment_delete_msg")} confirmLabel={t("delete")} onCancel={() => setConfirmDeleteOpen(false)} onConfirm={() => {
         setConfirmDeleteOpen(false);
         void run(async () => {

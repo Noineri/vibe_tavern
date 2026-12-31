@@ -52,16 +52,57 @@ describe("chat-events feature (SSE) — SPC-7a", () => {
       kind: "summary.generated",
       summaryId: "s-100",
       label: "T1–T10",
+      source: "auto",
+      attemptId: "att-legacy",
+      seq: 7,
     });
     const chunk = await decode();
-    // event type line + payload; chatId is intentionally omitted from `data`
-    // (the subscriber already knows its own chat).
+    // event type line + payload; chatId, attemptId, seq, and source:"auto" are
+    // intentionally omitted on the legacy per-chat route.
     expect(chunk).toContain("summary.generated");
     expect(chunk).toContain("s-100");
     expect(chunk).toContain("T1–T10");
     expect(chunk).not.toContain("chatId");
+    expect(chunk).not.toContain("attemptId");
+    expect(chunk).not.toContain("seq");
+    expect(chunk).not.toContain("auto");
+
+    events.emit("chat.notification", {
+      chatId: "chat-1",
+      kind: "summary.started",
+      source: "manual",
+      attemptId: "att-manual",
+      seq: 8,
+    });
+    const manualChunk = await decode();
+    expect(manualChunk).toContain("summary.started");
+    expect(manualChunk).toContain('"source":"manual"');
+    expect(manualChunk).not.toContain("attemptId");
+    expect(manualChunk).not.toContain("seq");
 
     await cleanup();
+  });
+
+  test("subscribing before ready preserves an event emitted during the handshake", async () => {
+    const events = new EventBus();
+    const features = new FeatureRegistry();
+    features.register(createChatEventsFeature());
+    const app = await createApp({
+      runtime: {} as RuntimeApi,
+      configureFeatures: (router) => features.activateAll({ events, router }),
+    });
+    const response = await app.request("/api/chats/chat-1/events");
+    expect(events.listenerCount("chat.notification")).toBe(1);
+    events.emit("chat.notification", { chatId: "chat-1", kind: "summary.started", source: "manual", attemptId: "a-1", seq: 1 });
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("summary.started")) {
+      text += decoder.decode((await reader.read()).value, { stream: true });
+    }
+    expect(text.indexOf("event: ready")).toBeLessThan(text.indexOf("event: summary.started"));
+    await reader.cancel().catch(() => {});
+    features.deactivateAll();
   });
 
   test("does not forward notifications targeted at a different chat", async () => {

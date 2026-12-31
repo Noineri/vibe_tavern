@@ -74,6 +74,7 @@ const CHARACTER_STUB = {
   handleExportCharacter: exportCharacterSpy,
   handleDuplicateCharacter: duplicateCharacterSpy,
   handleDeleteCharacter: deleteCharacterSpy,
+  handleExportChat: NOOP_ASYNC,
   handleExportChatJsonl: NOOP_ASYNC,
   handleRemoveChat: NOOP_ASYNC,
   handleRenameChat: renameChatSpy,
@@ -571,6 +572,8 @@ describe("CoauthorRail drawer — the actions reachable before the drill-in", ()
     fireEvent.click(chatMenuButton(view, "Second Pass"));
     for (const label of ["sidebar_rename", "delete"]) expect(view.getByText(label)).toBeTruthy();
     expect(view.queryByText("sidebar_export_jsonl")).toBeNull();
+    expect(view.queryByText("sidebar_export_txt")).toBeNull();
+    expect(view.queryByText("sidebar_export_md")).toBeNull();
   });
 
   it("the chat menu's delete asks for confirmation", () => {
@@ -745,16 +748,19 @@ describe("CoauthorRail drawer — drilling in and out", () => {
 // ── The Co-Author mode bucket and the chat-list source ───────────────────
 
 describe("CoauthorRail drawer — the Co-Author mode bucket", () => {
+  // The shared chat panel formats the relative time in the interface's locale
+  // (the seam's "en"); the expected string names the same locale instead of
+  // the machine's default, which is not English everywhere.
   it("a character with both an RP and a Co-Author chat shows «1» on screen 1 and only the Co-Author chat on screen 2", () => {
     const view = openRailOnList();
-    expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(chatRows().find((c) => c.id === CHAT_B1)!.updatedAt)}`);
+    expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(chatRows().find((c) => c.id === CHAT_B1)!.updatedAt, "en")}`);
     fireEvent.click(characterRow(view, "Bram"));
     expect(chatRowTitles(view)).toEqual(["Station Notes"]);
   });
 
   it("counts every Co-Author chat of a character; a character with only an RP chat says it has none", () => {
     const view = openRailOnList();
-    expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(chatRows().find((c) => c.id === CHAT_A1)!.updatedAt)}`);
+    expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(chatRows().find((c) => c.id === CHAT_A1)!.updatedAt, "en")}`);
     expect(rowSummary(view, "Cora")).toBe("rail_no_chats");
   });
 

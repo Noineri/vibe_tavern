@@ -145,6 +145,7 @@ export interface BootstrapRuntimeApi {
 // ─── Chat ────────────────────────────────────────────────────────────
 
 export interface ChatRuntimeApi extends ChatMessageRuntimeApi, ChatSummaryRuntimeApi, CoauthorModuleRuntimeApi {
+	getSidebarChatPreviews: (body: import("@vibe-tavern/api-contracts").SidebarChatPreviewRequest) => Promise<import("@vibe-tavern/api-contracts").SidebarChatPreviewResponse>;
 	getChatSnapshot: (chatId: string) => Promise<ChatSwitchResponse>;
 	createChatForCharacter: (characterId: string, mode?: ChatMode) => Promise<ChatCreateResponse>;
 	/** Co-Author chats for a character (mode='coauthor'), for the Co-Author
@@ -175,7 +176,7 @@ export interface ChatRuntimeApi extends ChatMessageRuntimeApi, ChatSummaryRuntim
 	renameBranch: (chatId: string, branchId: string, label: string) => Promise<BranchMetaResponse>;
 
 	// Export
-	exportChatJsonl: (chatId: string) => Promise<string>;
+	exportChat: (chatId: string, format: import("@vibe-tavern/domain").ChatExportFormat) => Promise<import("@vibe-tavern/domain").ChatExportOutput>;
 	exportPromptTrace: (traceId: string) => Promise<PromptTraceRecordDto>;
 
 	// Prompt traces (lazy-loaded history)

@@ -21,7 +21,7 @@
 import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { Hono } from "hono";
 import { createDb, type AppDb } from "@vibe-tavern/db";
@@ -243,6 +243,42 @@ describe("the same-PC journey — a verified target is published, the source sta
 		const result = publishedOf(await runCopyOperation(inputFor(world)));
 		expect(await Bun.file(join(world.target, "assets", "portrait.png")).exists()).toBe(true);
 		expect(result.pendingChoice).toEqual({ staged: true });
+	});
+
+	// The aliased-machine class (PR72_WINDOWS_PATHS): the preview ran on the
+	// on-disk spelling while the inspection inputs re-run a CASE-ALIASED
+	// spelling of the same folder — one folder, two spellings, exactly what
+	// an 8.3 short name, a SUBST drive or a case alias hands the wiring. The
+	// guard compares IDENTITY (both sides' real paths, case-folded per the
+	// platform), so the operation runs and completes; the spelled comparison
+	// threw target_inspection_mismatch here and refused every operation on
+	// such a machine. On a case-sensitive host the aliased spelling IS a
+	// different (missing) folder, and the guard must keep its teeth there.
+	it("compares a case-aliased target by filesystem identity", async () => {
+		const world = await freshWorld({ targetExists: true });
+		await confirmSourceRecord(world);
+		const destination = dirname(world.target);
+		const aliasedSpelling = join(
+			join(dirname(destination), basename(destination).toUpperCase()),
+			basename(world.target).toUpperCase(),
+		);
+		const input = inputFor(world, { inspection: { ...world.inspection, target: aliasedSpelling } });
+		if (process.platform !== "win32") {
+			await expect(runCopyOperation(input)).rejects.toMatchObject({ details: { reason: "target_inspection_mismatch" } });
+			return;
+		}
+		const result = publishedOf(await runCopyOperation(input));
+		expect(result.status).toBe("published");
+		expect(result.target).toBe(world.preview.target.real);
+		expect(result.pendingChoice).toEqual({ staged: true });
+	});
+
+	it("rejects distinct target and inspection locations", async () => {
+		const world = await freshWorld({ targetExists: true });
+		await expect(runCopyOperation(inputFor(world, {
+			inspection: { ...world.inspection, target: join(world.root, "other") },
+		}))).rejects.toMatchObject({ details: { reason: "target_inspection_mismatch" } });
+		expect(getActiveCopyOperation()).toBeNull();
 	});
 
 	it("stages over a MISSING record by anchoring it to the booted root first (DS-8, the owner's agreement of 2026-12-25) — removing the override later opens the same library", async () => {
@@ -536,6 +572,23 @@ describe("the reservation — a second operation never lands on the same target"
 		expect(refused.reason).toBe("target_changed_after_preview");
 		// Nothing was touched: the directory stands exactly as planted.
 		expect((await readdir(world.target)).length).toBe(0);
+	});
+
+	it("refuses a previewed directory replaced by a file without touching it", async () => {
+		const world = await freshWorld({ targetExists: true });
+		await rm(world.target, { recursive: true });
+		await writeFile(world.target, "foreign file");
+		const refused = refusedOf(await runCopyOperation(inputFor(world)));
+		expect(refused.reason).toBe("target_changed_after_preview");
+		expect(await Bun.file(world.target).text()).toBe("foreign file");
+	});
+
+	it("keeps the typed recheck refusal when the same target disappears", async () => {
+		const world = await freshWorld({ targetExists: true });
+		await rm(world.target, { recursive: true });
+		const refused = refusedOf(await runCopyOperation(inputFor(world)));
+		expect(refused.reason).toBe("target_changed_after_preview");
+		expect(await Bun.file(join(world.target, "vibe-tavern.db")).exists()).toBe(false);
 	});
 
 	it("refuses an OCCUPIED target with target_occupied at once — before any byte is staged (DS-7b)", async () => {

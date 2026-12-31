@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { cn } from "../../../lib/cn.js";
 import { useChatMeta, useMacroContext } from "../../../stores/chat-selectors.js";
 import { useActiveGeneration } from "../../../stores/index.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
@@ -95,7 +96,14 @@ export function PendingUserMessage() {
         onResend: () => {},
       }}
     >
-      <div className={isMobile ? "my-0.5 rounded-md bg-user-bg" : "my-0.5 rounded-md bg-user-bg px-4 py-[13px]"} style={isMobile ? { padding: '10px 12px' } : undefined}>
+      <div
+        className={cn(
+          "my-0.5 rounded-md bg-user-bg user-message-fill",
+          isCoauthorMode ? "coauthor-user-message-fill" : "rp-user-message-fill",
+          !isMobile && "px-4 py-[13px]",
+        )}
+        style={isMobile ? { padding: '10px 12px' } : undefined}
+      >
         <div translate="yes" className="font-body text-[length:var(--mfs)] leading-[1.65] text-msg-t1 opacity-88 [&_em]:italic [&_em]:text-msg-t2">
           <Markdown text={displayContent} />
         </div>

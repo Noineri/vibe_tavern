@@ -9,6 +9,7 @@ import { useAgentMention } from "./use-agent-mention.js";
 import { AgentContextPills } from "./AgentContextPills.js";
 import { AgentModelPills, AgentModelCaption } from "./AgentModelPills.js";
 import { AttachmentPreview } from "../../chat/AttachmentPreview.js";
+import { FileAttachmentPresentation } from "../../chat/file-attachment-chip.js";
 import { AttachmentOverflowWarning } from "../../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../../chat/attachment-vision-warning.js";
 import { useAgentComposerAttachments } from "./use-agent-composer-attachments.js";
@@ -39,6 +40,8 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
     pinnedContext,
     onPinContext,
     onUnpinContext,
+    pendingCharacterAttachments = [],
+    onRemovePendingCharacter,
     topSlot,
     answeringAsk = false,
     contextMetrics = null,
@@ -105,6 +108,14 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
         {attachments.length > 0 && (
           <AttachmentPreview attachments={attachments} onRemove={attachment.remove} className="!w-auto !p-0 !gap-1.5 flex-wrap" />
         )}
+        {pendingCharacterAttachments.map((item) => (
+          <FileAttachmentPresentation
+            key={item.key}
+            name={item.fileName}
+            status={t("character_attachment_pending")}
+            onRemove={onRemovePendingCharacter ? () => onRemovePendingCharacter(item.key) : undefined}
+          />
+        ))}
       </AgentComposerAttachedRow>
       <div ref={cardRef} className={cn("flex flex-col gap-1.5 rounded-xl border bg-s2 p-1.5 transition-colors duration-150", answeringAsk ? "border-accent" : "border-transparent")}>
         {/* DR-8 (mockup §11): the own-model caption line — above the pills

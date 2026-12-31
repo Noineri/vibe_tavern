@@ -19,6 +19,7 @@ import { readdir, stat } from "node:fs/promises";
 export type TargetOccupancy =
 	| { readonly kind: "absent" }
 	| { readonly kind: "empty" }
+	| { readonly kind: "not_directory" }
 	| { readonly kind: "occupied"; readonly entryCount: number };
 
 /** Read the target's occupancy — the same stat-then-readdir the
@@ -34,8 +35,15 @@ export async function readTargetOccupancy(target: string): Promise<TargetOccupan
 		},
 	);
 	if (!exists) return { kind: "absent" };
-	const entries = await readdir(target);
-	return entries.length === 0 ? { kind: "empty" } : { kind: "occupied", entryCount: entries.length };
+	try {
+		const entries = await readdir(target);
+		return entries.length === 0 ? { kind: "empty" } : { kind: "occupied", entryCount: entries.length };
+	} catch (error) {
+		// The previewed directory may have been replaced by a file, even
+		// between stat and readdir. Other errors remain the caller's facts.
+		if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return { kind: "not_directory" };
+		throw error;
+	}
 }
 
 /** The occupied refusal's detail — the publication's own sentence, ONE
@@ -44,6 +52,9 @@ export async function readTargetOccupancy(target: string): Promise<TargetOccupan
 export function targetOccupiedDetail(entryCount: number): string {
 	return `the target holds ${entryCount} entr${entryCount === 1 ? "y" : "ies"} that are not this operation's — never replaced`;
 }
+
+/** A non-directory target is foreign content, never replaced. */
+export const TARGET_NOT_DIRECTORY_DETAIL = "the target is no longer a directory — choose a folder and preview it again";
 
 /** The publication rename's window refusal — the race's answer (the
  *  rename's own EEXIST/ENOTEMPTY family), the same refusal's other arm. */

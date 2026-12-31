@@ -4,53 +4,37 @@ import type { SidechatProposalMessageCompanion } from "../../api/agent-thread-pr
 import type { AppMode } from "../../components/layout/app-shell-types.js";
 import { createMessageVariant, setVariantTtsAnnotation, updateChatDynamicPrompt, type CreateMessageVariantInput, type WireAttachment } from "../../api/chat-api.js";
 import type { DiceSendCommitIntent, ExperienceSendCommitIntent, StoryCardSendCommitIntent } from "../../api/types.js";
-import { activateBranch, createChat, deleteBranch, renameBranch, deleteChat, clearChat, deleteChatMessage, deleteMessageVariant, editChatMessage, fetchChat, forkBranch, generateReply, generateChatSummary, listChatSummaries, reorderChatSummaries, createChatSummary, updateChatSummary, deleteChatSummary, updateMemorySettings, updateInsightsConfig, generateObjectiveTasks, checkObjectiveCompletion, addObjectiveTask, updateObjectiveTask, reorderObjectiveTasks, deleteObjectiveTask, setObjectiveDescription, setObjectiveMode, updateObjectiveLongTermGoal, addObjectiveShortTermGoal, updateObjectiveShortTermGoal, deleteObjectiveShortTermGoal, selectObjectiveShortTermGoal, updateObjectiveConfig, previewScene, generateScene, editScene, deleteScene, cancelScene, getSceneStatus, startSceneBackfill, getSceneBackfillStatus, cancelSceneBackfill, retrySceneBackfill, saveChatSummary, summarizeChat, regenerateChatMessage, continueChatMessage, continueChatMessageStream, renameChat, setGreetingIndex, setCoauthorContextLinks, setCoauthorModule, selectMessageVariant, sendChatMessage, setChatPersona } from "../../api/chat-api.js";
+import { activateBranch, createChat, deleteBranch, renameBranch, deleteChat, clearChat, deleteChatMessage, deleteMessageVariant, editChatMessage, fetchChat, forkBranch, generateReply, updateInsightsConfig, generateObjectiveTasks, checkObjectiveCompletion, addObjectiveTask, updateObjectiveTask, reorderObjectiveTasks, deleteObjectiveTask, setObjectiveDescription, setObjectiveMode, updateObjectiveLongTermGoal, addObjectiveShortTermGoal, updateObjectiveShortTermGoal, deleteObjectiveShortTermGoal, selectObjectiveShortTermGoal, updateObjectiveConfig, previewScene, generateScene, editScene, deleteScene, cancelScene, getSceneStatus, startSceneBackfill, getSceneBackfillStatus, cancelSceneBackfill, retrySceneBackfill, regenerateChatMessage, continueChatMessage, continueChatMessageStream, renameChat, setGreetingIndex, setCoauthorContextLinks, setCoauthorModule, selectMessageVariant, sendChatMessage, setChatPersona } from "../../api/chat-api.js";
 import { listCoauthorModules, createCoauthorModule, updateCoauthorModule, deleteCoauthorModule } from "../../api/coauthor-module-api.js";
 import { countTokens } from "../../utils/tokenizer.js";
 import type { AppSnapshot } from "../../api/types.js";
 import { forkBranchSidechat } from "../../api/agent-chat-api.js";
-import type { AutoSummaryConfig, ChatSummaryRecord, InsightsConfigPatch, ScenePreviewResponse, SceneTargetResponse, SceneStatusResponse, SceneBackfillMode, SceneBackfillStatusResponse } from "../../api/types.js";
+import type { InsightsConfigPatch, ScenePreviewResponse, SceneTargetResponse, SceneStatusResponse, SceneBackfillMode, SceneBackfillStatusResponse } from "../../api/types.js";
 import { useSnapshotStore } from "../snapshot-store.js";
-import { useMessageAiEditorStore } from "../message-ai-editor-store.js";
 import { invalidateActiveContextPreview } from "../context-preview-store.js";
+import { useMessageAiEditorStore } from "../message-ai-editor-store.js";
 import { useSceneGenerationStore } from "../scene-generation-store.js";
 import { useChatStore } from "../chat-store.js";
 import { useNavigationStore } from "../navigation-store.js";
-import { useChatNotifications } from "../chat-notifications-store.js";
+import { registerSummaryReviewOpener } from "../../lib/chat-summary-settlement.js";
 import { extractPersistedCoauthorActivities, useCoauthorTurnStore } from "../coauthor-turn-store.js";
 import { fetchBootstrapAction } from "./bootstrap-actions.js";
 import { refreshStoryDeckIfLoaded } from "../../hooks/use-story-deck.js";
 import { toast } from "sonner";
 import { startInsightsCompletionRefreshFromSnapshot } from "./insights-completion-actions.js";
+import { syncChatSnapshotIfActive, syncSelectedCharacterFromSnapshot, syncSnapshot } from "./chat-snapshot-sync.js";
 
-// Single canonical backend snapshot cache.
-function syncSnapshot(snapshot: AppSnapshot) {
-  useSnapshotStore.getState().ingestSnapshot(snapshot);
-  // Drop the cached live preview for the now-active (chatId, branchId) so the
-  // lazy hydration refetches after a prompt-affecting mutation (message/variant/
-  // summary/objective/memory/persona-switch edits). This is the action-boundary
-  // seam, not the canonical store — `ingestSnapshot` itself never guesses
-  // derived-query semantics. On branch fork/activate the active branch changed,
-  // so this drops the new branch's (likely absent) entry — a harmless no-op; on
-  // re-visiting a trace-less branch it may trigger one redundant background
-  // refetch, accepted as a minor correct inefficiency.
-  invalidateActiveContextPreview();
-}
-
-function syncSelectedCharacterFromSnapshot(snapshot: AppSnapshot): void {
-  const characterId = snapshot.character?.id ?? snapshot.activeChat?.characterId ?? null;
-  if (characterId) {
-    useChatStore.getState().setSelectedCharacterId(characterId);
-  }
-}
-
-/** A background completion must not navigate: returning to its chat refetches it. */
-function syncChatSnapshotIfActive(chatId: ChatId, snapshot: AppSnapshot): void {
-  // Read after the request settles, since the user may switch while it is in flight.
-  if (useChatStore.getState().activeChatId !== chatId) return;
-  syncSnapshot(snapshot);
-  syncSelectedCharacterFromSnapshot(snapshot);
-}
+export {
+  summarizeChatAction,
+  saveChatSummaryAction,
+  listChatSummariesAction,
+  reorderChatSummariesAction,
+  createChatSummaryAction,
+  updateChatSummaryAction,
+  deleteChatSummaryAction,
+  generateChatSummaryAction,
+  updateMemorySettingsAction,
+} from "./chat-summary-actions.js";
 
 /** Hydrate proposals that non-streaming responses expose only after commit. */
 function syncCommittedCoauthorTurn(chatId: ChatId): void {
@@ -141,9 +125,10 @@ export async function renameChatAction(chatId: ChatId, title: string): Promise<v
   // titles from the chats list (Sidebar.tsx / Rail.tsx), so syncing chats alone
   // updates every visible title immediately. A silent bootstrap refresh is
   // kept as a fire-and-forget guard for fields the chats list doesn't carry —
-  // notably activeChat.title, which handleExportChatJsonl reads for the export
-  // filename. Dropping the bootstrap would leave that one read stale until the
-  // next chat switch; keeping it preserves store consistency at no UX cost.
+  // notably activeChat.title. Dropping the bootstrap would leave that read
+  // stale until the next chat switch; keeping it preserves store consistency
+  // at no UX cost. (Chat export filenames now come from the exported chat's
+  // server Content-Disposition header.)
   syncSnapshot(snapshot);
   void fetchBootstrapAction({ silent: true });
 }
@@ -331,6 +316,7 @@ export function ingestMessageCompanionAction(companion: SidechatProposalMessageC
       ? parseStoredAttachments(selected.attachmentsJson)
       : existing.messageLevelAttachments ?? existing.attachments,
   });
+  snapshot.invalidateChatPreview(companion.chatId);
   // A prompt-affecting mutation happened (message text or variant set) — the
   // same action-boundary duty every mutating action here carries.
   invalidateActiveContextPreview();
@@ -432,7 +418,9 @@ export async function selectVariantAction(chatId: ChatId, messageId: string, var
   const run = previous
     .catch(() => undefined)
     .then(() => selectMessageVariant(chatId, messageId, variantIndex))
-    .then(() => undefined)
+    .then(() => {
+      useSnapshotStore.getState().invalidateChatPreview(chatId);
+    })
     .catch((err: unknown) => {
       toast.error(err instanceof Error ? err.message : "Failed to save the selected variant");
     });
@@ -531,61 +519,7 @@ export async function generateReplyAction(chatId: ChatId, signal?: AbortSignal):
   startInsightsCompletionRefreshFromSnapshot(chatId, snapshot);
 }
 
-export async function summarizeChatAction(chatId: ChatId, input: Parameters<typeof summarizeChat>[1]): Promise<{ summary: string }> {
-  const result = await summarizeChat(chatId, input);
-  syncSnapshot(result.snapshot);
-  return { summary: result.summary };
-}
-
-export async function saveChatSummaryAction(chatId: ChatId, summary: string): Promise<{ summary: string }> {
-  const result = await saveChatSummary(chatId, summary);
-  syncSnapshot(result.snapshot);
-  return { summary: result.summary };
-}
-
-export async function listChatSummariesAction(chatId: ChatId): Promise<ChatSummaryRecord[]> {
-  return listChatSummaries(chatId);
-}
-
-// SUM-3b: manual reorder — returns the fresh (server-ordered) list.
-export async function reorderChatSummariesAction(chatId: ChatId, orderedIds: string[]): Promise<ChatSummaryRecord[]> {
-  return reorderChatSummaries(chatId, orderedIds);
-}
-
-export async function createChatSummaryAction(chatId: ChatId, input: Parameters<typeof createChatSummary>[1]): Promise<ChatSummaryRecord> {
-  const result = await createChatSummary(chatId, input);
-  syncSnapshot(result.snapshot);
-  return result.summary;
-}
-
-export async function updateChatSummaryAction(chatId: ChatId, summaryId: string, input: Parameters<typeof updateChatSummary>[2]): Promise<ChatSummaryRecord> {
-  const result = await updateChatSummary(chatId, summaryId, input);
-  syncSnapshot(result.snapshot);
-  return result.summary;
-}
-
-export async function deleteChatSummaryAction(chatId: ChatId, summaryId: string): Promise<void> {
-  const result = await deleteChatSummary(chatId, summaryId);
-  syncSnapshot(result.snapshot);
-}
-
-export async function generateChatSummaryAction(chatId: ChatId, input: Parameters<typeof generateChatSummary>[1], signal?: AbortSignal): Promise<ChatSummaryRecord> {
-  const release = useChatNotifications.getState().retain(chatId);
-  let completedSummaryId: string | undefined;
-  try {
-    const result = await generateChatSummary(chatId, input, { signal });
-    completedSummaryId = result.chatSummary.id;
-    syncChatSnapshotIfActive(chatId, result.snapshot);
-    return result.chatSummary;
-  } finally {
-    release(completedSummaryId);
-  }
-}
-
-export async function updateMemorySettingsAction(chatId: ChatId, input: { messageHistoryLimit?: number; autoSummaryConfig?: Partial<AutoSummaryConfig> }): Promise<void> {
-  const snapshot = await updateMemorySettings(chatId, input);
-  syncSnapshot(snapshot);
-}
+registerSummaryReviewOpener(switchChatAction);
 
 export async function updateInsightsConfigAction(chatId: ChatId, input: { insightsConfig?: InsightsConfigPatch }): Promise<void> {
   const snapshot = await updateInsightsConfig(chatId, input);

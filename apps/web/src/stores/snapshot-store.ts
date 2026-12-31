@@ -22,6 +22,8 @@ export interface MacroContext {
 interface SnapshotState {
   /** All known chats keyed by id. Immer preserves refs on identical data. */
   chatsById: Record<string, ChatListItem>;
+  /** Committed changes affecting sidebar excerpts, keyed by chat. */
+  previewRevisions: Record<string, number>;
   /** Ordered chat IDs (most recently updated first). */
   chatIds: string[];
 
@@ -78,6 +80,7 @@ interface SnapshotActions {
    * unchanged entry costs no Immer proxy walk (LC-3 / D3).
    */
   ingestSnapshot(snapshot: AppSnapshot): void;
+  invalidateChatPreview(chatId: string): void;
 
   /** Apply a completion patch only while its immutable chat/message target is current. */
   applyInsightsCompletionPatch(response: InsightsCompletionPatchResponse): boolean;
@@ -117,6 +120,7 @@ export type SnapshotStore = SnapshotState & SnapshotActions;
 
 const initialState: SnapshotState = {
   chatsById: {},
+  previewRevisions: {},
   chatIds: [],
   messagesById: {},
   messageOrder: [],
@@ -284,7 +288,10 @@ export const useSnapshotStore = create<SnapshotStore>()(
         if (Array.isArray(snapshot.chats)) {
           const nextChatIds = new Set<string>(snapshot.chats.map((chat) => chat.id));
           for (const id of Object.keys(draft.chatsById)) {
-            if (!nextChatIds.has(id)) delete draft.chatsById[id];
+            if (!nextChatIds.has(id)) {
+              delete draft.chatsById[id];
+              delete draft.previewRevisions[id];
+            }
           }
           for (const chat of snapshot.chats) {
             // LC-3: compare against the plain base — no draft proxy walk.
@@ -308,6 +315,8 @@ export const useSnapshotStore = create<SnapshotStore>()(
         // ── Messages: dictionary (keyed by id) + order (present only) ──
         // Absence is preserved — chat switching clears via clearMessages().
         if (Array.isArray(snapshot.messages)) {
+          const chatId = snapshot.activeChat?.id ?? base.activeChat?.id;
+          if (chatId) draft.previewRevisions[chatId] = (draft.previewRevisions[chatId] ?? 0) + 1;
           // TC-5: snapshot messages are SERVER DTOs — their counts are
           // promises. Replace semantics: the new snapshot's texts REPLACE
           // the map wholesale (dropping the previous chat's entries).
@@ -378,6 +387,10 @@ export const useSnapshotStore = create<SnapshotStore>()(
         }
       });
     },
+
+    invalidateChatPreview: (chatId) => set((draft) => {
+      draft.previewRevisions[chatId] = (draft.previewRevisions[chatId] ?? 0) + 1;
+    }),
 
     applyInsightsCompletionPatch: (response) => {
       const current = get();

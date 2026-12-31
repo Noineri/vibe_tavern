@@ -29,6 +29,15 @@ const listeners = new Set<() => void>();
 /** Bumped on invalidation; hook effect deps on it to refire the fetch. */
 let version = 0;
 
+export function subscribeActiveRegexInvalidation(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function getActiveRegexInvalidationVersion(): number {
+  return version;
+}
+
 /** Clear all cached resolutions and tell mounted hooks to refetch. */
 export function invalidateActiveRegexPresets(): void {
   cache.clear();

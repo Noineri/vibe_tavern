@@ -18,6 +18,7 @@
  */
 import type { ComponentType, ReactNode } from "react";
 import type {
+  AgentChatSessionDeleteResult,
   AgentReviewSnapshot,
   AgentThreadEventWire,
   ExperienceCopilotLaunchContext,
@@ -177,6 +178,8 @@ export interface AgentSendOptions {
   attachedVariants?: { messageId: string; variantId: string }[];
   /** Pending sidechat prompt preset identities, resolved at send time. */
   promptAttachments?: { presetId: string }[];
+  /** Pending sidechat character identities, snapshotted as markdown files at send time. */
+  characterAttachments?: { characterId: string }[];
   /** CA-4e3 — the composer's draft attachments for this turn (full domain
    *  `Attachment` objects; the controller maps them onto the send body via
    *  the ONE send mapper `toSendAttachment`). An attachment-only send omits
@@ -365,6 +368,11 @@ export interface AgentHostTransport {
   /** Rename a session (empty title clears to the auto-numbered fallback).
    *  Null when the thread does not exist. */
   renameSession: typeof renameExperienceCopilotSession;
+  /** Delete one session within this owner and return the authoritative
+   *  surviving list and active thread. All built-in hosts wire this
+   *  (`sidechat-ooc`, `experience`, `script`); optional only for embedded or
+   *  test transports that omit session deletion. */
+  deleteSession?: (owner: AgentThreadOwner, threadId: string) => Promise<AgentChatSessionDeleteResult>;
   /** Full-replace a thread's pinned-context links (max 64, schema-enforced). */
   setContextLinks: typeof setExperienceCopilotContextLinks;
 }
@@ -497,6 +505,9 @@ export interface AgentHostDescriptor {
    *  its single-action (script) or dual-action (chat) variant purely from
    *  this field, never from a kind literal. */
   profileAssignment: AgentProfileAssignment;
+  /** Optional `@` character pick behavior. Absent keeps persistent thread
+   *  `contextLinks`; `"file"` attaches a one-turn markdown snapshot instead. */
+  characterAttachmentMode?: "file";
   bufferSpecs: AgentHostBufferSpec[];
   /** AS-6c-i: the transport — the send/observe API seam. Every agent-turn
    *  call the shell (session load/switch/new/rename, context pins, message

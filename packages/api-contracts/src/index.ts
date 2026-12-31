@@ -8,3 +8,4 @@ export * from "./chat-generation-context.js";
 export * from "./chat-generation-job.js";
 export * from "./agent-feed-policy.js";
 export * from "./agent-permission-state.js";
+export * from "./notification-stream.js";

@@ -105,6 +105,7 @@ const CHARACTER_STUB = {
 	handleExportCharacter: exportCharacterSpy,
 	handleDuplicateCharacter: duplicateCharacterSpy,
 	handleDeleteCharacter: deleteCharacterSpy,
+	handleExportChat: exportChatSpy,
 	handleExportChatJsonl: exportChatSpy,
 	handleRemoveChat: NOOP_ASYNC,
 	handleRenameChat: renameChatSpy,
@@ -554,7 +555,7 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 		const view = openRailOnList();
 		openCharacter(view, "Aria");
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
-		for (const label of ["sidebar_rename", "sidebar_export_jsonl", "delete"]) expect(view.getByText(label)).toBeTruthy();
+		for (const label of ["sidebar_rename", "sidebar_export_jsonl", "sidebar_export_txt", "sidebar_export_md", "delete"]) expect(view.getByText(label)).toBeTruthy();
 
 		fireEvent.click(view.getByText("sidebar_rename"));
 		fireEvent.change(renameInput(view, "Winter Market"), { target: { value: "Spring Fair" } });
@@ -563,7 +564,15 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
 		fireEvent.click(view.getByText("sidebar_export_jsonl"));
-		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2);
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "jsonl");
+
+		fireEvent.click(chatMenuButton(view, "Winter Market"));
+		fireEvent.click(view.getByText("sidebar_export_txt"));
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "txt");
+
+		fireEvent.click(chatMenuButton(view, "Winter Market"));
+		fireEvent.click(view.getByText("sidebar_export_md"));
+		expect(exportChatSpy).toHaveBeenCalledWith(CHAT_A2, "md");
 
 		fireEvent.click(chatMenuButton(view, "Winter Market"));
 		fireEvent.click(view.getByText("delete"));
@@ -753,9 +762,9 @@ describe("Rail drawer — «N chats · when» on the character rows", () => {
 		const view = openRailOnList();
 		const chats = chatRows();
 		const newest = (id: string) => chats.filter((c) => c.characterId === id && c.mode === "rp").map((c) => c.updatedAt).sort().reverse()[0];
-		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(newest(ARIA))}`);
-		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(newest(BRAM))}`);
-		expect(formatRelativeTime(newest(ARIA))).not.toBe("");
+		expect(rowSummary(view, "Aria")).toBe(`chat_count#2 · ${formatRelativeTime(newest(ARIA), "en")}`);
+		expect(rowSummary(view, "Bram")).toBe(`chat_count#1 · ${formatRelativeTime(newest(BRAM), "en")}`);
+		expect(formatRelativeTime(newest(ARIA), "en")).not.toBe("");
 	});
 
 	it("a character without play-mode chats says so and shows no time (its co-author chat is not counted)", () => {
@@ -918,5 +927,46 @@ describe("chat_count plural keys", () => {
 		}
 		expect(typeof ru.rail_no_chats).toBe("string");
 		expect(ru.rail_no_chats.length).toBeGreaterThan(0);
+	});
+});
+
+
+describe("Rail character library", () => {
+	it("dismisses the library when its parent drawer closes between openings", () => {
+		const view = openRailOnList({ activeChatId: null });
+		fireEvent.click(view.getByRole("button", { name: "character_library" }));
+		const openSheet = () => view.baseElement.querySelector('[data-sheet-appearance="sheet"][data-open]');
+		expect(openSheet()).not.toBeNull();
+		fireEvent.click(hamburger(view));
+		expect(drawerIsOpen(view)).toBe(false);
+		openDrawer();
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(openSheet()).toBeNull();
+	});
+
+
+	it("keeps the drawer filters while dismissing the nested sheet and drills into a character without chats", () => {
+		const view = openRailOnList({ activeChatId: null });
+		fireEvent.change(searchBox(view), { target: { value: "Aria" } });
+		const launcher = view.getByRole("button", { name: "character_library" });
+		fireEvent.click(launcher);
+		expect(drawerIsOpen(view)).toBe(true);
+		const sheet = view.baseElement.querySelector<HTMLElement>('[data-sheet-appearance="sheet"]');
+		if (!sheet) throw new Error("library sheet is not mounted");
+		expect(sheet.querySelector('button[aria-label="Cora"]')).not.toBeNull();
+		fireEvent.keyDown(document, { key: "Escape" });
+		expect(sheet.hasAttribute("data-open")).toBe(false);
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(searchBox(view).value).toBe("Aria");
+		fireEvent.click(launcher);
+		const card = view.baseElement.querySelector<HTMLButtonElement>('[data-sheet-appearance="sheet"] button[aria-label="Cora"]');
+		if (!card) throw new Error("Cora card is not mounted");
+		fireEvent.click(card);
+		expect(drawerIsOpen(view)).toBe(true);
+		expect(screenTitle(view)).toBe("Cora");
+		expect(useChatStore.getState().selectedCharacterId).toBe(CORA);
+		expect(switchChatSpy).not.toHaveBeenCalled();
+		fireEvent.click(backButton(view));
+		expect(searchBox(view).value).toBe("Aria");
 	});
 });

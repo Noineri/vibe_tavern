@@ -17,6 +17,8 @@ import type { MentionAutocompleteItem } from "../mention-autocomplete-query.js";
 import { AgentContextPills, type AgentContextPillItem } from "./AgentContextPills.js";
 import { AgentModelPills, AgentModelCaption } from "./AgentModelPills.js";
 import { AttachmentPreview } from "../../chat/AttachmentPreview.js";
+import { FileAttachmentPresentation } from "../../chat/file-attachment-chip.js";
+import type { PendingCharacterAttachment } from "./use-agent-character-attachments.js";
 import { AttachmentOverflowWarning } from "../../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../../chat/attachment-vision-warning.js";
 import { useAgentComposerAttachments, type AgentComposerMetrics } from "./use-agent-composer-attachments.js";
@@ -67,6 +69,9 @@ export interface AgentInputAreaProps {
   onPinContext?: (item: MentionAutocompleteItem) => void;
   /** CX-6: fired when a pill's × is clicked. */
   onUnpinContext?: (targetType: string, targetId: string) => void;
+  /** Pending `@` character snapshots attached as one-turn markdown files (sidechat). */
+  pendingCharacterAttachments?: readonly PendingCharacterAttachment[];
+  onRemovePendingCharacter?: (key: string) => void;
   /** SC-18 / DR-15: an optional host row in the attached strip above the
    *  input card (the sidechat's attached-variant chips — after the
    *  pinned-context pills, before the draft attachments). Default absent —
@@ -107,10 +112,11 @@ export function useAgentComposerContent(props: AgentInputAreaProps, attachment: 
   useLayoutEffect(() => props.bindDraft?.(() => current.current.text), [props.bindDraft, version]);
 
   const files = attachment.attachments;
-  const inspection = props.answeringAsk ? undefined : adapter?.inspect(draft, files.length > 0);
+  const hasAnyAttachments = files.length > 0 || (props.pendingCharacterAttachments?.length ?? 0) > 0;
+  const inspection = props.answeringAsk ? undefined : adapter?.inspect(draft, hasAnyAttachments);
   const notice = inspection !== undefined && !inspection.ok ? inspection.message : null;
   const canSend = !props.isSending && (props.answeringAsk ? draft.trim().length > 0
-    : inspection !== undefined ? inspection.ok : draft.trim().length > 0 || files.length > 0);
+    : inspection !== undefined ? inspection.ok : draft.trim().length > 0 || hasAnyAttachments);
   const handleSend = () => {
     if (props.isSending) return;
     const captured = current.current;
@@ -123,7 +129,7 @@ export function useAgentComposerContent(props: AgentInputAreaProps, attachment: 
       return;
     }
     const fileIds = files.map((file) => file.id);
-    const prepared = adapter?.prepare(captured.text, files.length > 0, {
+    const prepared = adapter?.prepare(captured.text, hasAnyAttachments, {
       onSaved: () => {
         if (!mounted.current) return;
         if (current.current === captured) setDraft("");
@@ -142,7 +148,7 @@ export function useAgentComposerContent(props: AgentInputAreaProps, attachment: 
       return;
     }
     const plain = prepared?.content ?? content;
-    if (!plain && files.length === 0) return;
+    if (!plain && !hasAnyAttachments) return;
     // No-ticket hosts/sends keep their original immediate clearing timing.
     setDraft("");
     attachment.clear();
@@ -181,6 +187,8 @@ export function AgentInputArea(props: AgentInputAreaProps) {
     pinnedContext,
     onPinContext,
     onUnpinContext,
+    pendingCharacterAttachments = [],
+    onRemovePendingCharacter,
     topSlot,
     answeringAsk = false,
     contextMetrics = null,
@@ -251,6 +259,14 @@ export function AgentInputArea(props: AgentInputAreaProps) {
         {attachments.length > 0 && (
           <AttachmentPreview attachments={attachments} onRemove={attachment.remove} className="!w-auto !p-0 !gap-1.5 flex-wrap" />
         )}
+        {pendingCharacterAttachments.map((item) => (
+          <FileAttachmentPresentation
+            key={item.key}
+            name={item.fileName}
+            status={t("character_attachment_pending")}
+            onRemove={onRemovePendingCharacter ? () => onRemovePendingCharacter(item.key) : undefined}
+          />
+        ))}
       </AgentComposerAttachedRow>
       <div ref={cardRef} className={cn("relative rounded-lg border bg-input-bg transition-colors duration-150", answeringAsk ? "border-accent focus-within:border-accent" : "border-border focus-within:border-border2")}>
         {attachment.isDragOver && (

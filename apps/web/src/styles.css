@@ -162,6 +162,28 @@ html:lang(zh) { --font-ui: 'Inter', 'VT Sans SC', 'PingFang SC', 'Microsoft YaHe
   .image-tile-portrait { width: min(calc(50% - 6px), calc(70vh * var(--tile-ratio, 1))); max-width: 100%; }
 }
 
+/* User message fill alpha is independent of text and other bubble content. */
+.user-message-fill,
+.sidechat-user-message-scope .bg-user-bg {
+  background-color: var(--user-bg);
+}
+@supports (color: oklch(from red l c h / 1)) {
+  .user-message-fill,
+  .sidechat-user-message-scope .bg-user-bg {
+    --user-message-fill-color: oklch(from var(--user-bg) l c h / var(--user-message-fill-opacity, var(--user-message-bg-opacity)));
+    background-color: var(--user-message-fill-color, var(--user-bg));
+  }
+}
+.rp-user-message-fill {
+  --user-message-fill-opacity: var(--rp-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+.coauthor-user-message-fill {
+  --user-message-fill-opacity: var(--coauthor-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+.sidechat-user-message-scope {
+  --user-message-fill-opacity: var(--sidechat-user-message-bg-opacity, var(--user-message-bg-opacity));
+}
+
 /* ── Image outline — neutral 1px separator that adapts to theme lightness ──
    Light themes: pure black/10. Dark themes (incl. default `:root`): pure white/10.
    Never a tinted near-black/near-white (slate/zinc) — tinted outlines pick up the
@@ -360,6 +382,11 @@ html,body{height:100%;background:var(--page-bg, var(--bg));color:var(--t1);overf
    card (the card is the container, so this is width-driven too). */
 .canvas-lore-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:0.75rem;row-gap:0.375rem}
 
+.canvas-summary-disclosure{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-areas:"title meta arrow";align-items:baseline;column-gap:0.75rem}
+.canvas-summary-title{grid-area:title}
+.canvas-summary-meta{grid-area:meta}
+.canvas-summary-arrow{grid-area:arrow}
+
 /* Narrow card (≤24rem): controls keep the desktop drag→toggle order while
    spanning the title/metadata content stack. Actions span the same rows on the
    right. This makes the header one compact list row instead of two unrelated
@@ -385,7 +412,7 @@ html,body{height:100%;background:var(--page-bg, var(--bg));color:var(--t1);overf
   .canvas-card-body{padding:0.375rem 0.375rem 0.5rem}
   .canvas-card-editor{min-height:10rem}
   .canvas-lore-facts{grid-template-columns:1fr}
-  .canvas-disclosure-btn{flex-wrap:wrap;row-gap:0.25rem}
+  .canvas-summary-disclosure{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title arrow" "meta arrow";row-gap:0.25rem}
 }
 
 .build-section-title{font-family:var(--font-body);font-size: calc(var(--ui-fs)+8px);font-weight:500;color:var(--t1);margin-bottom:6px}

@@ -118,23 +118,23 @@ describe("useProviderProfiles — RP star quick-switch (report steps 1-2)", () =
 
   it("binding ON + overlays on both favorites → switching between them is model-only (base untouched)", async () => {
     seed(makeProfile({ bindPerModel: true }), {
-      "m-b": { contextBudget: 131072, maxTokens: 4096 },
-      "m-c": { contextBudget: 65536, maxTokens: 8192 },
+      "alpha/shared": { contextBudget: 131072, maxTokens: 4096 },
+      "beta/shared": { contextBudget: 65536, maxTokens: 8192 },
     });
     const { result } = renderHook(() => useProviderProfiles());
 
-    await act(async () => { await result.current.handleSelectFavoriteProviderModel("p1", "m-b", 999_999); });
-    await act(async () => { await result.current.handleSelectFavoriteProviderModel("p1", "m-c", 999_999); });
+    await act(async () => { await result.current.handleSelectFavoriteProviderModel("p1", "alpha/shared", 999_999); });
+    await act(async () => { await result.current.handleSelectFavoriteProviderModel("p1", "beta/shared", 999_999); });
 
     // The live context length passed by the caller is deliberately absurd —
     // an overlay-owned switch must ignore it (the overlay is the source).
     expect(updatePatches).toEqual([
-      { profileId: "p1", patch: { defaultModel: "m-b" } },
-      { profileId: "p1", patch: { defaultModel: "m-c" } },
+      { profileId: "p1", patch: { defaultModel: "alpha/shared" } },
+      { profileId: "p1", patch: { defaultModel: "beta/shared" } },
     ]);
     expect(getProviderModelSettingsCalls).toEqual([
-      { profileId: "p1", modelId: "m-b" },
-      { profileId: "p1", modelId: "m-c" },
+      { profileId: "p1", modelId: "alpha/shared" },
+      { profileId: "p1", modelId: "beta/shared" },
     ]);
   });
 

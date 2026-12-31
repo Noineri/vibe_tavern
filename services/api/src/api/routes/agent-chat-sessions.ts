@@ -8,9 +8,10 @@ import { mapAgentKindError } from "./agent-kind-error-map.js";
  * Chat-owner agent-session lifecycle routes (SIDECHAT_PLAN SC-0b) — the
  * chat-branch twin of the script lifecycle in experience-copilot.ts:
  *
- *   GET  /api/agent/chats/:chatId/branches/:branchId/:kind/active
- *   GET  /api/agent/chats/:chatId/branches/:branchId/:kind/sessions
- *   POST /api/agent/chats/:chatId/branches/:branchId/:kind/session  { title? }
+ *   GET    /api/agent/chats/:chatId/branches/:branchId/:kind/active
+ *   GET    /api/agent/chats/:chatId/branches/:branchId/:kind/sessions
+ *   POST   /api/agent/chats/:chatId/branches/:branchId/:kind/session  { title? }
+ *   DELETE /api/agent/chats/:chatId/branches/:branchId/:kind/sessions/:threadId
  *
  * The members live on the same runtime slice (the ER-3 thread store serves
  * both owners) and validate the `:kind` segment through the agent-kind
@@ -65,5 +66,15 @@ export function createAgentChatSessionsRoutes(runtime: ExperienceCopilotRuntimeA
           throw err;
         }
       },
-    );
+    )
+    .delete("/api/agent/chats/:chatId/branches/:branchId/:kind/sessions/:threadId", async (c) => {
+      const { chatId, branchId, kind, threadId } = c.req.param();
+      try {
+        return c.json(await runtime.agentChatDeleteSession(chatId, branchId, kind, threadId));
+      } catch (err) {
+        const mapped = mapAgentKindError(c, err);
+        if (mapped !== null) return mapped;
+        throw err;
+      }
+    });
 }

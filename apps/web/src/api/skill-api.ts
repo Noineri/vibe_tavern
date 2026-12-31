@@ -20,6 +20,7 @@ import type {
 } from "@vibe-tavern/api-contracts";
 import { apiFetch, client, getGatewayBaseUrl, getMobileToken } from "./client.js";
 import { unwrapRpc, unwrapError } from "./unwrap.js";
+import { opaquePathSegment } from "./path-segment.js";
 
 /** `GET /api/coauthor/skills` — merged metadata-only catalog (built-in + user). */
 export async function listCoauthorSkills(): Promise<SkillCatalog> {
@@ -29,7 +30,7 @@ export async function listCoauthorSkills(): Promise<SkillCatalog> {
 
 /** `GET /api/coauthor/skills/:id` — one catalog entry, or `null` if absent. */
 export async function readCoauthorSkill(id: string): Promise<SkillCatalogEntryDto | null> {
-  const response = await client.api.coauthor.skills[":id"].$get({ param: { id } });
+  const response = await client.api.coauthor.skills[":id"].$get({ param: { id: opaquePathSegment(id) } });
   if (response.status === 404) return null;
   return unwrapRpc(response);
 }
@@ -40,7 +41,7 @@ export async function readCoauthorSkill(id: string): Promise<SkillCatalogEntryDt
  *  `apiFetch` (not the treaty client) so the URL is built the same way as
  *  every other `:id`-suffixed skill route in this file. */
 export async function readCoauthorSkillContent(id: string): Promise<SkillContentDto | null> {
-  const response = await apiFetch(`${getGatewayBaseUrl()}/api/coauthor/skills/${encodeURIComponent(id)}/content`);
+  const response = await apiFetch(`${getGatewayBaseUrl()}/api/coauthor/skills/${opaquePathSegment(id)}/content`);
   if (response.status === 404) return null;
   return unwrapRpc(response);
 }
@@ -61,7 +62,7 @@ export async function createCoauthorSkill(input: SkillSaveDto): Promise<SkillCat
  * (409) and a missing id is a 404 — both surface via `unwrapError`.
  */
 export async function updateCoauthorSkill(id: string, input: SkillSaveDto): Promise<SkillCatalogEntryDto> {
-  const response = await client.api.coauthor.skills[":id"].$put({ param: { id }, json: input });
+  const response = await client.api.coauthor.skills[":id"].$put({ param: { id: opaquePathSegment(id) }, json: input });
   if (!response.ok) throw await unwrapError(response);
   return unwrapRpc(response);
 }
@@ -73,7 +74,7 @@ export async function updateCoauthorSkill(id: string, input: SkillSaveDto): Prom
  * see `coauthor-skill-store.remove`.
  */
 export async function deleteCoauthorSkill(id: string): Promise<{ id: string }> {
-  const response = await client.api.coauthor.skills[":id"].$delete({ param: { id } });
+  const response = await client.api.coauthor.skills[":id"].$delete({ param: { id: opaquePathSegment(id) } });
   if (!response.ok) throw await unwrapError(response);
   return unwrapRpc(response);
 }

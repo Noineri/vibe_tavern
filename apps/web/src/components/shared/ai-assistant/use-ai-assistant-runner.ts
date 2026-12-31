@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import { getT } from "../../../i18n/locale-helpers.js";
+import { getPendingMessageEditorSelection, saveMessageEditorSelection } from "./message-editor-selection-persistence.js";
 import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import { fetchProviderModelsAction } from "../../../stores/api-actions/provider-actions.js";
 import { streamAiAssistant } from "../../../api/ai-assistant-api.js";
@@ -74,6 +77,7 @@ export function useAiAssistantRunner({
   const providerProfiles = useProviderDataStore((s) => s.profiles);
 
   const [providerId, setProviderId] = useState("");
+  const providerIdRef = useRef("");
   const [modelName, setModelName] = useState("");
   const [providerModels, setProviderModels] = useState<ModelOption[]>([]);
   const [streaming, setStreaming] = useState(false);
@@ -90,9 +94,12 @@ export function useAiAssistantRunner({
 
   useEffect(() => {
     if (!isOpen) return;
-    setProviderId(seedProviderId);
-    setModelName(seedModelName);
-  }, [isOpen, seedProviderId, seedModelName]);
+    const pending = persistSelection && persistContext === "message-editor" ? getPendingMessageEditorSelection() : null;
+    const provider = pending?.providerId ?? seedProviderId;
+    providerIdRef.current = provider;
+    setProviderId(provider);
+    setModelName(pending?.modelName ?? seedModelName);
+  }, [isOpen, seedProviderId, seedModelName, persistContext, persistSelection]);
 
   useEffect(() => {
     if (!providerId) {
@@ -114,10 +121,10 @@ export function useAiAssistantRunner({
       // patchUiSettingsAction also refreshes the bootstrap store, so the next
       // open re-seeds from what was saved, not from the page-load snapshot.
       if (persistContext === "message-editor") {
-        void patchUiSettingsAction({
-          messageEditorProviderId: pId || null,
-          messageEditorModelName: mName,
-        }).catch(() => {});
+        const modelName = mName ?? "";
+        saveMessageEditorSelection(pId, modelName, () => {
+          toast.error(getT()("message_editor_selection_save_error"));
+        });
         return;
       }
       void patchUiSettingsAction({
@@ -130,6 +137,7 @@ export function useAiAssistantRunner({
 
   const handleProviderChange = useCallback(
     (id: string) => {
+      providerIdRef.current = id;
       setProviderId(id);
       setModelName("");
       persistModelSelection(id, null);
@@ -140,9 +148,10 @@ export function useAiAssistantRunner({
   const handleModelChange = useCallback(
     (id: string) => {
       setModelName(id);
-      persistModelSelection(providerId, id || null);
+      const selectedProvider = persistContext === "message-editor" ? providerIdRef.current : providerId;
+      persistModelSelection(selectedProvider, id || null);
     },
-    [providerId, persistModelSelection],
+    [providerId, persistContext, persistModelSelection],
   );
 
   const stop = useCallback(() => {

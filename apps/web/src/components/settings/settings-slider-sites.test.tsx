@@ -55,8 +55,10 @@ afterAll(() => {
 });
 
 function range(view: ReturnType<typeof render>, name: string): HTMLInputElement {
-  const input = view.getByLabelText(name) as HTMLInputElement;
-  if (input.type !== "range") throw new Error(`Expected range input for ${name}`);
+  const input = view.getAllByLabelText(name).find(
+    (element): element is HTMLInputElement => element instanceof HTMLInputElement && element.type === "range",
+  );
+  if (!input) throw new Error(`Expected range input for ${name}`);
   return input;
 }
 
@@ -88,15 +90,12 @@ function typeInto(editor: HTMLInputElement, text: string) {
 }
 
 function biasRow(view: ReturnType<typeof render>): HTMLElement {
-  const row = range(view, "logit_bias_label #42").closest<HTMLElement>(".group.rounded-lg");
-  if (!row) throw new Error("Missing logit bias row");
-  return row;
+  return view.getByRole("group", { name: "logit_bias_label #42" });
 }
 
-function biasButton(view: ReturnType<typeof render>, text: string): HTMLButtonElement {
-  const button = Array.from(biasRow(view).querySelectorAll("button"))
-    .find((candidate) => candidate.textContent?.trim() === text);
-  if (!button) throw new Error(`Missing logit bias button ${text}`);
+function biasButton(view: ReturnType<typeof render>, action: "decrease" | "increase" | "ban"): HTMLButtonElement {
+  const button = view.getByRole("button", { name: `logit_bias_${action}_token` });
+  if (!(button instanceof HTMLButtonElement)) throw new Error(`Expected button for ${action}`);
   return button;
 }
 
@@ -121,13 +120,13 @@ describe("SL-3 settings slider sites", () => {
     const entry = { tokenId: 42, bias: 10, model: "model-a" };
     const view = render(<LogitBiasPanel entries={[entry]} onChange={onChange} supported model="model-a" />);
 
-    fireEvent.click(biasButton(view, "−"));
+    fireEvent.click(biasButton(view, "decrease"));
     expect(onChange).toHaveBeenNthCalledWith(1, [{ ...entry, bias: 0 }]);
     view.rerender(<LogitBiasPanel entries={[{ ...entry, bias: 95 }]} onChange={onChange} supported model="model-a" />);
-    fireEvent.click(biasButton(view, "+"));
+    fireEvent.click(biasButton(view, "increase"));
     expect(onChange).toHaveBeenNthCalledWith(2, [{ ...entry, bias: 100 }]);
     view.rerender(<LogitBiasPanel entries={[{ ...entry, bias: -95 }]} onChange={onChange} supported model="model-a" />);
-    fireEvent.click(biasButton(view, "−"));
+    fireEvent.click(biasButton(view, "decrease"));
     expect(onChange).toHaveBeenNthCalledWith(3, [{ ...entry, bias: -100 }]);
     expect(onChange).toHaveBeenCalledTimes(3);
   });
@@ -137,11 +136,11 @@ describe("SL-3 settings slider sites", () => {
     const entry = { tokenId: 42, bias: 10, model: "model-a" };
     const view = render(<LogitBiasPanel entries={[entry]} onChange={onChange} supported model="model-a" />);
 
-    fireEvent.click(biasButton(view, "🚫"));
+    fireEvent.click(biasButton(view, "ban"));
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenLastCalledWith([{ ...entry, bias: -100 }]);
     view.rerender(<LogitBiasPanel entries={[{ ...entry, bias: -100 }]} onChange={onChange} supported model="model-a" />);
-    expect(biasRow(view).textContent?.includes("🚫")).toBe(false);
+    expect(view.queryByRole("button", { name: "logit_bias_ban_token" })).toBeNull();
   });
 
   it("disables all logit bias shortcuts for stale and disabled rows without writes", () => {
@@ -151,8 +150,8 @@ describe("SL-3 settings slider sites", () => {
 
     for (const disabled of [false, true]) {
       view.rerender(<LogitBiasPanel entries={[entry]} onChange={onChange} supported disabled={disabled} model={disabled ? "model-a" : "model-b"} />);
-      for (const text of ["−", "+", "🚫"]) {
-        const button = biasButton(view, text);
+      for (const action of ["decrease", "increase", "ban"] as const) {
+        const button = biasButton(view, action);
         expect(button.disabled).toBe(true);
         fireEvent.click(button);
       }
@@ -238,6 +237,7 @@ describe("SL-3 settings slider sites", () => {
         onClose={() => {}}
       />,
     );
+    expect(view.getByText("preview_user_message").closest(".rp-user-message-fill")).not.toBeNull();
     const chatFont = range(view, "tweaks_font_size");
     const uiFont = range(view, "tweaks_ui_font_size");
 

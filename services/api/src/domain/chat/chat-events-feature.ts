@@ -284,6 +284,20 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
   });
 }
 
+function toLegacyChatEventPayload(notification: ChatNotification): Record<string, unknown> {
+  if (
+    notification.kind === "summary.started"
+    || notification.kind === "summary.generated"
+    || notification.kind === "summary.failed"
+    || notification.kind === "summary.cancelled"
+  ) {
+    const { chatId: _chatId, kind: _kind, attemptId: _attemptId, seq: _seq, source, ...rest } = notification;
+    return source === "manual" ? { ...rest, source } : rest;
+  }
+  const { chatId: _chatId, kind: _kind, ...rest } = notification;
+  return rest;
+}
+
 export function createChatEventsFeature(deps?: ChatEventsFeatureDeps): FeatureModule {
   return {
     id: "chat-events",
@@ -301,39 +315,55 @@ export function createChatEventsFeature(deps?: ChatEventsFeatureDeps): FeatureMo
           // (Hono surfaces request abort via stream.onAbort) or a write fails;
           // the bus subscription auto-unsubscribes via the signal.
           const controller = new AbortController();
-          stream.onAbort(() => controller.abort());
+          const abort = () => controller.abort();
+          controller.signal.addEventListener("abort", () => stream.abort(), { once: true });
+          stream.onAbort(abort);
+          c.req.raw.signal.addEventListener("abort", abort, { once: true });
+          if (c.req.raw.signal.aborted || stream.aborted) abort();
 
-          // Initial handshake: flushes the response headers immediately so the
-          // client's EventSource transitions to OPEN right away (and so the
-          // response object resolves in tests) rather than waiting for the
-          // first background event.
-          await stream.writeSSE({ event: "ready", data: "{}" });
+          let pending = Promise.resolve();
+          const enqueue = (write: () => Promise<unknown>) => {
+            pending = pending.then(async () => {
+              if (!controller.signal.aborted) await write();
+            }).catch((err: unknown) => {
+              logSendDebug("chat.events.write.error", {
+                chatId,
+                message: err instanceof Error ? err.message : String(err),
+              });
+              abort();
+            });
+            return pending;
+          };
 
-          events.on(
+          // Subscribe FIRST, then enqueue the handshake before yielding so a
+          // transition emitted during handshake is never lost.
+          const off = events.on(
             "chat.notification",
             (n: ChatNotification) => {
               if (controller.signal.aborted || n.chatId !== chatId) return;
-              const { chatId: _chatId, kind, ...rest } = n;
-              void stream
-                .writeSSE({ event: kind, data: JSON.stringify(rest) })
-                .catch((err: unknown) => {
-                  logSendDebug("chat.events.write.error", {
-                    chatId,
-                    message: err instanceof Error ? err.message : String(err),
-                  });
-                  controller.abort();
-                });
+              // Preserve legacy per-chat wire payloads: strip routing/recovery metadata
+              // (`chatId`, `attemptId`, `seq`, and `source: "auto"`) on the old route.
+              const legacyPayload = toLegacyChatEventPayload(n);
+              void enqueue(() => stream.writeSSE({ event: n.kind, data: JSON.stringify(legacyPayload) }));
             },
             { signal: controller.signal },
           );
+          const ready = enqueue(() => stream.writeSSE({ event: "ready", data: "{}" }));
 
-          // Keep the SSE response open until the client disconnects. Without
-          // this await the handler returns immediately and Hono closes the
-          // connection before any event can be forwarded.
-          await new Promise<void>((resolve) => {
-            if (controller.signal.aborted) return resolve();
-            controller.signal.addEventListener("abort", () => resolve(), { once: true });
-          });
+          try {
+            await ready;
+            // Keep the SSE response open until the client disconnects. Without
+            // this await the handler returns immediately and Hono closes the
+            // connection before any event can be forwarded.
+            await new Promise<void>((resolve) => {
+              if (controller.signal.aborted) return resolve();
+              controller.signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          } finally {
+            abort();
+            off();
+            c.req.raw.signal.removeEventListener("abort", abort);
+          }
         });
       });
     },

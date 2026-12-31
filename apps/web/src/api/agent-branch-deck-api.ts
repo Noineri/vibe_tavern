@@ -24,6 +24,7 @@
  * replace-goals confirm and retry; every other failure rides the shared
  * `unwrapRpc` mapping.
  */
+import { opaquePathSegment } from "./path-segment.js";
 import type { AgentPlanTask, StoryDeck } from "@vibe-tavern/api-contracts";
 import { client } from "./client.js";
 import { errorFromBody, unwrapRpc } from "./unwrap.js";
@@ -91,7 +92,7 @@ export async function playAgentBranchDeckCard(
 	options?: { replaceForeignGoals?: boolean },
 ): Promise<{ deck: StoryDeck; event: AgentPlanTask }> {
 	const response = await client.api.agent.chats[":chatId"].branches[":branchId"].deck[":cardId"].play.$post({
-		param: { chatId, branchId, cardId },
+		param: { chatId, branchId, cardId: opaquePathSegment(cardId) },
 		json: options ?? {},
 	});
 	return unwrapDeckPlayRpc(response);

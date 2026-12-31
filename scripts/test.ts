@@ -259,6 +259,8 @@ async function runTestSuite(
 			stdout,
 			stderr,
 			quarantined: verdict.quarantined,
+			blocking: verdict.blocking,
+			fileLevel: verdict.fileLevel,
 		};
 	} catch (error: unknown) {
 		const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);

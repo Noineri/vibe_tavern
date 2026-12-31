@@ -21,7 +21,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { writeFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, stat, symlink, unlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, stat, statfs, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -590,7 +590,7 @@ describe("buildCopyInventory — the refusal families before publication", () =>
 
 	it("answers a missing target folder with its nearest existing ancestor's free space (DS-17)", async () => {
 		// The destination the user names does not exist yet (the usual
-		// move/connect/portable case). The REAL probe (no statFree injected)
+		// move/connect/portable case). The REAL probe (delegating to statfs)
 		// walks up to the nearest existing ancestor — here the world root,
 		// the volume the folder will be created on — and answers its
 		// numbers, so the capacity refusal can fire before the copy. Nothing
@@ -599,10 +599,19 @@ describe("buildCopyInventory — the refusal families before publication", () =>
 		await put(world.dataDir, DB_FILE, "x".repeat(10));
 		const missingDestination = join(world.root, "not-yet", "deep", "target");
 		const lines: string[] = [];
+		const calls: string[] = [];
+		let sampledBytes = 0;
+		const statFree: StatFreeBytes = (path) => statFreeBytes(path, async (candidate) => {
+			calls.push(candidate);
+			const stats = await statfs(candidate);
+			sampledBytes = Number(stats.bavail) * Number(stats.bsize);
+			return stats;
+		});
 		const answer = okOf(
-			await buildCopyInventory(inputFor(world, "portable", { destinationPath: missingDestination, log: (line) => lines.push(line) })),
+			await buildCopyInventory(inputFor(world, "portable", { destinationPath: missingDestination, statFree, log: (line) => lines.push(line) })),
 		);
-		expect(answer.freeBytes).toBe(await statFreeBytes(world.root));
+		expect(calls).toEqual([missingDestination, dirname(missingDestination), join(world.root, "not-yet"), world.root]);
+		expect(answer.freeBytes).toBe(sampledBytes);
 		expect(answer.freeBytes).toBeGreaterThan(0);
 		expect(lines.some((line) => line.includes("free-space probe"))).toBe(false);
 	});
@@ -632,8 +641,10 @@ describe("buildCopyInventory — the inventory never writes", () => {
 		await put(world.dataDir, "themes/alpha.css", "b");
 		await put(world.dataDir, "characters/char-2/x.png", "c");
 		await put(world.dataDir, "characters/char-1/y.png", "d");
-		const first = await buildCopyInventory(inputFor(world, "portable"));
-		const second = await buildCopyInventory(inputFor(world, "portable"));
+		// Free space belongs to the live volume, not the unchanged tree.
+		const statFree: StatFreeBytes = async () => 1_000_000_000;
+		const first = await buildCopyInventory(inputFor(world, "portable", { statFree }));
+		const second = await buildCopyInventory(inputFor(world, "portable", { statFree }));
 		expect(second).toEqual(first);
 	});
 

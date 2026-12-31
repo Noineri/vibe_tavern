@@ -13,6 +13,7 @@
  */
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type React from "react";
+import { useDesktopSidebarLayout } from "../components/layout/rp-sidebar-layout.js";
 
 // ─── Shared module helpers (used by the desktop floating panels too) ─────
 
@@ -31,6 +32,34 @@ export function getSidebarWidth(): number {
 
 export function getAttachedPosition(): { x: number; y: number } {
   return { x: getSidebarWidth() + 22, y: TOPBAR_HEIGHT + 16 };
+}
+
+export interface MediaAnchorBounds { left: number; top: number; right: number; bottom: number }
+
+export function useMediaAnchorBounds(frameRef: React.RefObject<HTMLDivElement | null>): MediaAnchorBounds | null {
+  const layout = useDesktopSidebarLayout();
+  const [bounds, setBounds] = useState<MediaAnchorBounds | null>(null);
+  useLayoutEffect(() => {
+    if (!layout) { setBounds(null); return; }
+    const shell = frameRef.current?.closest(".chat-shell");
+    const main = shell?.querySelector(":scope > main");
+    const topBar = main?.firstElementChild;
+    if (!main || !topBar) { setBounds(null); return; }
+    const measure = () => {
+      const mainRect = main.getBoundingClientRect();
+      const topRect = topBar.getBoundingClientRect();
+      if (!mainRect.width || !topRect.height) return;
+      const next = { left: mainRect.left, top: topRect.bottom, right: mainRect.right, bottom: mainRect.bottom };
+      setBounds((previous) => previous && previous.left === next.left && previous.top === next.top && previous.right === next.right && previous.bottom === next.bottom ? previous : next);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(main);
+    observer?.observe(topBar);
+    window.addEventListener("resize", measure);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", measure); };
+  }, [frameRef, layout?.left.width, layout?.right.width]);
+  return bounds;
 }
 
 // ─── Hook: pinch-zoom + pan + double-tap ─────────────────────────────────

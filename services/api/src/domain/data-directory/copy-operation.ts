@@ -115,8 +115,9 @@ import {
 	type CopyClaim,
 } from "./copy-journal.js";
 import { getActivePortableComposition } from "./portable-composition-guard.js";
-import { inspectTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "./target-inspection.js";
-import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail } from "./target-occupancy.js";
+import { inspectTarget, resolveRealTarget, sameTargetPreview, type InspectedTargetFacts, type TargetInspection, type TargetInspectionInput } from "./target-inspection.js";
+import { sameLocation } from "./target-safety.js";
+import { publicationRenameOccupiedDetail, readTargetOccupancy, targetOccupiedDetail, TARGET_NOT_DIRECTORY_DETAIL } from "./target-occupancy.js";
 import {
 	identityForLibraryToken,
 	mintLibraryIdentity,
@@ -362,14 +363,6 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 			reason: "settings_file_missing",
 		});
 	}
-	if (resolve(input.target) !== resolve(input.inspection.target)) {
-		throw validation("the copy operation's target and its inspection inputs disagree", {
-			reason: "target_inspection_mismatch",
-			target: input.target,
-			inspectionTarget: input.inspection.target,
-		});
-	}
-
 	// ── 1. The coordination: one copy at a time, nothing beside it. The
 	// admission and the active-set are one SYNCHRONOUS block — no await
 	// between the check and the set — so a second call in the same tick
@@ -411,6 +404,43 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 	const log = input.log ?? (() => {});
 
 	try {
+		// ── The wiring check — IDENTITY, never spelling: the operation's
+		// target is the preview's REAL answer while the inspection inputs
+		// re-run the user's SPELLED path verbatim, and on an aliased machine
+		// (an 8.3 short name, a SUBST drive, a case alias) one folder carries
+		// two spellings — the spelled comparison refused every copy, move,
+		// connect and copy_here there. Equal normalized spellings go straight
+		// to the under-claim recheck, including if the target has disappeared.
+		// Otherwise both sides derive their real path
+		// through the walk's ONE derivation (resolveRealTarget,
+		// target-inspection.ts), and the comparison is the safety table's
+		// sameLocation under the platform's case rule (target-safety.ts). A
+		// side that resolves to no readable folder, or two different
+		// folders, is a genuine disagreement — the wiring check keeps its
+		// teeth. The await sits INSIDE the try, after the admission's
+		// synchronous block: the process's one-copy slot is held from the
+		// same tick the caller starts the operation (the coordination's
+		// pinned premise), and a throw here lands in the finally below,
+		// which clears the slot and releases nothing — nothing was claimed
+		// yet. The admission block itself stays await-free.
+		if (resolve(input.target) !== resolve(input.inspection.target)) {
+			const [targetSide, inspectionSide] = await Promise.all([
+				resolveRealTarget(input.target),
+				resolveRealTarget(input.inspection.target),
+			]);
+			if (
+				targetSide.kind !== "resolved"
+				|| inspectionSide.kind !== "resolved"
+				|| !sameLocation(targetSide.target.real, inspectionSide.target.real, FILESYSTEM_IS_CASE_INSENSITIVE)
+			) {
+				throw validation("the copy operation's target and its inspection inputs disagree", {
+					reason: "target_inspection_mismatch",
+					target: input.target,
+					inspectionTarget: input.inspection.target,
+				});
+			}
+		}
+
 		// ── 1b. The drain — under the operation's active state: the busy
 		// answer's in-flight writers are already running (the middleware
 		// refuses only NEW requests), so they settle while the operation
@@ -460,6 +490,9 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		// guard — a foreign file that lands in the window below is still
 		// refused there.
 		const occupancyAtClaim = await readTargetOccupancy(targetReal);
+		if (occupancyAtClaim.kind === "not_directory") {
+			return refused("target_changed_after_preview", TARGET_NOT_DIRECTORY_DETAIL);
+		}
 		if (occupancyAtClaim.kind === "occupied") {
 			return refused("target_occupied", targetOccupiedDetail(occupancyAtClaim.entryCount));
 		}
@@ -617,6 +650,9 @@ export async function runCopyOperation(input: CopyOperationInput): Promise<CopyO
 		// claim-time refusal (DS-7b) already ran: the last guard — a foreign
 		// file that landed in the window since the claim is refused here.
 		const occupancyAtPublish = await readTargetOccupancy(targetReal);
+		if (occupancyAtPublish.kind === "not_directory") {
+			return refused("target_occupied", TARGET_NOT_DIRECTORY_DETAIL);
+		}
 		if (occupancyAtPublish.kind === "occupied") {
 			return refused("target_occupied", targetOccupiedDetail(occupancyAtPublish.entryCount));
 		}

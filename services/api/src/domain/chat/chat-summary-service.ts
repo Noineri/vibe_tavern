@@ -1,4 +1,16 @@
-import { brandId, PROVIDER_AUTH_KIND, type Attachment, type ChatBranchId, type ChatId, type EventBus, type ProviderPlanBinding, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import {
+  brandId,
+  PROVIDER_AUTH_KIND,
+  type ActiveSummaryAttempt,
+  type ActiveSummarySnapshot,
+  type Attachment,
+  type ChatBranchId,
+  type ChatId,
+  type ChatSummarySource,
+  type EventBus,
+  type ProviderPlanBinding,
+  type StoredProviderProfileWithAuthorization,
+} from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ConfigPatchResponse, SummaryResponse } from "../../api/contract/session-types.js";
@@ -37,6 +49,8 @@ export interface GenerateChatSummaryInput {
   includeInContext?: boolean;
   excludeSummarized?: boolean;
   source?: 'manual' | 'auto';
+  /** Shared lifecycle identity across start, terminal notification, active snapshot, and POST result. */
+  attemptId?: string;
   // SUMMARY_PRIOR_CONTEXT_PLAN (SPC-3): prior-context controls threaded through
   // to assembleRangedSummaryPrompt. Auto fills both from autoSummaryConfig;
   // manual ranged omits maxPriorSummaries → lifecycle defaults to 10.
@@ -60,9 +74,10 @@ export interface GenerateChatSummaryResult {
   summary: string;
   chatSummary: Awaited<ReturnType<StoreContainer['chatSummaries']['create']>>;
   snapshot: SummaryResponse;
+  attemptId: string;
 }
 
-type ManualSummaryOwner = { chatId: string; from: number; to: number; label: string };
+type ManualSummaryOwner = { chatId: string; attemptId: string; from: number; to: number; label: string };
 type AutoSummaryConfig = NonNullable<Awaited<ReturnType<StoreContainer["chats"]["getById"]>>>["autoSummaryConfig"];
 type AutoSummaryPlanSelection = { profile: StoredProviderProfileWithAuthorization; binding: ProviderPlanBinding; useChatModel: boolean };
 const manualSummaryKey = (chatId: string) => `summary:${chatId}`;
@@ -71,6 +86,9 @@ export class ChatSummaryService {
   private readonly autoSummaryLocks = new BackgroundTaskLocks();
   /** Independent from automatic summaries and chat/agent reply generation. */
   private readonly manualRuns = new AgentRunRegistry<ManualSummaryOwner>();
+  /** In-memory view of active manual and automatic attempts paired with a monotonic sequence watermark. */
+  private readonly activeAttempts = new Map<string, ActiveSummaryAttempt>();
+  private nextAttemptSeq = 0;
 
   constructor(
     private readonly stores: StoreContainer,
@@ -81,6 +99,58 @@ export class ChatSummaryService {
     private readonly execute: typeof nonstreamingProviderExecute = nonstreamingProviderExecute,
     private readonly assetLoader?: AttachmentAssetLoader,
   ) {}
+
+  /** Atomic point-in-time snapshot of active manual and automatic attempts for watch ack / reconnect. */
+  getActiveSummarySnapshot(chatIds?: readonly string[]): ActiveSummarySnapshot {
+    const filter = chatIds ? new Set(chatIds) : null;
+    const active: ActiveSummaryAttempt[] = [];
+    for (const attempt of this.activeAttempts.values()) {
+      if (filter === null || filter.has(attempt.chatId)) active.push({ ...attempt });
+    }
+    return { watermark: this.nextAttemptSeq, active };
+  }
+
+  private beginAttempt(meta: {
+    chatId: string;
+    source: ChatSummarySource;
+    from: number;
+    to: number;
+    label: string;
+    attemptId?: string;
+    startedAt?: number;
+  }): string {
+    const attemptId = meta.attemptId ?? crypto.randomUUID();
+    const seq = ++this.nextAttemptSeq;
+    this.activeAttempts.set(attemptId, {
+      chatId: meta.chatId,
+      attemptId,
+      source: meta.source,
+      startedAt: meta.startedAt ?? Date.now(),
+      from: meta.from,
+      to: meta.to,
+      label: meta.label,
+    });
+    this.events?.emit("chat.notification", {
+      chatId: meta.chatId,
+      kind: "summary.started",
+      source: meta.source,
+      attemptId,
+      seq,
+    });
+    return attemptId;
+  }
+
+  private finishAttempt(
+    attemptId: string,
+    payload:
+      | { readonly chatId: string; readonly kind: "summary.generated"; readonly source: ChatSummarySource; readonly summaryId: string; readonly label: string }
+      | { readonly chatId: string; readonly kind: "summary.failed"; readonly source: ChatSummarySource }
+      | { readonly chatId: string; readonly kind: "summary.cancelled"; readonly source: "manual" },
+  ): void {
+    this.activeAttempts.delete(attemptId);
+    const seq = ++this.nextAttemptSeq;
+    this.events?.emit("chat.notification", { ...payload, attemptId, seq });
+  }
 
   /** BR-13b: whether a summary write is in flight — a manual summary run
    *  (the {@link manualRuns} registry) or an automatic summary task (the
@@ -94,14 +164,15 @@ export class ChatSummaryService {
   /** BR-1d: reserve before any await; the request never owns this signal.
    * Keep the original result/error in memory only until the waiting handler
    * settles, not serialized into a retained SSE log. */
-  async startManualSummary(input: Omit<GenerateChatSummaryInput, "signal" | "source">): Promise<GenerateChatSummaryResult> {
-    const owner = { chatId: input.chatId, ...resolveSummaryRange(input) };
+  async startManualSummary(input: Omit<GenerateChatSummaryInput, "signal" | "source" | "attemptId">): Promise<GenerateChatSummaryResult> {
+    const attemptId = crypto.randomUUID();
+    const owner = { chatId: input.chatId, attemptId, ...resolveSummaryRange(input) };
     const request = { ...input };
     const service = this;
     const outcome: { current?: { ok: true; result: GenerateChatSummaryResult } | { ok: false; error: unknown } } = {};
     const run = this.manualRuns.start(manualSummaryKey(input.chatId), owner, async function* (signal) {
       try {
-        outcome.current = { ok: true, result: await service.generateChatSummary({ ...request, source: "manual", signal }) };
+        outcome.current = { ok: true, result: await service.generateChatSummary({ ...request, source: "manual", attemptId, signal }) };
       } catch (error) {
         outcome.current = { ok: false, error: signal.aborted ? cancelled("Summary generation was cancelled.") : error };
         throw error;
@@ -115,7 +186,9 @@ export class ChatSummaryService {
 
   getManualSummaryRun(chatId: string): ManualSummaryRunState {
     const run = this.manualRuns.active().find(({ threadId }) => threadId === manualSummaryKey(chatId));
-    return run ? { from: run.owner.from, to: run.owner.to, label: run.owner.label, startedAt: run.startedAt } : null;
+    return run
+      ? { from: run.owner.from, to: run.owner.to, label: run.owner.label, startedAt: run.startedAt, attemptId: run.owner.attemptId }
+      : null;
   }
 
   stopManualSummary(chatId: string): ManualSummaryStopResponse {
@@ -210,29 +283,41 @@ export class ChatSummaryService {
   async generateChatSummary(input: GenerateChatSummaryInput): Promise<GenerateChatSummaryResult> {
     // Auto-summary owns its existing lifecycle in triggerAutoSummary; do not
     // duplicate its events or change their payloads when sharing the generator.
-    if (input.source === "auto") return this.generateRangedSummary(input);
-    this.events?.emit("chat.notification", { chatId: input.chatId, kind: "summary.started", source: "manual" });
+    if (input.source === "auto") {
+      const result = await this.generateRangedSummary(input);
+      return { ...result, attemptId: input.attemptId ?? "" };
+    }
+    const range = resolveSummaryRange(input);
+    const attemptId = this.beginAttempt({
+      chatId: input.chatId,
+      source: "manual",
+      from: range.from,
+      to: range.to,
+      label: range.label,
+      attemptId: input.attemptId,
+    });
     try {
       const result = await this.generateRangedSummary(input);
-      this.events?.emit("chat.notification", {
+      this.finishAttempt(attemptId, {
         chatId: input.chatId,
         kind: "summary.generated",
         source: "manual",
         summaryId: result.chatSummary.id,
         label: result.chatSummary.label,
       });
-      return result;
+      return { ...result, attemptId };
     } catch (error) {
-      this.events?.emit("chat.notification", {
-        chatId: input.chatId,
-        kind: input.signal?.aborted ? "summary.cancelled" : "summary.failed",
-        source: "manual",
-      });
+      this.finishAttempt(
+        attemptId,
+        input.signal?.aborted
+          ? { chatId: input.chatId, kind: "summary.cancelled", source: "manual" }
+          : { chatId: input.chatId, kind: "summary.failed", source: "manual" },
+      );
       throw error;
     }
   }
 
-  private async generateRangedSummary(input: GenerateChatSummaryInput, planSelection?: AutoSummaryPlanSelection): Promise<GenerateChatSummaryResult> {
+  private async generateRangedSummary(input: GenerateChatSummaryInput, planSelection?: AutoSummaryPlanSelection): Promise<Omit<GenerateChatSummaryResult, "attemptId">> {
     input.signal?.throwIfAborted();
     const providerProfileId = input.providerProfileId.trim();
     if (!providerProfileId) {
@@ -382,8 +467,14 @@ export class ChatSummaryService {
         // W7: emit "started" so the badge can show a spinner for the duration of
         // the generation. Emitted only AFTER the enabled/provider/model/enough-
         // messages checks pass — skip paths above stay silent (nothing to see).
-        this.events?.emit("chat.notification", { chatId: chat.id, kind: "summary.started" });
         const label = `T${lastCovered + 1}–T${currentLast}`;
+        const attemptId = this.beginAttempt({
+          chatId: chat.id,
+          source: "auto",
+          from: lastCovered + 1,
+          to: currentLast,
+          label,
+        });
         try {
           const result = await this.generateRangedSummary({
             chatId: chat.id,
@@ -401,18 +492,21 @@ export class ChatSummaryService {
           // W7: notify any open per-chat SSE channel that a background summary landed.
           // `chatSummary` is the just-created record; the null guard is for the type only.
           if (result.chatSummary) {
-            this.events?.emit("chat.notification", {
+            this.finishAttempt(attemptId, {
               chatId: chat.id,
               kind: "summary.generated",
+              source: "auto",
               summaryId: result.chatSummary.id,
               label,
             });
+          } else {
+            this.activeAttempts.delete(attemptId);
           }
         } catch (err) {
           // Surface the failure so the badge stops spinning and the user gets an
           // error toast; re-throw so runExclusive's error handler still logs it
           // (summary.auto.error) as before.
-          this.events?.emit("chat.notification", { chatId: chat.id, kind: "summary.failed" });
+          this.finishAttempt(attemptId, { chatId: chat.id, kind: "summary.failed", source: "auto" });
           throw err;
         }
       },

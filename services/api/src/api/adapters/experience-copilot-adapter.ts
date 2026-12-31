@@ -1,6 +1,6 @@
 import type { ExperienceCopilotRuntimeApi, ExperienceCopilotContextState, ExperienceCopilotCompactResult, ExperienceCopilotTurnDeleteRequest, ExperienceCopilotTurnDeleteResult } from "../contract/experience-copilot-contracts.js";
 import type { StoreContainer, ExperienceCopilotThread, ExperienceCopilotMessage } from "@vibe-tavern/db";
-import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary } from "@vibe-tavern/api-contracts";
+import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary, AgentChatSessionDeleteResult } from "@vibe-tavern/api-contracts";
 import {
   toThreadWire,
   toMetricsWire,
@@ -40,6 +40,7 @@ import {
   streamSidechatTurn,
   type SidechatStreamDeps,
 } from "../../domain/sidechat/sidechat-stream.js";
+import type { SidechatTextAttachmentUploader } from "../../domain/sidechat/sidechat-character-attachments.js";
 import { createSessionTrackerDelegate } from "../../runtime/session/session-runtime-tracker-delegate.js";
 import { createTrackerDelegate } from "../../domain/coauthor/tracker/tracker-delegate.js";
 import type { AgentTurnDeleteTurn } from "../../domain/agent/agent-regenerate.js";
@@ -176,6 +177,8 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     /** CA-4g1 test seam — the describe call the attachment actions' regenerate
      *  routes through (production runs vision-gate's real `describeAttachments`). */
     private readonly attachmentDescribeExecutor?: AttachmentDescribeExecutor,
+    /** Step 5: uploads sidechat `@` character snapshots into the shared asset store. */
+    private readonly uploadTextAttachment?: SidechatTextAttachmentUploader,
   ) {
     super(
       stores.experienceCopilot,
@@ -186,12 +189,6 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     // The resolver is constructed FIRST — the chat-settings pair below
     // receives the same instance the stream wiring uses.
     this.profileResolver = new CopilotProfileResolver(stores);
-    this.chatOwnerLifecycle = createChatOwnerLifecycle({
-      experienceCopilot: stores.experienceCopilot,
-      chatAgentSettings: stores.chatAgentSettings,
-      chats: stores.chats,
-      kindAutoCompactDefault: (kindId) => this.kindAutoCompactDefault(kindId),
-    });
     this.chatSettingsPair = createChatSettingsPair({
       chats: stores.chats,
       chatAgentSettings: stores.chatAgentSettings,
@@ -236,6 +233,11 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
       //  table).
       ...(this.sidechatCompaction !== null ? [["sidechat-ooc", this.sidechatCompaction] as const] : []),
     ]);
+    this.chatOwnerLifecycle = createChatOwnerLifecycle({
+      db: stores.db, experienceCopilot: stores.experienceCopilot, chatAgentSettings: stores.chatAgentSettings,
+      chats: stores.chats, kindAutoCompactDefault: (kindId) => this.kindAutoCompactDefault(kindId),
+      agentRuns: this.agentRuns, compactionKinds: this.compactionKinds, cleanupAttachmentAssets: attachmentAssetCleanup,
+    });
   }
 
   /** The ONE thread → agent-kind resolution (used by the assert step, the
@@ -435,6 +437,9 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
         experienceCopilot: this.stores.experienceCopilot,
       },
       ...this.providerDeps,
+      getCharacterById: (id) => this.stores.characters.getById(id),
+      ...(this.uploadTextAttachment !== undefined ? { uploadTextAttachment: this.uploadTextAttachment } : {}),
+      ...(this.attachmentAssetCleanup !== undefined ? { cleanupAsset: this.attachmentAssetCleanup } : {}),
       resolveProfileForChat: (thread) =>
         this.profileResolver.resolveForChat(thread.chatId, thread.agentKind),
       ...(contextItemsResolver !== undefined ? { resolveContextItems: contextItemsResolver } : {}),
@@ -601,14 +606,14 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
     return this.chatOwnerLifecycle.listSessions(chatId, branchId, kind);
   };
 
-  agentChatStartNewSession = async (
-    chatId: string,
-    branchId: string,
-    kind: string,
-    title?: string,
-  ): Promise<ExperienceCopilotThreadWire> => {
-    return this.chatOwnerLifecycle.startNewSession(chatId, branchId, kind, title);
-  };
+  agentChatStartNewSession = async (chatId: string, branchId: string, kind: string, title?: string): Promise<ExperienceCopilotThreadWire> =>
+    this.chatOwnerLifecycle.startNewSession(chatId, branchId, kind, title);
+
+  experienceCopilotDeleteSession = async (scriptId: string, threadId: string): Promise<AgentChatSessionDeleteResult> =>
+    this.chatOwnerLifecycle.deleteScriptSession(scriptId, threadId);
+
+  agentChatDeleteSession = async (chatId: string, branchId: string, kind: string, threadId: string): Promise<AgentChatSessionDeleteResult> =>
+    this.chatOwnerLifecycle.deleteSession(chatId, branchId, kind, threadId);
 
   // ─── Per-kind model settings (SIDECHAT_PLAN SC-0d) ──────────────────────
 

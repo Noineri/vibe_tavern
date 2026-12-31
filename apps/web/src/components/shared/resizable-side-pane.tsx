@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { usePersistedNumber } from "../../hooks/use-persisted-boolean.js";
 import { cn } from "../../lib/cn.js";
+import { PaneWidthHandle } from "./pane-width-handle.js";
+import { useT } from "../../i18n/context.js";
 
 /**
  * One shared resizable side pane (SIDECHAT_PLAN, SC-16b; slide rework SC-16e)
@@ -10,10 +12,8 @@ import { cn } from "../../lib/cn.js";
  * panel.
  *
  * Owns, so no consumer copies it:
- * - the width drag line on a chosen edge (the GalleryViewer viewport-pan
- *   pattern: mousedown on the 6 px `col-resize` strip → window
- *   mousemove/mouseup with a start ref, so fast pointer travel off the strip
- *   never drops the gesture; `hover:bg-accent/60`, `bg-accent` while held);
+ * - the width drag line on a chosen edge, with pointer capture, keyboard
+ *   resizing, accessible range and a live readout while held;
  * - the width clamp (static min via `usePersistedNumber`, max = half the live
  *   window width, re-clamped on window resize without touching stored intent);
  * - the persisted width (`usePersistedNumber` under the caller's key);
@@ -60,11 +60,20 @@ import { cn } from "../../lib/cn.js";
  * still carries its own `overflow-hidden` + `min-w-0` inside the slider (the
  * sidechat's content column does).
  */
-export interface ResizableSidePaneProps {
+interface PaneWidthControl {
+  readonly width: number;
+  readonly maxWidth: number;
+  readonly label: string;
+  readonly onWidthChange: (width: number) => void;
+  readonly onReset: () => void;
+  readonly alwaysPresent?: boolean;
+  readonly disabled?: boolean;
+  readonly onPresenceChange?: (present: boolean) => void;
+}
+
+interface PaneCommonProps {
   /** Pane presence: false starts the close slide, true mounts and slides in. */
   readonly open: boolean;
-  /** `usePersistedNumber` key for the one shared width preference. */
-  readonly storageKey: string;
   /** Resting width (px) — also the double-click reset target. */
   readonly defaultWidth: number;
   /** Static floor (px) — enforced on read, write, drag and reset. */
@@ -91,6 +100,11 @@ export interface ResizableSidePaneProps {
   /** Test hook for the sliding inner wrapper (the transform-transition seam). */
   readonly slideTestId?: string;
 }
+
+export type ResizableSidePaneProps = PaneCommonProps & (
+  | { readonly storageKey: string; readonly managedWidth?: never }
+  | { readonly storageKey?: never; readonly managedWidth: PaneWidthControl }
+);
 
 /** Plan-settled: the pane never takes more than half the window. */
 const MAX_VIEWPORT_RATIO = 0.5;
@@ -126,10 +140,27 @@ function slideOffsetFor(resizeEdge: "left" | "right"): string {
   return resizeEdge === "left" ? "translateX(100%)" : "translateX(-100%)";
 }
 
-export function ResizableSidePane({
+export function ResizableSidePane(props: ResizableSidePaneProps) {
+  if (props.managedWidth) return <PaneBody {...props} widthControl={props.managedWidth} />;
+  return <PersistedPane {...props} />;
+}
+
+function PersistedPane(props: PaneCommonProps & { readonly storageKey: string }) {
+  const { t } = useT();
+  const [storedWidth, setStoredWidth] = usePersistedNumber(props.storageKey, props.defaultWidth, { min: props.minWidth });
+  const [viewportWidth, setViewportWidth] = useState(readViewportWidth);
+  useEffect(() => {
+    const onResize = () => setViewportWidth(readViewportWidth());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const maxWidth = maxWidthFor(viewportWidth, props.minWidth);
+  const width = Math.min(Math.max(storedWidth, props.minWidth), maxWidth);
+  return <PaneBody {...props} widthControl={{ width, maxWidth, label: t("resize_pane_label"), onWidthChange: setStoredWidth, onReset: () => setStoredWidth(Math.min(Math.max(props.defaultWidth, props.minWidth), maxWidth)) }} />;
+}
+
+function PaneBody({
   open,
-  storageKey,
-  defaultWidth,
   minWidth,
   resizeEdge,
   children,
@@ -139,20 +170,12 @@ export function ResizableSidePane({
   panelTestId,
   resizeHandleTestId,
   slideTestId,
-}: ResizableSidePaneProps) {
-  const [storedWidth, setStoredWidth] = usePersistedNumber(storageKey, defaultWidth, { min: minWidth });
-  const [viewportWidth, setViewportWidth] = useState(readViewportWidth);
-  useEffect(() => {
-    const onResize = () => setViewportWidth(readViewportWidth());
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  const liveMax = maxWidthFor(viewportWidth, minWidth);
-  const paneTarget = Math.min(Math.max(storedWidth, minWidth), liveMax);
-  const paneTargetRef = useRef(paneTarget);
-  paneTargetRef.current = paneTarget;
+  widthControl,
+}: PaneCommonProps & { widthControl: PaneWidthControl }) {
+  const paneTarget = widthControl.width;
+  const paneOpen = widthControl.alwaysPresent || open;
   const openRef = useRef(open);
-  openRef.current = open;
+  openRef.current = paneOpen;
 
   // Mount + slide state: `visible` keeps the pane up while the close slide
   // runs; `slidIn` parks the slider off-screen (false) or at rest (true).
@@ -160,8 +183,13 @@ export function ResizableSidePane({
   // neighbour steps once per open/close and no width transition ever runs
   // (a window resize re-clamps the render without touching stored intent,
   // with no kick/drag/close guards needed).
-  const [visible, setVisible] = useState(open);
+  const [visible, setVisible] = useState(paneOpen);
   const [slidIn, setSlidIn] = useState(false);
+  const presenceCallbackRef = useRef(widthControl.onPresenceChange);
+  presenceCallbackRef.current = widthControl.onPresenceChange;
+  useEffect(() => {
+    presenceCallbackRef.current?.(visible);
+  }, [visible]);
   const [dragging, setDragging] = useState(false);
   const slideRef = useRef<HTMLDivElement>(null);
   const closeTokenRef = useRef(0);
@@ -173,7 +201,7 @@ export function ResizableSidePane({
   // Close glides the slider out while the width HOLDS the target; the
   // unmount (and the width release) waits for the slider's `transitionend`.
   useEffect(() => {
-    if (open) {
+    if (paneOpen) {
       closingRef.current = false;
       closeTokenRef.current += 1;
       window.clearTimeout(closeFallbackRef.current);
@@ -196,7 +224,7 @@ export function ResizableSidePane({
         setVisible(false);
       }
     }, CLOSE_FALLBACK_MS);
-  }, [open, visible]);
+  }, [paneOpen, visible]);
 
   // Paint gate (SC-16e): the slide starts only after the content has painted
   // once. The offset commit above is already in the DOM here, so a
@@ -205,7 +233,7 @@ export function ResizableSidePane({
   // painted frame, never from mount. Skipped while held (the pane tracks the
   // pointer, never the slide) and under reduced motion (instant).
   useEffect(() => {
-    if (!open || !visible || slidIn || dragging || readReducedMotion()) return;
+    if (!paneOpen || !visible || slidIn || dragging || readReducedMotion()) return;
     void slideRef.current?.getBoundingClientRect();
     const kick = window.setTimeout(() => {
       setSlidIn(true);
@@ -213,7 +241,7 @@ export function ResizableSidePane({
     return () => {
       window.clearTimeout(kick);
     };
-  }, [open, visible, slidIn, dragging]);
+  }, [paneOpen, visible, slidIn, dragging]);
 
   // A pending close fallback never outlives the pane (a late fire into the
   // next tree is a cross-test leak under the shared worker pool); the slide
@@ -224,54 +252,6 @@ export function ResizableSidePane({
     },
     [],
   );
-
-  // Border drag (the GalleryViewer viewport-pan pattern, moved here from
-  // `SidechatPanel`): mousedown records the start, window-level move/up
-  // listeners carry the gesture so fast pointer travel off the 6 px strip
-  // never drops it. The width follows the stored value directly (no
-  // transition on the box, none on the slider while held); grabbing
-  // mid-slide snaps the slider to rest so the clip never fights the pointer.
-  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const onDragMove = useCallback(
-    (event: MouseEvent) => {
-      const drag = dragRef.current;
-      if (!drag) return;
-      const delta = resizeEdge === "left" ? drag.startX - event.clientX : event.clientX - drag.startX;
-      const raw = drag.startWidth + delta;
-      const next = Math.min(Math.max(raw, minWidth), maxWidthFor(readViewportWidth(), minWidth));
-      setStoredWidth(next);
-    },
-    [resizeEdge, minWidth, setStoredWidth],
-  );
-  const onDragEnd = useCallback(() => {
-    dragRef.current = null;
-    setDragging(false);
-  }, []);
-  useEffect(() => {
-    if (!dragging) return;
-    window.addEventListener("mousemove", onDragMove);
-    window.addEventListener("mouseup", onDragEnd);
-    return () => {
-      window.removeEventListener("mousemove", onDragMove);
-      window.removeEventListener("mouseup", onDragEnd);
-    };
-  }, [dragging, onDragMove, onDragEnd]);
-  const onDragStart = (event: React.MouseEvent<HTMLDivElement>) => {
-    // A grab landing inside the close slide is dropped: the pane is
-    // unmounting, and cancelling the close is the caller's (open-state)
-    // decision, not the line's.
-    if (event.button !== 0 || closingRef.current) return;
-    event.preventDefault();
-    dragRef.current = { startX: event.clientX, startWidth: paneTargetRef.current };
-    setSlidIn(true);
-    setDragging(true);
-  };
-  // Double-click restores the default through the same clamp/write path as a
-  // drag (the box takes it instantly — width never transitions).
-  const onResizeReset = () => {
-    const next = Math.min(Math.max(defaultWidth, minWidth), maxWidthFor(readViewportWidth(), minWidth));
-    setStoredWidth(next);
-  };
 
   const onSlideTransitionEnd = (event: React.TransitionEvent<HTMLElement>) => {
     if (event.target !== event.currentTarget || event.propertyName !== "transform") return;
@@ -304,7 +284,7 @@ export function ResizableSidePane({
   // paint gate kicks it to rest — except while held, when it sits at rest
   // with no transition and the box tracks the pointer in real time.
   const renderedWidth = closedHidden ? 0 : paneTarget;
-  const sliderTransform = dragging || slidIn ? undefined : slideOffsetFor(resizeEdge);
+  const sliderTransform = widthControl.alwaysPresent || dragging || slidIn ? undefined : slideOffsetFor(resizeEdge);
   return (
     <aside
       data-testid={panelTestId}
@@ -315,16 +295,20 @@ export function ResizableSidePane({
       // are inert without a flex display and stay put in both frames.
       className={cn("relative shrink-0 flex-col", closedHidden ? "hidden" : "flex", className)}
     >
-      {/* Width drag strip on the resize edge (`col-resize`); double-click resets. */}
-      <div
-        data-testid={resizeHandleTestId}
-        onMouseDown={onDragStart}
-        onDoubleClick={onResizeReset}
-        className={cn(
-          "absolute top-0 bottom-0 z-10 w-1.5 cursor-col-resize select-none",
-          resizeEdge === "left" ? "left-0" : "right-0",
-          dragging ? "bg-accent" : "bg-transparent hover:bg-accent/60",
-        )}
+      <PaneWidthHandle
+        edge={resizeEdge}
+        width={paneTarget}
+        minWidth={minWidth}
+        maxWidth={widthControl.maxWidth}
+        label={widthControl.label}
+        disabled={!paneOpen || widthControl.disabled}
+        testId={resizeHandleTestId}
+        onWidthChange={widthControl.onWidthChange}
+        onReset={widthControl.onReset}
+        onDraggingChange={(active) => {
+          if (active) setSlidIn(true);
+          setDragging(active);
+        }}
       />
       {/* Clip frame for the slide (the aside itself never clips — see header). */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">

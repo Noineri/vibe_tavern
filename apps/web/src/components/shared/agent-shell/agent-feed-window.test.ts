@@ -139,15 +139,17 @@ describe("agent-feed-window — render units (AFP-3)", () => {
   it("keeps attachment-only carrier bodies but omits every truly empty body without losing its events", () => {
     const attached = carrier("attached", EMPTY_CALLS);
     attached.attachments = [{ id: "attachment", type: "image", assetId: "asset", mimeType: "image/png", name: "photo.png", sizeBytes: 100 }];
+    const promptOnly = message({ id: "prompt-only", content: "" });
+    promptOnly.promptAttachments = [{ presetId: "p1", displayName: "Preset", promptText: "<preset_structure/>" }];
     const model = buildAgentFeedModel({
       messages: [message({ id: "empty-user", content: "" }),
-        message({ id: "empty-assistant", role: "assistant", content: "" }), attached],
+        message({ id: "empty-assistant", role: "assistant", content: "" }), attached, promptOnly],
       events: [branchForkedEvent("trailing"), rpSyncEvent("anchored", "empty-assistant")],
       liveToolCallIds: EMPTY_AGENT_FEED_LIVE_TOOL_CALL_IDS,
     });
     expect(isNullCarrierMessage(attached)).toBe(false);
     expect(agentFeedUnitIds(agentFeedRenderUnits({ model }))).toEqual([
-      "event:anchored", "msg:attached", "event:trailing",
+      "event:anchored", "msg:attached", "msg:prompt-only", "event:trailing",
     ]);
   });
 

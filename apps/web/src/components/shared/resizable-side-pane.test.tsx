@@ -119,6 +119,14 @@ function paneElement(open: boolean, edge: "left" | "right" = "left") {
   );
 }
 
+function startDrag(handle: HTMLElement, clientX: number): void {
+  let captured = false;
+  handle.setPointerCapture = () => { captured = true; };
+  handle.hasPointerCapture = () => captured;
+  handle.releasePointerCapture = () => { captured = false; };
+  fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX });
+}
+
 /** Drain the paint-gate slide kick `setTimeout(0)` inside `act` (a resolved-state wait, never a sleep). */
 async function flushKick() {
   await act(async () => {
@@ -243,7 +251,7 @@ describe("resizable-side-pane — drag line (SC-16b)", () => {
     await flushKick();
     const pane = utils.getByTestId(PANE);
 
-    fireEvent.mouseDown(utils.getByTestId(RESIZE), { button: 0, clientX: 600 });
+    startDrag(utils.getByTestId(RESIZE), 600);
     // Was (SC-16b): the transition lived on the pane's width. Now (SC-16e):
     // the box never transitions; the slider drops its transform transition
     // while held and sits at rest so the clip never fights the pointer.
@@ -253,9 +261,9 @@ describe("resizable-side-pane — drag line (SC-16b)", () => {
     expect(classTokens(slide).includes("transition-none")).toBe(true);
     expect(slide.style.transform).toBe("");
     // Drag left grows the left-edge pane with the pointer, no lag.
-    fireEvent.mouseMove(window, { clientX: 500 });
+    fireEvent.pointerMove(utils.getByTestId(RESIZE), { pointerId: 1, clientX: 500 });
     expect(pane.style.width).toBe("500px");
-    fireEvent.mouseUp(window);
+    fireEvent.pointerUp(utils.getByTestId(RESIZE), { pointerId: 1 });
 
     expect(classTokens(utils.getByTestId(SLIDE)).includes("transition-none")).toBe(false);
     expect(classTokens(utils.getByTestId(SLIDE))).toContain("transition-[transform_0.25s_ease-out]");
@@ -279,9 +287,9 @@ describe("resizable-side-pane — drag line (SC-16b)", () => {
     await flushKick();
     const pane = utils.getByTestId(PANE);
 
-    fireEvent.mouseDown(utils.getByTestId(RESIZE), { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 0 });
-    fireEvent.mouseUp(window);
+    startDrag(utils.getByTestId(RESIZE), 600);
+    fireEvent.pointerMove(utils.getByTestId(RESIZE), { pointerId: 1, clientX: 0 });
+    fireEvent.pointerUp(utils.getByTestId(RESIZE), { pointerId: 1 });
     expect(pane.style.width).toBe("512px");
     expect(localStorage.getItem(WIDTH_KEY)).toBe("512");
   });
@@ -292,9 +300,9 @@ describe("resizable-side-pane — drag line (SC-16b)", () => {
     const pane = utils.getByTestId(PANE);
     expect(pane.style.width).toBe("400px");
 
-    fireEvent.mouseDown(utils.getByTestId(RESIZE), { button: 0, clientX: 600 });
-    fireEvent.mouseMove(window, { clientX: 700 });
-    fireEvent.mouseUp(window);
+    startDrag(utils.getByTestId(RESIZE), 600);
+    fireEvent.pointerMove(utils.getByTestId(RESIZE), { pointerId: 1, clientX: 700 });
+    fireEvent.pointerUp(utils.getByTestId(RESIZE), { pointerId: 1 });
     expect(pane.style.width).toBe("500px");
     expect(localStorage.getItem(WIDTH_KEY)).toBe("500");
   });
@@ -410,5 +418,42 @@ describe("resizable-side-pane — keepMounted collapse (SC-16c)", () => {
     expect(utils.getByTestId(SLIDE).style.transform).toBe("");
     expect(classTokens(pane).includes("hidden")).toBe(false);
     expect(utils.getByTestId(RESIZE)).toBeDefined();
+  });
+});
+
+
+describe("resizable-side-pane � managed width", () => {
+  it("keeps a present pane at the supplied width without writing storage", () => {
+    const changes: number[] = [];
+    let resets = 0;
+    const managedWidth = {
+      width: 430, maxWidth: 600, label: "Resize sidebar", alwaysPresent: true,
+      onWidthChange: (width: number) => changes.push(width),
+      onReset: () => { resets += 1; },
+    };
+    const view = render(<ResizableSidePane open={false} defaultWidth={400} minWidth={220} resizeEdge="right" managedWidth={managedWidth} panelTestId={PANE}>content</ResizableSidePane>);
+    expect(view.getByTestId(PANE).style.width).toBe("430px");
+    const handle = view.getByRole("separator", { name: "Resize sidebar" });
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(changes).toEqual([440]);
+    fireEvent.keyDown(handle, { key: "Enter" });
+    expect(resets).toBe(1);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("reports presence on mount and only after the close slide settles", async () => {
+    const presence: boolean[] = [];
+    const managedWidth = { width: 400, maxWidth: 600, label: "Resize", onWidthChange: () => {}, onReset: () => {}, onPresenceChange: (present: boolean) => presence.push(present) };
+    const pane = (open: boolean) => <ResizableSidePane open={open} defaultWidth={400} minWidth={320} resizeEdge="left" managedWidth={managedWidth} panelTestId={PANE} slideTestId={SLIDE}>content</ResizableSidePane>;
+    const view = render(pane(false));
+    expect(presence).toEqual([false]);
+    view.rerender(pane(true));
+    await flushKick();
+    expect(presence).toEqual([false, true]);
+    view.rerender(pane(false));
+    expect(view.getByTestId(PANE).style.width).toBe("400px");
+    expect(presence).toEqual([false, true]);
+    endSlideTransition(view.getByTestId(SLIDE), "transform");
+    expect(presence).toEqual([false, true, false]);
   });
 });

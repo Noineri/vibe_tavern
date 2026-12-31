@@ -125,6 +125,16 @@ describe('agent attachment routes (CA-4d1)', () => {
       expect(Object.hasOwn(stored!, 'summaryTokenCount')).toBe(false);
     }
   });
+  test('encoded attachment IDs update the selected file without touching its neighbor', async () => {
+    const harness = await setup();
+    const selected = { ...await harness.file(), id: 'folder/file' };
+    const neighbor = { ...await harness.file(), id: 'file' };
+    const message = await harness.seed([selected, neighbor]);
+    const response = await harness.request(message.id, encodeURIComponent(selected.id), 'include-in-prompt', harness.json({ includeInPrompt: false }, 'PATCH'));
+    expect(response.status).toBe(200);
+    expect(await harness.stores.experienceCopilot.findMessageAttachment(message.id, selected.id)).toEqual({ ...selected, includeInPrompt: false });
+    expect(await harness.stores.experienceCopilot.findMessageAttachment(message.id, neighbor.id)).toEqual(neighbor);
+  });
   test('include validates a boolean rather than silently changing state', async () => {
     const h = await setup();
     const file = await h.file();

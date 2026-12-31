@@ -573,8 +573,8 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 		return await importExportModule.exportCharacter(this.importExportDeps, characterId);
 	}
 
-	async exportChatJsonl(chatId: string): Promise<string> {
-		return await importExportModule.exportChatJsonl(this.importExportDeps, chatId);
+	async exportChat(chatId: string, format: import("@vibe-tavern/domain").ChatExportFormat): Promise<import("@vibe-tavern/domain").ChatExportOutput> {
+		return await importExportModule.exportChat(this.importExportDeps, chatId, format);
 	}
 
 	async exportPromptTrace(traceId: string): Promise<PromptTraceRecordDto> {

@@ -27,6 +27,7 @@ import { withLiveReasoning, type TurnCaption } from "./agent-turn-captions.js";
 import { MessageReasoning } from "../../chat/MessageReasoning.js";
 import { AgentEmptyState } from "./AgentEmptyState.js";
 import { useT } from "../../../i18n/context.js";
+import { cn } from "../../../lib/cn.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
 import { buildAgentFeedModel, memoizedAgentFeedModel, EMPTY_AGENT_FEED_EVENTS, EMPTY_AGENT_FEED_LIVE_TOOL_CALL_IDS } from "./agent-feed-model.js";
@@ -36,6 +37,8 @@ import { useOptionalAgentFeedUiStateStore, useAgentFeedDisclosure } from "./agen
 const EMPTY: AgentToolActivity[] = [];
 const EMPTY_FEED: AgentFeedEntry[] = [];
 const EMPTY_ATTACHMENTS: readonly Attachment[] = [];
+const EMPTY_PENDING_PROMPT_PRESETS: readonly { presetId: string; displayName: string }[] = [];
+const EMPTY_PENDING_CHARACTER_FILES: readonly { characterId: string; fileName: string }[] = [];
 const EMPTY_MESSAGES: ExperienceCopilotMessageWire[] = [];
 const EMPTY_HIDDEN_IDS: ReadonlySet<string> = new Set();
 // Virtuoso requires a positive inverse index. This is coordinate headroom,
@@ -70,6 +73,8 @@ export interface AgentMessageListProps {
   renderEventSummary?: (event: AgentFeedEventSummary) => ReactNode;
   pendingUserContent: string;
   pendingUserAttachments?: readonly Attachment[];
+  pendingUserPromptPresets?: readonly { presetId: string; displayName: string }[];
+  pendingUserCharacterFiles?: readonly { characterId: string; fileName: string }[];
   isSending?: boolean;
   isRegenerating?: boolean;
   hiddenRegeneratedIds?: readonly string[] | null;
@@ -93,6 +98,8 @@ export interface AgentMessageListProps {
 export function AgentMessageList({
   kind, threadId, messages: legacyMessages = EMPTY_MESSAGES, pageWindows, renderEventSummary, searchNavigation,
   pendingUserContent, pendingUserAttachments = EMPTY_ATTACHMENTS,
+  pendingUserPromptPresets = EMPTY_PENDING_PROMPT_PRESETS,
+  pendingUserCharacterFiles = EMPTY_PENDING_CHARACTER_FILES,
   isSending = false, isRegenerating = false, hiddenRegeneratedIds = null,
   onAnswer, pendingAskAnswer = null, pendingPermissionAnswer = null,
   turnRow, onEditLast, onEditAssistant, turnFailure = null, onRetryTurn,
@@ -163,7 +170,11 @@ export function AgentMessageList({
   }, [visibleMessages, activeHiddenIds, isRegenerating, lastUserVisibleIndex]);
   const hideActive = isRegenerating || activeHiddenIds.size > 0;
   const hasPendingText = liveText.trim().length > 0;
-  const hasPendingUserContent = pendingUserContent.trim().length > 0 || pendingUserAttachments.length > 0;
+  const hasPendingUserContent =
+    pendingUserContent.trim().length > 0
+    || pendingUserAttachments.length > 0
+    || pendingUserPromptPresets.length > 0
+    || pendingUserCharacterFiles.length > 0;
   const hasLiveReasoning = liveReasoning.trim().length > 0;
   const liveTurnHasVisibleText = useMemo(() => {
     if (hasPendingUserContent) return false;
@@ -182,7 +193,13 @@ export function AgentMessageList({
   // the old flex-column caption/message pair would acquire a new 12px gap.
   const historyUnits = useMemo(() => agentFeedRenderUnits({ model, hiddenMessageIds: hiddenIds, hideTrailingAnchors: hideActive }).filter((unit) => {
     if (unit.kind === "caption") return hostTitle !== null && (unit.slotId === "trailing" || model.anchoredIds.has(unit.slotId));
-    if (unit.kind === "message") return unit.message.content.trim().length > 0 || (unit.message.attachments?.length ?? 0) > 0;
+    if (unit.kind === "message") {
+      return (
+        unit.message.content.trim().length > 0
+        || (unit.message.attachments?.length ?? 0) > 0
+        || (unit.message.role === "user" && (unit.message.promptAttachments?.length ?? 0) > 0)
+      );
+    }
     return true;
   }), [model, hiddenIds, hideActive, hostTitle !== null]);
   // DMT-32: every permission request this thread currently renders anywhere —
@@ -329,10 +346,13 @@ export function AgentMessageList({
     if (historical !== undefined) return historical;
     const unit = unitById.get(id)!;
     let node: ReactNode;
-    if (unit.kind === "pending-user") node = <AgentMessageBlock messageMarkup={messageMarkup} message={syntheticAgentMessage({
-      id: PENDING_USER_MESSAGE_ID, threadId, role: "user", content: pendingUserContent,
-      ...(pendingUserAttachments.length ? { attachments: pendingUserAttachments } : {}),
-    })} />;
+    if (unit.kind === "pending-user") node = <AgentMessageBlock messageMarkup={messageMarkup}
+      pendingPromptPresets={pendingUserPromptPresets}
+      pendingCharacterFiles={pendingUserCharacterFiles}
+      message={syntheticAgentMessage({
+        id: PENDING_USER_MESSAGE_ID, threadId, role: "user", content: pendingUserContent,
+        ...(pendingUserAttachments.length ? { attachments: pendingUserAttachments } : {}),
+      })} />;
     else if (unit.kind === "live-caption") node = <AgentHostCaption title={hostTitle!} reasoning={hasLiveReasoning ? liveReasoning : null} stateKey={unit.unitId} />;
     else if (unit.kind === "live-reasoning") node = <div className="flex flex-wrap items-center gap-2.5" data-role="assistant" data-testid="copilot-pending-reasoning-row">
       <MessageReasoning reasoning={liveReasoning} reasoningDurationMs={null} variant="inline" open={fallbackReasoning.open} onOpenChange={fallbackReasoning.toggle} />
@@ -354,7 +374,7 @@ export function AgentMessageList({
       }
     } else return null;
     return <div className="px-4 pt-3">{node}</div>;
-  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, hostTitle,
+  }, [historyNodes, unitById, messageMarkup, threadId, pendingUserContent, pendingUserAttachments, pendingUserPromptPresets, pendingUserCharacterFiles, hostTitle,
     hasLiveReasoning, liveReasoning, fallbackReasoning.open, fallbackReasoning.toggle, liveText, turnFailure,
     visibleMessages, isSending, onRetryTurn, activityById, liveToolActivities, kind, anchorCtx, feedById]);
 
@@ -367,7 +387,10 @@ export function AgentMessageList({
   if (isEmpty) return <><AgentFeedFeedback />{renderNavigation(null)}<AgentEmptyState kind={kind} title={emptyTitle ?? t("agent_title")} sub={emptySub ?? t("agent_subtitle")}
     icon={emptyIcon} starterKeys={starterKeysOverride} handoffRow={handoffRow} onStarterPick={onStarterPick} /></>;
   return (
-    <div data-testid="copilot-message-list" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div
+      data-testid="copilot-message-list"
+      className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col", kind === SIDECHAT_AGENT_KIND && "sidechat-user-message-scope")}
+    >
       <AgentFeedScroller resetKey={sessionKey} displayIds={displayIds} partition={partition} renderItem={renderItem}
         firstItemIndex={pageWindows ? INVERSE_INDEX_ORIGIN + firstCoordinate : undefined}
         topSpacerHeight={0} overlay={renderNavigation} onScrollIntent={searchNavigation?.search.cancelReveal}

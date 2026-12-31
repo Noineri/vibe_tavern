@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { experienceCopilotThreadSchema } from "./experience-copilot-schema.js";
 
 /**
  * Body for `POST /api/agent/chats/:chatId/branches/:branchId/:kind/session`
@@ -14,3 +15,19 @@ export const agentChatSessionCreateSchema = z
   })
   .strict();
 export type AgentChatSessionCreateRequest = z.infer<typeof agentChatSessionCreateSchema>;
+
+/**
+ * Wire result for
+ * `DELETE /api/agent/chats/:chatId/branches/:branchId/:kind/sessions/:threadId`:
+ * authoritative surviving list and reconciled active session for the exact
+ * triple after deleting one session.
+ */
+export const agentChatSessionDeleteResultSchema = z
+  .object({
+    deletedThreadId: z.string(),
+    wasActive: z.boolean(),
+    sessions: z.array(experienceCopilotThreadSchema),
+    activeThread: experienceCopilotThreadSchema.nullable(),
+  })
+  .strict();
+export type AgentChatSessionDeleteResult = z.infer<typeof agentChatSessionDeleteResultSchema>;

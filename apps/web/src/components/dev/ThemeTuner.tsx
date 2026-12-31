@@ -1028,7 +1028,7 @@ function Editor({
     <div className="tt-editor-inner">
       <div className="tt-ed-name">{name}</div>
       <div className="tt-ed-hint">{hint}</div>
-      <ColorFields color={color} onChange={onChange} />
+      <ColorFields color={color} onChange={onChange} allowAlpha={name === "--user-bg"} />
       <CommentField
         value={comment}
         suggest={describeColor(color)}
@@ -1044,10 +1044,10 @@ function Editor({
 /** Shared color controls (preview + native picker + L/C/H/A sliders), reused by
  *  both the token Editor and the BlobEditor. */
 function ColorFields({
-  color, onChange,
-}: { color: OkColor; onChange: (patch: Partial<OkColor>) => void }) {
+  color, onChange, allowAlpha = false,
+}: { color: OkColor; onChange: (patch: Partial<OkColor>) => void; allowAlpha?: boolean }) {
   const hex = oklchToHex(color.l, color.c, color.h);
-  const hasAlpha = color.a != null;
+  const hasAlpha = allowAlpha || color.a != null;
 
   // Slider track gradients, recomputed from the current color.
   const gradL = useMemo(() => {
@@ -1553,7 +1553,7 @@ function Preview({
               <span className="tt-msg-user-name">Noi</span>
               <span className="tt-msg-avatar">N</span>
             </div>
-            <div className="tt-msg-user-body">
+            <div className="tt-msg-user-body user-message-fill rp-user-message-fill">
               <div className="tt-msg-user-content"><Markdown text={SAMPLE_USER} /></div>
             </div>
             <div className="tt-msg-user-meta">05:16 · 35 токенов</div>

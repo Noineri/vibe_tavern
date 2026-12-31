@@ -15,6 +15,7 @@ import { useAgentController, type AgentSendOptions } from "./use-agent-controlle
 import { useAgentThreadRefresh } from "./use-agent-thread-refresh.js";
 import { useAgentShellFeed } from "./use-agent-shell-feed.js";
 import { useAgentSessionAuthority } from "./use-agent-session-authority.js";
+import { useAgentSessionDelete } from "./use-agent-session-delete.js";
 import { AgentEventDetailProvider } from "./agent-event-detail.js";
 import { AgentFeedFeedbackProvider } from "./agent-feed-scroller.js";
 import { useVisibleAgentThread } from "../../../lib/agent-run-visibility.js";
@@ -38,6 +39,7 @@ import { useAgentCallDirector } from "./use-agent-call-director.js";
 import { AgentShellTabButton } from "./AgentShellTabButton.js";
 import { AgentShellDesktopTwoPane } from "./desktop-two-pane.js";
 import { useAgentContextLinks } from "./use-agent-context-links.js";
+import { useAgentCharacterAttachments } from "./use-agent-character-attachments.js";
 
 /**
  * AgentShell (AGENT_SHELL_PLAN AS-6b2) — the GENERIC two-pane agent surface
@@ -134,6 +136,7 @@ function AgentShellSession({
   // feed renders exactly as today.
   const [events, setEvents] = useState<AgentThreadEventWire[]>([]);
   const [sessions, setSessions] = useState<ExperienceCopilotThreadWire[]>([]);
+  const deletedIdsRef = useRef<Set<string>>(new Set());
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [mentionCatalog, setMentionCatalog] = useState<MentionAutocompleteItem[]>([]);
@@ -246,6 +249,17 @@ function AgentShellSession({
 
   const { contextLinks, setContextLinks, pinnedContext, handlePinContext, handleUnpinContext, clearSubmittedPresets } =
     useAgentContextLinks(threadId, transport, catalog);
+  const characterAttachments = useAgentCharacterAttachments(ownerKey, threadId, catalog);
+  const handleSelectMention = useCallback(
+    (item: MentionAutocompleteItem) => {
+      if (host.characterAttachmentMode === "file" && item.targetType === "character") {
+        characterAttachments.addCharacter(item);
+        return;
+      }
+      handlePinContext(item);
+    },
+    [host.characterAttachmentMode, characterAttachments.addCharacter, handlePinContext],
+  );
 
   // ── Toolbar modal open state (AP-27: the gear opens the settings summary,
   //  the profile modal is its child now) ───────────────────────────────────
@@ -336,6 +350,21 @@ function AgentShellSession({
     }
   }, [transport]);
 
+  // The active + archived list loads alongside the active session and refreshes
+  // after switches and creation. Newer reads supersede older snapshots, including
+  // the mount read started before an automatic session creation finishes.
+  const sessionListSequence = useRef(0);
+  const fetchSessions = useCallback(async () => {
+    const sequence = ++sessionListSequence.current;
+    try {
+      const list = await transport.listSessions(ownerRef.current);
+      if (sequence !== sessionListSequence.current) return;
+      setSessions(list.filter((session) => !deletedIdsRef.current.has(session.id)));
+    } catch {
+      // Best-effort: retain the last-known list on a transient failure.
+    }
+  }, [ownerKey, transport]);
+
   // ── Session load (mount + retry) ─────────────────────────────────────────
   const loadSession = useCallback(async () => {
     const current = beginSessionOperation();
@@ -362,6 +391,10 @@ function AgentShellSession({
         }
         const thread = await transport.startSession(ownerRef.current);
         if (!current(thread.id)) return;
+        // Publish the POST result immediately, even if the list refresh fails;
+        // a newer list request also invalidates the pre-creation snapshot.
+        setSessions((sessions) => [thread, ...sessions.filter((session) => session.id !== thread.id)]);
+        void fetchSessions();
         setThreadId(thread.id);
         setContextLinks(thread.contextLinks ?? []); // CX-6: a fresh thread has no pins
         setThreadTodo(thread.todo); // TAG-8 (restored PM-7): a fresh thread has no checklist
@@ -373,20 +406,7 @@ function AgentShellSession({
     } finally {
       if (current()) setSessionLoading(false);
     }
-  }, [ownerKey, transport, fetchEvents, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
-
-  // Session list (active + archived) for the switcher. Fetched in parallel with
-  // `loadSession` on mount, then refetched after every switch/new so the active
-  // indicator and archived set stay current.
-  const fetchSessions = useCallback(async () => {
-    try {
-      const list = await transport.listSessions(ownerRef.current);
-      setSessions(list);
-    } catch {
-      // Best-effort session-list fetch — a transient list failure leaves the
-      // switcher with its last-known sessions rather than surfacing an error.
-    }
-  }, [ownerKey, transport]);
+  }, [ownerKey, transport, fetchEvents, fetchSessions, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
 
   // Hosts hydrate durable reviews once this load resolves their thread id;
   // their async preparation barrier also protects a send before that read ends.
@@ -437,6 +457,7 @@ function AgentShellSession({
     model,
     onTurnSettled: handleTurnSettled,
     onPromptAttachmentsSent: clearSubmittedPresets,
+    onCharacterAttachmentsSaved: characterAttachments.consumeActiveSubmit,
     onMetrics: copilotContext.applyMetrics,
     applyPlanToolResult: agentPlan.applyToolResult, // PM-6: `plan` tool results → the plan cache
     threadTodo, // TAG-7 (restored PM-7): seeds the session-scoped todo panel state (mount/switch)
@@ -559,6 +580,11 @@ function AgentShellSession({
     },
     [fetchSessions, transport, t],
   );
+  const sessionDelete = useAgentSessionDelete({
+    kind, ownerRef, transport, sessions, threadId, isPagedFeed, isSending: ctrl.isSending,
+    deletedIdsRef, beginSessionOperation, setThreadId, setContextLinks, setThreadTodo,
+    setMessages, setEvents, setSessions, fetchEvents, fetchSessions, loadSession, t,
+  });
 
   // ── Mobile Chat/Edit tab: proposal auto-switch + E6 dirty pulse ─────────
   const { activeTab, setActiveTab, editTabPulse } = useAgentShellMobileTab(kind, threadId, isMobile, editTabDirty);
@@ -589,6 +615,7 @@ function AgentShellSession({
       handleActivate={handleActivate}
       handleNewSession={handleNewSession}
       handleRenameSession={handleRenameSession}
+      sessionDelete={transport.deleteSession !== undefined ? sessionDelete : undefined}
       setSettingsModalOpen={setSettingsModalOpen}
       profileChip={
         <AgentProfileChip
@@ -614,8 +641,9 @@ function AgentShellSession({
       modelCaption={ownModelCaption}
       catalog={catalog}
       pinnedContext={pinnedContext}
-      handlePinContext={handlePinContext}
+      handlePinContext={handleSelectMention}
       handleUnpinContext={handleUnpinContext}
+      characterAttachments={host.characterAttachmentMode === "file" ? characterAttachments : undefined}
       onStarterPick={handleStarterPick}
       emptyPresentation={emptyPresentation}
       starterKeysOverride={starterKeys}

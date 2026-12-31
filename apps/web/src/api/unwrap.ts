@@ -4,14 +4,19 @@ export type RpcResponse = { ok: boolean; status: number; json(): Promise<unknown
 
 /** Shape of an error response body returned by the API. */
 export interface RpcErrorBody {
-  error?: string | { message?: string; code?: string; details?: { category?: ProviderErrorCategory } };
+  error?: string | { message?: string; code?: string; details?: { category?: ProviderErrorCategory; reason?: string } };
 }
 
 /** A failed RPC call carrying its HTTP status — callers that branch on the
  *  status (e.g. the instruction-template auto-number retry on 409) can;
  *  everything else keeps treating it as a plain `Error` with a message. */
 export class RpcError extends Error {
-  constructor(message: string, readonly status: number, readonly providerCategory?: ProviderErrorCategory) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly providerCategory?: ProviderErrorCategory,
+    readonly reason?: string,
+  ) {
     super(message);
     this.name = "RpcError";
   }
@@ -57,5 +62,6 @@ export function errorFromBody(errorBody: RpcErrorBody | null, status: number): E
   }
   const message = typeof error === "string" ? error : error?.message || `Request failed: ${status}`;
   const category = typeof error === "object" && typeof error?.details?.category === "string" ? error.details.category : undefined;
-  return new RpcError(message, status, category);
+  const reason = typeof error === "object" && typeof error?.details?.reason === "string" ? error.details.reason : undefined;
+  return new RpcError(message, status, category, reason);
 }

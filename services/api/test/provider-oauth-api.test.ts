@@ -14,8 +14,8 @@
  *
  * No real account and no live OpenAI traffic: the provider is a fixture at
  * the flow manager's injected `fetch` boundary, and the default vault is an
- * in-memory double (the flagship completion test keeps the real protected
- * vault end to end). Responses are parsed with the SO-13 wire schemas, so a
+ * in-memory double (the flagship uses the real vault and disk publication;
+ * native Windows ACLs are pinned in provider-oauth-vault.test). Responses are parsed with the SO-13 wire schemas, so a
  * shape drift fails the test before an assertion does.
  *
  * Test fixtures are fork #1 of services/api/test/openai-plan-oauth.test.ts
@@ -38,7 +38,6 @@ import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE, SIWC_SCOPES } from "@vibe-tav
 import { createStoreContainer, ProviderOAuthStore, type StoreContainer } from "@vibe-tavern/db";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
 import {
-  createProviderOAuthVault,
   type ProviderOAuthCredentialRecord, type ProviderOAuthVault,
 } from "../src/domain/providers/siwc/provider-oauth-vault.js";
 import { FLOW_TTL_MS } from "../src/domain/providers/siwc/openai-plan-oauth.js";
@@ -46,6 +45,7 @@ import { createApp } from "../src/server/app-factory.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
 import { testFetch } from "./test-fetch-seam.js";
+import { createFixtureVault } from "./provider-oauth-vault-io-fixture.js";
 
 guardModelDiscovery("api.openai.com");
 
@@ -187,7 +187,7 @@ async function makeHarness(options: { realVault?: boolean } = {}): Promise<Harne
   const root = await mkdtemp(join(tmpdir(), "vt-provider-oauth-api-"));
   const stores = await createStoreContainer(":memory:", root);
   const oauth = new ProviderOAuthStore(stores.db);
-  const vault = options.realVault === true ? withStoredCount(createProviderOAuthVault(root)) : memoryVault();
+  const vault = options.realVault === true ? withStoredCount(createFixtureVault(root).vault) : memoryVault();
   const nonceHolder: { nonce: string } = { nonce: "unfilled" };
   const provider = createProviderDouble([EC_KEY.publicJwk], () => signJwt(EC_KEY, idTokenClaims(nonceHolder.nonce)));
   let now = NOW;
@@ -501,9 +501,21 @@ describe("provider oauth routes — completed sign-in", () => {
     const h = await makeHarness({ realVault: true });
     const { cookie, login } = await issuedSession(h);
     const { authorize, port } = await driveToAuthorize(h, cookie, login);
+    // A 200 alone is not success: the listener's wrong-state retry page also
+    // returns 200 and leaves the flow waiting. The valid callback must still
+    // settle the same attempt after that non-consuming request.
+    const wrongState = new URL(authorize);
+    wrongState.searchParams.set("state", "foreign-state");
+    const retry = await completeCallback(wrongState, port);
+    expect(await retry.text()).toContain("sign-in was not completed");
+    const waiting = providerOAuthFlowStatusSchema.parse(
+      await (await loopback(h, `/api/providers/oauth/openai/login/${login.flowId}/status`, { headers: asSession(cookie) })).json(),
+    );
+    expect(waiting).toEqual({ status: "waiting", flowId: login.flowId });
     const finish = await completeCallback(authorize, port);
     expect(finish.status).toBe(200);
     const page = await finish.text();
+    expect(page).toContain("sign-in complete. You can close this tab and return to Vibe Tavern.");
     expect(page).not.toContain("window.opener");
     expect(page).not.toContain(ACCESS_TOKEN);
     const status = providerOAuthFlowStatusSchema.parse(

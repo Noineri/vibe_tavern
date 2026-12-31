@@ -34,6 +34,9 @@ import {
 } from "@vibe-tavern/domain";
 import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { ObjectiveService } from "../src/domain/insights/objective-service.js";
+import { createInsightsRoutes } from "../src/api/routes/insights.js";
+import type { InsightsRuntimeApi } from "../src/api/contract/runtime-api.js";
+import { strictTestDouble } from "./strict-test-double.js";
 import { unusedObjectiveDeps } from "./objective-service-fixture.js";
 import {
   STORY_DECK_FOREIGN_GOALS_CODE,
@@ -423,6 +426,37 @@ describe("service: insertNextEvent (R3)", () => {
 });
 
 describe("service + observer: follow-back (3a — a completed goal advances the plan, no model call)", () => {
+  test("encoded projected goal IDs select the stored goal and preserve its neighbor", async () => {
+    const { chatId, branchA } = await makeWorld();
+    await storyPlanSync.applyPlan(chatId, branchA, planOf([
+      task("folder/goal", "Selected", "", "active"),
+      task("goal", "Neighbor", "", "pending"),
+    ]));
+    const runtime = strictTestDouble<InsightsRuntimeApi>({
+      updateObjectiveShortTermGoal: async (rawChatId, goalId, body) => {
+        await objectiveService.updateShortTermGoal(brandId<ChatId>(rawChatId), goalId, body);
+        return {};
+      },
+      deleteObjectiveShortTermGoal: async (rawChatId, goalId) => {
+        await objectiveService.deleteShortTermGoal(brandId<ChatId>(rawChatId), goalId);
+        return {};
+      },
+    }, "projected goal runtime");
+    const app = createInsightsRoutes(runtime);
+    const path = `/api/chats/${chatId}/insights/objective/short-term/${encodeURIComponent("folder/goal")}`;
+    const updated = await app.request(path, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ description: "Updated selected" }),
+    });
+    expect(updated.status).toBe(200);
+    expect((await readState(chatId)).shortTermGoals.map((goal) => [goal.id, goal.description])).toEqual([
+      ["folder/goal", "Updated selected"], ["goal", "Neighbor"],
+    ]);
+    const deleted = await app.request(path, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect((await readState(chatId)).shortTermGoals.map((goal) => goal.id)).toEqual(["goal"]);
+  });
+
   test("a manual tracker edit flows back into the projected branch's plan", async () => {
     const { chatId, branchA } = await makeWorld();
     await storyPlanSync.applyPlan(chatId, branchA, planOf([task("t1", "Reach the gates", "", "active"), task("t2", "Lift the siege", "", "pending")]));

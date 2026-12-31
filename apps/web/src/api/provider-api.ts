@@ -12,6 +12,7 @@ import {
 import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, OpenRouterModelPreferences, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
 import { client, getGatewayBaseUrl } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
+import { opaquePathSegment } from "./path-segment.js";
 
 const planOAuth = client.api.providers.oauth.openai;
 const cookieInit = { credentials: "include", cache: "no-store" } as const;
@@ -299,12 +300,12 @@ export async function listProviderModelSettings(providerProfileId: string): Prom
 }
 
 export async function getProviderModelSettings(providerProfileId: string, modelId: string): Promise<ProviderModelSettingsRecord | null> {
-  const response = await client.api.providers[":providerId"]["model-settings"][":modelId"].$get({ param: { providerId: providerProfileId, modelId } });
+  const response = await client.api.providers[":providerId"]["model-settings"][":modelId"].$get({ param: { providerId: providerProfileId, modelId: opaquePathSegment(modelId) } });
   return unwrapRpc(response);
 }
 
 export async function upsertProviderModelSettings(providerProfileId: string, modelId: string, settings: ModelSettingsOverlay): Promise<ProviderModelSettingsRecord> {
-  const response = await client.api.providers[":providerId"]["model-settings"][":modelId"].$put({ param: { providerId: providerProfileId, modelId }, json: settings });
+  const response = await client.api.providers[":providerId"]["model-settings"][":modelId"].$put({ param: { providerId: providerProfileId, modelId: opaquePathSegment(modelId) }, json: settings });
   return unwrapRpc(response);
 }
 

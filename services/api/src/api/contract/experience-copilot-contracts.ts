@@ -5,7 +5,7 @@
 // ─── Experience Copilot (EXPERIENCE_EDITOR_REFACTOR_PLAN, Wave 2 / ER-6) ───────
 
 import type { ExperienceCopilotStreamRequest, ExperienceCopilotStreamEvent } from "../../domain/interactive/copilot/experience-copilot-stream.js";
-import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextMetrics, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary } from "@vibe-tavern/api-contracts";
+import type { ExperienceCopilotThreadWire, ExperienceCopilotMessageWire, ExperienceCopilotContextMetrics, ExperienceCopilotContextLink, AgentKindSettingsWire, AgentKindSettingsPatchRequest, AgentChatSettingsWire, AgentChatSettingsPatchRequest, AgentThreadEventWire, AgentBranchForkSidechatResult, AgentBranchSidechatSummary, AgentChatSessionDeleteResult } from "@vibe-tavern/api-contracts";
 import type { RecordProposal, AgentThreadProposalApplyRequest } from "@vibe-tavern/api-contracts";
 import type { AgentPlan, Attachment, ImageRoute } from "@vibe-tavern/domain";
 import type { ConfigPatchResponse } from "./session-types.js";
@@ -167,6 +167,15 @@ export interface ExperienceCopilotRuntimeApi {
 		title: string,
 	) => Promise<ExperienceCopilotThreadWire | null>;
 
+	/** Delete one script-owned session (`experience` / `script` hosts) within
+	 *  the exact (scriptId, threadId) scope, refusing active runs or compactions
+	 *  (409) and returning the authoritative remaining sessions and reconciled
+	 *  active session. */
+	experienceCopilotDeleteSession: (
+		scriptId: string,
+		threadId: string,
+	) => Promise<AgentChatSessionDeleteResult>;
+
 	/** Read a thread's last-turn context metrics + auto-compact toggle (CM-4).
 	 *  `metrics` is null before the first turn. */
 	experienceCopilotGetContext: (threadId: string) => Promise<ExperienceCopilotContextState>;
@@ -242,6 +251,11 @@ export interface ExperienceCopilotRuntimeApi {
 	 * {@link experienceCopilotStartNewSession}. Delegates to the ER-3 store's
 	 * `startNewChatSession` (single-tx archive-then-insert). */
 	agentChatStartNewSession: (chatId: string, branchId: string, kind: string, title?: string) => Promise<ExperienceCopilotThreadWire>;
+
+	/** Delete one chat-owned session within the exact (chat, branch, kind,
+	 * threadId) scope, refusing active runs or compactions (409) and returning
+	 * the authoritative remaining sessions and reconciled active session. */
+	agentChatDeleteSession: (chatId: string, branchId: string, kind: string, threadId: string) => Promise<AgentChatSessionDeleteResult>;
 
 	// ─── Per-kind model settings (SIDECHAT_PLAN SC-0d) ─────────────────────
 	//

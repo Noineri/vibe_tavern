@@ -24,15 +24,12 @@ const originalFetch = globalThis.fetch;
 const api = await import("../api/experience-copilot-api.js");
 let language = "en";
 installI18nContextSeam({ custom: { t: (key, values) => JSON.stringify({ key, values, language }) } });
+const { notificationStreamClient } = await import("../lib/notification-stream-client.js");
 const { useAgentRunEvents } = await import("./use-agent-run-events.js");
 
 /** The agent-run channel adapter over THE EventSource seam
- *  (../../test/event-source-seam.ts): `emit(payload)`/`raw(data)` deliver on
- *  the one kind `useAgentRunEvents` registers ("agent.run"), preserving this
- *  suite's call shapes; the seam supplies the EventSource-assignable member
- *  set, array-bucket listeners and real-MessageEvent delivery. `instances`
- *  shadows the seam static (the beforeEach reset writes an OWN property on
- *  this subclass — the constructor must push to the array this suite reads). */
+ *  (../../test/event-source-seam.ts), wrapping payloads in the unified v=1
+ *  `agent.run` wire envelope expected by `notificationStreamClient`. */
 class Source extends TestEventSource {
   static instances: Source[] = [];
   constructor(url: string | URL) {
@@ -40,7 +37,10 @@ class Source extends TestEventSource {
     Source.instances.push(this);
   }
   emit(payload: unknown): void {
-    super.raw("agent.run", JSON.stringify(payload));
+    const wrapped = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { v: 1, type: "agent.run", ...payload }
+      : payload;
+    super.raw("agent.run", JSON.stringify(wrapped));
   }
   raw(data: string): void {
     super.raw("agent.run", data);
@@ -79,6 +79,7 @@ function restoreStores() {
   useNavigationStore.setState(originalNavigation, true); useCoauthorTurnStore.setState(originalTurn, true);
 }
 beforeEach(() => {
+  notificationStreamClient.resetForTests();
   restoreStores();
   globalThis.EventSource = originalSource;
   restoreToken(); language = "en";
@@ -88,6 +89,7 @@ beforeEach(() => {
   globalThis.EventSource = Source;
 });
 afterAll(() => {
+  notificationStreamClient.resetForTests();
   restoreStores();
   globalThis.EventSource = originalSource;
   restoreToken(); success.mockRestore(); info.mockRestore(); error.mockRestore();
@@ -162,7 +164,7 @@ test("the authenticated channel survives rerenders/locale changes, and cleanup r
   const source = Source.instances[0]!;
   const late = source.listeners.get("agent.run")![0]!;
   try {
-    expect(source.url).toContain("/api/agent-runs/events?token=test%20token");
+    expect(source.url).toContain("/api/events?token=test%20token");
     language = "ru"; h.rerender();
     expect(Source.instances).toHaveLength(1);
     source.emit(notification());
@@ -260,10 +262,15 @@ test("native chat lifecycle tracks parallel background writing, but not asking o
 
 test("ready discovers running chats after reload and reconnect without overwriting newer lifecycle events", async () => {
   const releases: Array<(response: Response) => void> = [];
-  globalThis.fetch = Object.assign(() => new Promise<Response>((resolve) => { releases.push(resolve); }), { preconnect: originalFetch.preconnect });
+  globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0]) => {
+    if (String(input).includes("/api/events/watches")) {
+      return Promise.resolve(Response.json({ v: 1, connectionId: "conn-1", revision: 1, chatIds: [], summaries: { watermark: 0, active: [] } }));
+    }
+    return new Promise<Response>((resolve) => { releases.push(resolve); });
+  }, { preconnect: originalFetch.preconnect });
   const h = renderHook(() => useAgentRunEvents());
   const source = Source.instances[0]!;
-  const ready = () => source.listeners.get("ready")![0]!(new MessageEvent("ready", { data: "{}" }));
+  const ready = () => source.listeners.get("ready")![0]!(new MessageEvent("ready", { data: JSON.stringify({ v: 1, type: "ready", connectionId: "conn-1" }) }));
   try {
     ready();
     await act(async () => { releases[0]!(Response.json([replyEvent("started"), coauthorEvent("started"), notification("script", "started")])); });

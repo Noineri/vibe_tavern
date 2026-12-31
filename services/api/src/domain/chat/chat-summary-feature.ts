@@ -20,8 +20,10 @@ export function createChatSummaryFeature(deps: {
   /** Typed bus the service emits background notifications onto (W7). */
   events: EventBus;
   assetLoader: AttachmentAssetLoader;
+  /** Shared instance so manual and auto summaries share one active snapshot and watermark. */
+  service?: ChatSummaryService;
 }): FeatureModule {
-  const service = new ChatSummaryService(deps.stores, deps.sessionRuntime, deps.providerProfileService, deps.events, undefined, deps.assetLoader);
+  const service = deps.service ?? new ChatSummaryService(deps.stores, deps.sessionRuntime, deps.providerProfileService, deps.events, undefined, deps.assetLoader);
   let unsubscribe: (() => void) | null = null;
 
   return {

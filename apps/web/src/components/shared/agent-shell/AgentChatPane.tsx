@@ -32,11 +32,13 @@ import { AgentMessageList } from "./AgentMessageList.js";
 import { AgentFeedUiStateProvider } from "./agent-feed-ui-state.js";
 import type { AgentFeedWindow } from "./agent-feed-reconcile.js";
 import { DestructiveConfirmModal } from "../destructive-confirm-modal.js";
+import type { AgentSessionDeleteController } from "./use-agent-session-delete.js";
 import type { AgentTurnRowCallbacks } from "./use-agent-turn-actions.js";
 import { AgentComposerAttachedRow, AgentInputArea } from "./AgentInputArea.js";
 import { AgentMobileInputArea } from "./AgentMobileInputArea.js";
 import { AgentPendingStrip } from "./AgentPendingStrip.js";
 import type { AgentContextPillItem } from "./AgentContextPills.js";
+import type { AgentCharacterAttachmentsController } from "./use-agent-character-attachments.js";
 import { AgentAttachmentActionsContext } from "./agent-attachment-actions-context.js";
 
 /**
@@ -102,6 +104,8 @@ export interface AgentChatPaneProps {
   handleActivate: (targetThreadId: string) => Promise<void>;
   handleNewSession: () => Promise<void>;
   handleRenameSession: (targetThreadId: string, title: string) => Promise<void>;
+  /** Optional session deletion controller (wired by all built-in hosts). */
+  sessionDelete?: AgentSessionDeleteController;
   setSettingsModalOpen: Dispatch<SetStateAction<boolean>>;
   /** DR-6: the header's profile chip (the label + quick-switch menu). The
    *  SHELL builds this element (profile data + assignment writes live
@@ -131,6 +135,7 @@ export interface AgentChatPaneProps {
   pinnedContext: AgentContextPillItem[];
   handlePinContext: (item: MentionAutocompleteItem) => void;
   handleUnpinContext: (targetType: string, targetId: string) => void;
+  characterAttachments?: AgentCharacterAttachmentsController;
   composerTopSlot?: ReactNode;
   /** AP-18: starter-prompt pick from the empty session — the shell turns the
    *  text into a composer prefill (never sent); the pane focuses the composer. */
@@ -176,6 +181,7 @@ export function AgentChatPane({
   handleActivate,
   handleNewSession,
   handleRenameSession,
+  sessionDelete,
   setSettingsModalOpen,
   profileChip,
   copilotContext,
@@ -192,6 +198,7 @@ export function AgentChatPane({
   pinnedContext,
   handlePinContext,
   handleUnpinContext,
+  characterAttachments,
   composerTopSlot: composerTopSlotOverride,
   onStarterPick,
   emptyPresentation,
@@ -286,6 +293,8 @@ export function AgentChatPane({
   // interactive rule reads the same source, so the answerable card and the
   // answering send can never disagree.
   const handleComposerSend = (content: string, attachments: Attachment[], dispatch?: AgentComposerDispatch) => {
+    if (ctrl.isSending) { dispatch?.refuse(); return; }
+    const characterBatch = characterAttachments?.beginSubmit() ?? null;
     sendWithOptions((options) => {
       // Preparation and host option building may synchronously publish an ask.
       // Reuse the pane's canonical selector immediately before dispatch.
@@ -297,13 +306,28 @@ export function AgentChatPane({
         messages, pendingAskAnswer: ctrl.pendingAskAnswer, isSending: ctrl.isSending,
       }) : null;
       if (liveAsk !== null) {
+        if (characterBatch !== null) characterAttachments?.releaseSubmit(characterBatch);
         // A normal quoted send may be refused, NEVER retargeted into an answer.
         if (dispatch !== undefined) { dispatch.refuse(); return; }
         void ctrl.handleAnswer(liveAsk.toolCallId, { text: content }, options);
       } else {
-        const sendOptions = attachments.length > 0 ? { ...options, attachments } : options;
-        if (dispatch !== undefined) void ctrl.handleSend(content, sendOptions, dispatch);
-        else void ctrl.handleSend(content, sendOptions);
+        const sendOptions = {
+          ...options,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(characterBatch !== null
+            ? { characterAttachments: characterBatch.items.map((item) => ({ characterId: item.characterId })) }
+            : {}),
+        };
+        const sendPromise = dispatch !== undefined
+          ? ctrl.handleSend(content, sendOptions, dispatch)
+          : ctrl.handleSend(content, sendOptions);
+        if (characterBatch !== null) {
+          void sendPromise.finally(() => {
+            characterAttachments?.releaseSubmit(characterBatch);
+          });
+        } else {
+          void sendPromise;
+        }
       }
     });
   };
@@ -315,6 +339,30 @@ export function AgentChatPane({
   const attachmentActions = threadId !== null
     ? { threadId, providerProfileId, ...(model !== undefined ? { model } : {}), refreshMessages }
     : null;
+  const pendingUserPromptPresets = useMemo(
+    () =>
+      ctrl.pendingUserPromptPresetIds.map((presetId) => ({
+        presetId,
+        displayName: catalog.find((item) => item.targetType === "prompt_preset" && item.id === presetId)?.label ?? presetId,
+      })),
+    [ctrl.pendingUserPromptPresetIds, catalog],
+  );
+  const pendingUserCharacterFiles = useMemo(
+    () =>
+      ctrl.pendingUserCharacterIds.map((characterId) => ({
+        characterId,
+        fileName: characterAttachments?.resolveFileName(characterId) ?? `${characterId}.md`,
+      })),
+    [ctrl.pendingUserCharacterIds, characterAttachments],
+  );
+  // Move in-flight submitted presets onto the pending user row instead of
+  // showing the same chip in both the composer and the pending row; the link
+  // itself stays intact until the turn succeeds (cancel/failure restores it).
+  const composerPinnedContext = useMemo(() => {
+    if (!ctrl.isSending || ctrl.pendingUserPromptPresetIds.length === 0) return pinnedContext;
+    const inFlight = new Set(ctrl.pendingUserPromptPresetIds);
+    return pinnedContext.filter((item) => item.targetType !== "prompt_preset" || !inFlight.has(item.targetId));
+  }, [pinnedContext, ctrl.isSending, ctrl.pendingUserPromptPresetIds]);
   const contentAdapter = useMemo(() => host.composerContent?.(hostCtx), [host.composerContent, hostCtx]);
   const composerTopSlot = composerTopSlotOverride === undefined
     ? host.composerTopSlot?.({ ...hostCtx, answeringAsk }) : composerTopSlotOverride;
@@ -388,6 +436,7 @@ export function AgentChatPane({
             onActivate={handleActivate}
             onNew={handleNewSession}
             onRename={handleRenameSession}
+            onDelete={sessionDelete?.requestDelete}
             onOpenSettings={() => setSettingsModalOpen(true)}
           />
           {host.transport.search !== undefined && search.isOpen && <SidechatSearch search={search} onClose={closeSearch} />}
@@ -427,6 +476,8 @@ export function AgentChatPane({
               searchNavigation={host.transport.search !== undefined ? { sessionKey: agentFeedSessionKey(kind, ownerKey, threadId), search } : undefined}
               pendingUserContent={ctrl.pendingUserContent}
               pendingUserAttachments={ctrl.pendingUserAttachments}
+              pendingUserPromptPresets={pendingUserPromptPresets}
+              pendingUserCharacterFiles={pendingUserCharacterFiles}
               isSending={ctrl.isSending}
               // AP-29 follow-up 2: a regenerate in flight hides the replaced
               // turn (the server already deleted it) and streams the new turn
@@ -484,7 +535,9 @@ export function AgentChatPane({
               onProviderChange={handleProviderChange}
               modelCaption={modelCaption}
               mentionCatalog={catalog}
-              pinnedContext={pinnedContext}
+              pinnedContext={composerPinnedContext}
+              pendingCharacterAttachments={characterAttachments?.pendingCharacters}
+              onRemovePendingCharacter={characterAttachments?.removeCharacter}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}
@@ -504,7 +557,9 @@ export function AgentChatPane({
               onProviderChange={handleProviderChange}
               modelCaption={modelCaption}
               mentionCatalog={catalog}
-              pinnedContext={pinnedContext}
+              pinnedContext={composerPinnedContext}
+              pendingCharacterAttachments={characterAttachments?.pendingCharacters}
+              onRemovePendingCharacter={characterAttachments?.removeCharacter}
               onPinContext={handlePinContext}
               onUnpinContext={handleUnpinContext}
               topSlot={composerTopSlot}
@@ -533,8 +588,8 @@ export function AgentChatPane({
               icon={<Icons.Sparkles className="h-6 w-6 text-t3" />}
               title={t(host.i18n.title)}
               sub={host.i18n.subtitle !== undefined ? t(host.i18n.subtitle) : undefined}
-              cta={host.sessionLifecycle ? <span>{t("agent_new_session")}</span> : undefined}
-              onCta={host.sessionLifecycle ? () => void handleNewSession() : undefined}
+              cta={<span>{t("agent_new_session")}</span>}
+              onCta={() => void handleNewSession()}
             />
           </div>
           {contentAdapter !== undefined && <div className={`shrink-0 border-t border-border [&:has([data-agent-attached-content]:empty)]:hidden ${isMobile
@@ -542,6 +597,32 @@ export function AgentChatPane({
             <AgentComposerAttachedRow bounded>{composerTopSlot}</AgentComposerAttachedRow>
           </div>}
         </>
+      )}
+      {sessionDelete?.pendingDelete && (
+        <DestructiveConfirmModal
+          title={t("agent_delete_session_title")}
+          body={
+            <>
+              <span>
+                {t(
+                  sessionDelete.pendingDelete.isLast
+                    ? "agent_delete_session_last_body"
+                    : sessionDelete.pendingDelete.isActive
+                      ? "agent_delete_session_active_body"
+                      : "agent_delete_session_body",
+                  { title: sessionDelete.pendingDelete.label },
+                )}
+              </span>
+              {sessionDelete.pendingDelete.error !== null && (
+                <span className="mt-2 block text-danger-text">{sessionDelete.pendingDelete.error}</span>
+              )}
+            </>
+          }
+          confirmLabel={t("delete")}
+          confirmDisabled={sessionDelete.isDeleting}
+          onConfirm={() => void sessionDelete.confirmDelete()}
+          onCancel={sessionDelete.cancelDelete}
+        />
       )}
     </div>
     </AgentAttachmentActionsContext.Provider>

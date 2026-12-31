@@ -111,6 +111,8 @@ export interface ExperienceCopilotStreamRequest {
   attachedVariants?: { messageId: string; variantId: string }[];
   /** Sidechat-only preset identities to resolve and freeze on this message. */
   promptAttachments?: { presetId: string }[];
+  /** Sidechat-only character identities to snapshot as ordinary markdown file attachments at send time. */
+  characterAttachments?: { characterId: string }[];
   /** Latest per-target proposal review outcomes supplied by the editor. */
   reviewSnapshot?: AgentReviewSnapshot;
   /** Whether the live rules buffer has been saved independently of its review outcome. */

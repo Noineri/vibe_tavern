@@ -323,13 +323,16 @@ describe("DataFolderMoveFlow", () => {
 	});
 
 	it("the stop asks the cancellation and the poll answers stopped", async () => {
-		let stopped = false;
+		const status: { release: (() => void) | null } = { release: null };
 		inspectRoute = () => jsonResponse(moveInspected());
 		confirmRoute = () => jsonResponse({ status: "accepted", action: "move", operationId: "op-move-2", restartRequired: true });
-		statusRoute = () => jsonResponse(stopped ? { status: "stopped", action: "move" } : runningStatus("copying", 5, 10));
+		statusRoute = () => new Promise<Response>((resolve) => {
+			status.release = () => resolve(jsonResponse({ status: "stopped", action: "move" }));
+		});
 		cancelRoute = (init) => {
 			expect(requestBody(init).operationId).toBe("op-move-2");
-			stopped = true;
+			if (status.release === null) throw new Error("the status request never went out");
+			status.release();
 			return jsonResponse({ status: "cancel_requested" });
 		};
 		const { view } = renderFlow(TARGET);
@@ -337,6 +340,7 @@ describe("DataFolderMoveFlow", () => {
 		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_confirm"));
 		fireEvent.click(view.getByText("settings_data_move_confirm"));
 		await waitFor(() => expect(view.baseElement.textContent).toContain("settings_data_move_stop"));
+		await waitFor(() => expect(status.release).not.toBeNull());
 		fireEvent.click(view.getByText("settings_data_move_stop"));
 		// The stop only requests the cancellation; the panel flips when the
 		// status poll answers `stopped` (RESTORE_PROGRESS_POLL_INTERVAL_MS =

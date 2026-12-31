@@ -2,7 +2,8 @@ import { and, count, eq, isNull, max, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { chatBranches, chats, messages } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
-import { mapRowBranch, type Chat, type ChatBranch } from './chat-store.js';
+import { mapRowBranch } from './chat-row-mappers.js';
+import type { Chat, ChatBranch } from './chat-store.js';
 
 // ─── Sidebar chat-list aggregate (LC-2) ───────────────────────────────────────
 //
@@ -89,6 +90,60 @@ export async function getChatListSummaries(db: AppDb): Promise<Map<string, ChatL
 		messageCount: row.messageCount,
 		lastMessageAt: row.lastMessageAt,
 	}]));
+}
+
+/** A bounded text candidate; display safety is decided by the API projection. */
+export interface SidebarPreviewCandidate {
+  chatId: string;
+  characterId: string;
+  promptPresetId: string | null;
+  role: 'user' | 'assistant';
+  branchId: string;
+  messageId: string;
+  text: string;
+}
+
+/** Read at most one candidate per requested RP chat without repairing branches. */
+export async function getSidebarPreviewCandidates(
+  db: AppDb,
+  chatIds: readonly string[],
+  characterId?: string,
+): Promise<SidebarPreviewCandidate[]> {
+  if (chatIds.length === 0) return [];
+  if (chatIds.length > 64 || new Set(chatIds).size !== chatIds.length) {
+    throw new Error('Sidebar preview requests require at most 64 distinct chat IDs');
+  }
+
+  // The correlated position lookup uses idx_messages_branch_position in reverse.
+  // Resolve the message before checking its length so an oversized newest message
+  // cannot reveal an older substitute. Variant order matches getVariants().
+  return db.all<SidebarPreviewCandidate>(sql`
+    SELECT target.id AS chatId, target.character_id AS characterId,
+      target.prompt_preset_id AS promptPresetId, candidate.role AS role,
+      candidate.branch_id AS branchId, candidate.id AS messageId,
+      coalesce((SELECT variant.content FROM message_variants AS variant
+        WHERE variant.message_id = candidate.id AND variant.is_selected = 1
+        ORDER BY variant.variant_index LIMIT 1), candidate.content) AS text
+    FROM chats AS target
+    JOIN messages AS candidate ON candidate.id = (
+      SELECT message.id FROM messages AS message
+      WHERE message.branch_id = coalesce(
+        (SELECT branch.id FROM chat_branches AS branch
+          WHERE branch.id = target.active_branch_id AND branch.chat_id = target.id),
+        (SELECT root.id FROM chat_branches AS root
+          WHERE root.chat_id = target.id AND root.parent_branch_id IS NULL LIMIT 1)
+      ) AND message.chat_id = target.id
+        AND message.role IN ('user', 'assistant')
+        AND message.state IN ('complete', 'edited')
+      ORDER BY message.position DESC LIMIT 1
+    )
+    WHERE target.id IN (${sql.join(chatIds.map((chatId) => sql`${chatId}`), sql`, `)})
+      AND target.mode = 'rp'
+      ${characterId === undefined ? sql`` : sql`AND target.character_id = ${characterId}`}
+      AND length(coalesce((SELECT variant.content FROM message_variants AS variant
+        WHERE variant.message_id = candidate.id AND variant.is_selected = 1
+        ORDER BY variant.variant_index LIMIT 1), candidate.content)) <= 4096
+  `);
 }
 
 /** Per-branch message counts for one chat's branches (moved verbatim from

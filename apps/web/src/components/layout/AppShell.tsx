@@ -36,6 +36,8 @@ import { ProviderModal } from "../modals/ProviderModal.js";
 import { CoauthorProviderModal } from "../modals/CoauthorProviderModal.js";
 import { SetupWizard } from "../layout/SetupWizard.js";
 import { LavaBackground, useLavaBackgroundActive } from "./LavaBackground.js";
+import { RpSidebarLayout } from "./rp-sidebar-layout.js";
+import { FloatingGalleryViewers } from "../build/editors/FloatingGalleryViewers.js";
 import { useUserThemesStore } from "../../stores/user-themes-store.js";
 import { ShellDestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";
 import { TweaksPanel } from "../settings/popovers/TweaksPanel.js";
@@ -328,7 +330,7 @@ export function AppShell() {
   // chat reading area stays transparent so the gradient shows. Do NOT add
   // bg-bg here — it masks --page-bg (see docs/guides/adding-a-theme.md).
   return (
-    <div className="chat-shell flex text-t1 font-ui" style={{ height: "100dvh", paddingBottom: "env(safe-area-inset-bottom, 0px)", overflow: "hidden" }}>
+    <RpSidebarLayout theme={theme}>
       {/* Portals a fixed full-screen <canvas> to <body> behind all content.
           No-op (renders null) unless lavaActive. See LavaBackground.tsx. */}
       <LavaBackground active={lavaActive} messageWidth={messageWidth} />
@@ -359,6 +361,8 @@ export function AppShell() {
         onClose={() => setTweaksOpen(false)}
       />}
       {avatarOpen && avatarSrc && <AvatarPanel src={avatarSrc} onClose={() => setAvatarOpen(false)} />}
+      {/* Keep the shared gallery host mounted across mode and character switches. */}
+      <FloatingGalleryViewers />
 
       <ContextMemoryModal
         isOpen={isContextMemoryOpen} onClose={() => setContextMemoryOpen(false)}
@@ -496,6 +500,6 @@ export function AppShell() {
       <CoauthorSkillModal />
       <SetupWizard onVisibilityChange={setWizardVisible} />
       <AppToaster />
-    </div>
+    </RpSidebarLayout>
   );
 }

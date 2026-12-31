@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";import { tmpdir } from "node:os";
+import { mkdtemp, statfs } from "node:fs/promises";import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 import {
@@ -138,8 +138,17 @@ describe("statFreeBytes — the real probe on the installed runtime", () => {
 		// to the nearest existing folder — the volume the folder will be
 		// created on — and answers its numbers.
 		const root = await mkdtemp(join(tmpdir(), "vt-storage-errors-"));
-		const free = await statFreeBytes(join(root, "arrives", "later"));
-		expect(free).toBe(await statFreeBytes(root));
+		const calls: string[] = [];
+		let sampledBytes = 0;
+		const target = join(root, "arrives", "later");
+		const free = await statFreeBytes(target, async (path) => {
+			calls.push(path);
+			const stats = await statfs(path);
+			sampledBytes = Number(stats.bavail) * Number(stats.bsize);
+			return stats;
+		});
+		expect(calls).toEqual([target, join(root, "arrives"), root]);
+		expect(free).toBe(sampledBytes);
 		expect(free).toBeGreaterThan(0);
 	});
 
@@ -151,8 +160,17 @@ describe("statFreeBytes — the real probe on the installed runtime", () => {
 		const root = await mkdtemp(join(tmpdir(), "vt-storage-errors-"));
 		const file = join(root, "occupied.txt");
 		await Bun.write(file, "x");
-		const free = await statFreeBytes(join(file, "under-it"));
-		expect(free).toBe(await statFreeBytes(root));
+		const calls: string[] = [];
+		let sampledBytes = 0;
+		const target = join(file, "under-it");
+		const free = await statFreeBytes(target, async (path) => {
+			calls.push(path);
+			const stats = await statfs(path);
+			sampledBytes = Number(stats.bavail) * Number(stats.bsize);
+			return stats;
+		});
+		expect(calls).toEqual([target, file]);
+		expect(free).toBe(sampledBytes);
 	});
 
 	it("refuses a blank path — no volume is named", async () => {

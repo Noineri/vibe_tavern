@@ -35,7 +35,9 @@ import { useMessageAiEditorStore } from "../../stores/message-ai-editor-store.js
 const mockState = {
   chunks: [] as AiAssistantChunk[],
   requests: [] as AiAssistantRequestBody[],
+  previewRequests: [] as AiAssistantRequestBody[],
   shouldThrow: false as boolean,
+  isMobile: false as boolean,
 };
 
 async function* streamAiAssistant(body: AiAssistantRequestBody): AsyncGenerator<AiAssistantChunk> {
@@ -49,7 +51,10 @@ const updateUiSettings = async (input: Record<string, unknown>) => ({
   ...(useBootstrapStore.getState().data?.uiSettings ?? baseSettings()),
   ...(input as Partial<UiSettingsRecord>),
 }) as UiSettingsRecord;
-const countAiAssistantTokens = async () => ({ tokens: 42, model: "model-a", layerCount: 3, messageCount: 4, activatedLoreCount: 2 });
+const countAiAssistantTokens = async (body: AiAssistantRequestBody) => {
+  mockState.previewRequests.push(body);
+  return { tokens: 42, model: "model-a", layerCount: 3, messageCount: 4, activatedLoreCount: 2 };
+};
 const fetchProviderModelsAction = async () => ({ models: [{ id: "model-a", label: "Model A" }] });
 const editMock = { fn: mock(async () => undefined) };
 const createVariantMock = { fn: mock(async () => undefined) };
@@ -83,7 +88,7 @@ installI18nContextSeam();
 
 mock.module("../../hooks/use-mobile.js", () => ({
   ...realMobileHook,
-  useIsMobile: () => false,
+  useIsMobile: () => mockState.isMobile,
 }));
 
 // Mock the two actions the modal calls so we can assert call args + control
@@ -288,8 +293,10 @@ beforeEach(() => {
   editMock.fn.mockClear();
   createVariantMock.fn.mockClear();
   mockState.requests = [];
+  mockState.previewRequests = [];
   mockState.chunks = [];
   mockState.shouldThrow = false;
+  mockState.isMobile = false;
   editMock.fn.mockReset();
   editMock.fn.mockImplementation(async () => {});
   createVariantMock.fn.mockReset();
@@ -1324,6 +1331,58 @@ describe("MessageAiEditorModal — editor pair seeding and persistence (SUM-5 sp
     seedMessage([
       { id: VA, messageId: MID, variantIndex: 0, content: "first", isSelected: true, finishReason: "stop" },
     ] as AppMessage["variants"], 0);
+  });
+
+  it("keeps editor model A for preview and generation while Sidechat changes and the source shows model C", async () => {
+    seedPairs(["prov-1", "editor-a"], ["prov-2", "legacy-model"]);
+    seedMessage([{ id: VA, messageId: MID, variantIndex: 0, content: "source text", modelId: "source-c", isSelected: true, finishReason: "stop" }] as AppMessage["variants"], 0);
+    const sidechat = { agentKind: "sidechat-ooc", providerProfileId: "prov-1", modelName: "sidechat-b", defaultProfileId: null, updatedAt: "", servesChatModes: [], autoCompactDefault: true };
+    const { patchAgentKindSettingsAction } = await import("../../stores/api-actions/bootstrap-actions.js");
+    await act(async () => { await patchAgentKindSettingsAction("sidechat-ooc", { modelName: "sidechat-b" }, async () => sidechat); });
+    openEditorForEdit(VA);
+    const view = renderModal();
+    await waitFor(() => expect(view.getByText(/source-c/)).toBeTruthy());
+    await waitFor(() => expect(mockState.previewRequests.some((request) => request.providerProfileId === "prov-1" && request.model === "editor-a")).toBe(true));
+    await act(async () => { await patchAgentKindSettingsAction("sidechat-ooc", { modelName: "sidechat-b2" }, async () => ({ ...sidechat, modelName: "sidechat-b2" })); });
+    await generateWithPrompt(view.findByText, "revise the source");
+    await waitFor(() => expect(mockState.requests).toHaveLength(1));
+    expect(mockState.requests[0]).toMatchObject({ providerProfileId: "prov-1", model: "editor-a", sourceVariantIds: [VA] });
+    expect(useBootstrapStore.getState().data?.agentKindSettings["sidechat-ooc"]?.modelName).toBe("sidechat-b2");
+  });
+
+  it("uses the editor pair for merge and speech preparation", async () => {
+    seedPairs(["prov-1", "editor-a"], ["prov-2", "legacy-model"]);
+    seedMessage([
+      { id: VA, messageId: MID, variantIndex: 0, content: "first", isSelected: true, finishReason: "stop" },
+      { id: VB, messageId: MID, variantIndex: 1, content: "second", isSelected: false, finishReason: "stop" },
+    ] as AppMessage["variants"], 0);
+    useMessageAiEditorStore.getState().toggleStar(MID, VA);
+    useMessageAiEditorStore.getState().toggleStar(MID, VB);
+    setChunks([{ type: "done" }]);
+    openEditorForMerge();
+    const view = renderModal();
+    await generateWithPrompt(view.findByText, "merge the sources");
+    await waitFor(() => expect(mockState.requests).toHaveLength(1));
+    expect(mockState.requests[0]).toMatchObject({ mode: "message_merge", providerProfileId: "prov-1", model: "editor-a" });
+    act(() => { useMessageAiEditorStore.getState().closeEditor(); });
+    act(() => { useMessageAiEditorStore.getState().openEditor({ requestedMode: "message_tts_annotate", targetChatId: CID, targetMessageId: MID }); });
+    const generate = await view.findByText("message_ai_editor_generate");
+    await act(async () => { fireEvent.click(generate); });
+    await waitFor(() => expect(mockState.requests).toHaveLength(2));
+    expect(mockState.requests[1]).toMatchObject({ mode: "message_tts_annotate", providerProfileId: "prov-1", model: "editor-a" });
+  });
+
+  it("uses the editor pair in the mobile layout after reopening", async () => {
+    mockState.isMobile = true;
+    seedPairs(["prov-1", "editor-a"], ["prov-2", "legacy-model"]);
+    openEditorForEdit(VA);
+    const view = renderModal();
+    await waitFor(() => expect(view.container.ownerDocument.querySelector(".rounded-none.w-full.h-full")).toBeTruthy());
+    act(() => { useMessageAiEditorStore.getState().closeEditor(); });
+    act(() => { openEditorForEdit(VA); });
+    await generateWithPrompt(view.findByText, "revise on mobile");
+    await waitFor(() => expect(mockState.requests).toHaveLength(1));
+    expect(mockState.requests[0]).toMatchObject({ providerProfileId: "prov-1", model: "editor-a" });
   });
 
   it("an editor provider with no editor model seeds that provider with its default, not the legacy model", async () => {
