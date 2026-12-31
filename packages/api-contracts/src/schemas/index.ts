@@ -795,3 +795,5 @@ export { openRouterEndpointsLookupSchema, openRouterEndpointSchema, openRouterEn
 
 export { sidebarChatPreviewRequestSchema, sidebarChatPreviewSchema, sidebarChatPreviewResponseSchema } from "./chat-sidebar-preview-schema.js";
 export type { SidebarChatPreviewRequest, SidebarChatPreviewResponse } from "./chat-sidebar-preview-schema.js";
+export { BULK_CONTENT_MAX_IDS, bulkContentIdSchema, bulkContentIdListSchema, bulkContentActionSchema, bulkLorebookActionRequestSchema, bulkLoreEntryActionRequestSchema, bulkContentOutcomeSchema, bulkContentFailureReasonSchema, bulkContentCleanupWarningSchema, bulkContentItemResultSchema, bulkContentCountsSchema, bulkContentResultSchema, bulkContentConflictCodeSchema, bulkContentRequestConflictSchema, bulkContentResponseSchema } from "./bulk-content-schema.js";
+export type { BulkContentAction, BulkLorebookActionRequest, BulkLoreEntryActionRequest, BulkContentOutcome, BulkContentFailureReason, BulkContentCleanupWarning, BulkContentItemResult, BulkContentCounts, BulkContentResult, BulkContentConflictCode, BulkContentRequestConflict, BulkContentResponse } from "./bulk-content-schema.js";
