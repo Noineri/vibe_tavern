@@ -16,6 +16,16 @@ describe("desktop sidebar geometry", () => {
     expect(resolveDesktopSidebarGeometry({ ...base, shellWidth: 850 })).toMatchObject({ leftWidth: 54, rightWidth: 400, forcedStrip: true });
     expect(resolveDesktopSidebarGeometry({ ...base, manuallyCollapsed: true })).toMatchObject({ leftWidth: 54, rightWidth: 400, forcedStrip: false });
   });
+  test("uses a practical implicit width without overriding stored widths or a wider theme", () => {
+    const implicit = { ...base, preferredLeftWidth: null, rightPresent: false, themeWidth: 248 };
+    expect(resolveDesktopSidebarGeometry(implicit).leftWidth).toBe(300);
+    expect(resolveDesktopSidebarGeometry({ ...implicit, themeWidth: 340 }).leftWidth).toBe(340);
+    expect(resolveDesktopSidebarGeometry({ ...implicit, preferredLeftWidth: 248 }).leftWidth).toBe(248);
+    expect(resolveDesktopSidebarGeometry({ ...implicit, themeWidth: 340, preferredLeftWidth: 220 }).leftWidth).toBe(220);
+    expect(resolveDesktopSidebarGeometry({ ...implicit, shellWidth: 2000, themeWidth: 900 }).leftWidth).toBe(600);
+    expect(resolveDesktopSidebarGeometry({ ...implicit, shellWidth: 900, rightPresent: true })).toMatchObject({ leftWidth: 260, rightWidth: 320, forcedStrip: false });
+    expect(resolveDesktopSidebarGeometry({ ...implicit, shellWidth: 500 })).toMatchObject({ leftWidth: 54, forcedStrip: true });
+  });
   test("uses the current theme on reset and respects width caps", () => {
     expect(resolveDesktopSidebarGeometry({ ...base, preferredLeftWidth: null, rightPresent: false, themeWidth: 300 })).toMatchObject({ leftWidth: 300 });
     expect(resolveDesktopSidebarGeometry({ ...base, preferredLeftWidth: null, rightPresent: false, themeWidth: 340 })).toMatchObject({ leftWidth: 340 });

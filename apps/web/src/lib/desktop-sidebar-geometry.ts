@@ -1,4 +1,5 @@
 export const SIDEBAR_MIN_WIDTH = 220;
+const SIDEBAR_DEFAULT_WIDTH = 300;
 export const SIDEBAR_WIDE_THRESHOLD = 380;
 export const SIDEBAR_MAX_WIDTH = 600;
 export const SIDEBAR_STRIP_WIDTH = 54;
@@ -25,7 +26,7 @@ export interface DesktopSidebarGeometry {
 
 export function resolveDesktopSidebarGeometry(input: DesktopSidebarGeometryInput): DesktopSidebarGeometry {
   const leftMaxWidth = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.floor(input.shellWidth / 2)));
-  const requestedLeft = Math.min(leftMaxWidth, Math.max(SIDEBAR_MIN_WIDTH, input.preferredLeftWidth ?? input.themeWidth));
+  const requestedLeft = Math.min(leftMaxWidth, Math.max(SIDEBAR_MIN_WIDTH, input.preferredLeftWidth ?? Math.max(SIDEBAR_DEFAULT_WIDTH, input.themeWidth)));
   const rightMaxWidth = Math.max(SIDECHAT_MIN_WIDTH, Math.floor(input.viewportWidth / 2));
   const requestedRight = Math.min(rightMaxWidth, Math.max(SIDECHAT_MIN_WIDTH, input.preferredRightWidth));
   const rightFloor = input.rightPresent ? SIDECHAT_MIN_WIDTH : 0;

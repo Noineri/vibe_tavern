@@ -39,9 +39,9 @@ function Panes({ open, onToggle }: { open: boolean; onToggle: () => void }) {
   </>;
 }
 
-function Fixture({ width = 1080 }: { width?: number }) {
+function Fixture({ width = 1080, themeWidth = 430 }: { width?: number; themeWidth?: number }) {
   const [open, setOpen] = useState(true);
-  return <DesktopSidebarLayoutProvider shellWidth={width} viewportWidth={width} themeWidth={430} rightOpen={open}>
+  return <DesktopSidebarLayoutProvider shellWidth={width} viewportWidth={width} themeWidth={themeWidth} rightOpen={open}>
     <Panes open={open} onToggle={() => setOpen(!open)} />
   </DesktopSidebarLayoutProvider>;
 }
@@ -76,6 +76,15 @@ describe("desktop sidebar shell", () => {
     view.rerender(<Fixture width={1280} />);
     expect(view.getByTestId("left").style.width).toBe("430px");
     expect(view.getByTestId("right").style.width).toBe("400px");
+  });
+
+  it("resets a stored narrow width to the implicit RP default without storing it", () => {
+    useSidebarDisplayStore.setState({ preferredWidth: 248 });
+    const view = render(<Fixture width={1280} themeWidth={248} />);
+    expect(view.getByTestId("left").style.width).toBe("248px");
+    fireEvent.keyDown(view.getByTestId("left-handle"), { key: "Enter" });
+    expect(useSidebarDisplayStore.getState().preferredWidth).toBeNull();
+    expect(view.getByTestId("left").style.width).toBe("300px");
   });
 
   it("keeps focus and commits explicit keyboard changes to each preference", () => {

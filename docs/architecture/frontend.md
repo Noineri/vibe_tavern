@@ -540,7 +540,9 @@ Reserved-but-unimplemented modes (`novel`, `group`) have no package entry and fa
 ## RP sidebar and character library
 
 The desktop RP shell coordinates the left sidebar and Sidechat through `rp-sidebar-layout.tsx` and `desktop-sidebar-geometry.ts`.
-The sidebar starts at the theme width until resized, retains its requested width locally, and offers pointer and keyboard resizing.
+Without a saved width, the desktop RP sidebar starts at the larger of 300 px and the theme width; resizing saves an explicit width, and reset returns to the implicit default.
+The 300 px baseline budgets approximately 113 px for the compact Characters title after five 28 px controls, 20 px of toolbar insets, 26 px of title insets, and a 1 px border, rather than approximately 61 px at the coffee theme's 248 px width; actual text fit depends on the font and UI text size.
+Explicit widths, including narrower ones, remain subject only to the existing geometry limits and available space.
 When space is tight, Sidechat yields first toward its minimum, then the sidebar clamps or becomes the 54 px icon strip; stored preferences return as space permits.
 Manual collapse keeps the icon strip and flyouts, while RP build retains its editor navigation at the selected width.
 Co-Author keeps its separate sidebar and sizing.
