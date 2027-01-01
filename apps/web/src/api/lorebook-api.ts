@@ -6,6 +6,7 @@ import {
   importLorebookSchema,
   type BulkContentResponse,
   type BulkLorebookActionRequest,
+  type BulkLoreEntryActionRequest,
   type LorebookExportResult,
 } from "@vibe-tavern/api-contracts";
 
@@ -69,6 +70,18 @@ export async function setLorebookLinks(lorebookId: string, links: Array<{ target
 }
 
 // ─── Lore Entries ───────────────────────────────────────────────────────
+
+/** Mutate a bounded chunk of entries belonging to one lorebook. */
+export async function bulkMutateLoreEntries(
+  lorebookId: string,
+  body: BulkLoreEntryActionRequest,
+): Promise<BulkContentResponse> {
+  const response = await client.api.lorebooks[":lorebookId"].entries.bulk.$post({
+    param: { lorebookId },
+    json: body,
+  });
+  return unwrapRpc(response) as Promise<BulkContentResponse>;
+}
 
 export async function listLoreEntries(lorebookId: string): Promise<LoreEntryRecord[]> {
   const response = await client.api.lorebooks[":lorebookId"].entries.$get({ param: { lorebookId } });

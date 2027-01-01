@@ -24,9 +24,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm, type UseFormReturn } from "react-hook-form";
 import { useDebouncedCallback } from "use-debounce";
-import { listAllLorebooks, listParticipatingLorebooks, listLorebooks, listLoreEntries, updateLoreEntry, getLorebookLinks, setLorebookLinks } from "../../../api/lorebook-api.js";
+import { listAllLorebooks, listParticipatingLorebooks, listLorebooks, listLoreEntries, getLorebookLinks, setLorebookLinks } from "../../../api/lorebook-api.js";
 import type { LorebookRecord, LoreEntryRecord, LorebookLinkRecord } from "../../../api/types.js";
 import type { Scope } from "./LorebookAccordion.js";
+import { LoreEntrySaveLane } from "./lore-entry-save-lane.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -203,6 +204,10 @@ export interface LorebookEditorState {
   // Entry autosave
   savingState: "idle" | "saving" | "saved" | "error";
   flushSave: () => Promise<void>;
+  flushBeforeLeave: () => void;
+  runEntryMutation: <T>(bookId: string, operation: () => Promise<T>) => Promise<T>;
+  beforeBulkEntries: (bookId: string) => Promise<{ ok: boolean; release: () => void }>;
+  reconcileBulkEntries: (bookId: string, rows: LoreEntryRecord[]) => void;
   // Active-entry edit form (react-hook-form) — Step 2 scaffolding; Steps 3–4
   // bind fields to it and rewire autosave onto form.formState.
   form: UseFormReturn<LoreEntryDraft>;
@@ -238,6 +243,18 @@ export function useLorebookEditorState({
       [tab]: { ...previous[tab], ownerId: nextOwnerId },
     }));
   }, [tab]);
+
+  useEffect(() => {
+    window.__setLorebookView = setView;
+    window.__setLorebookTab = setTab;
+    window.__getLorebookView = () => view;
+    return () => {
+      delete (window as Partial<Window>).__setLorebookView;
+      delete (window as Partial<Window>).__setLorebookTab;
+      delete (window as Partial<Window>).__getLorebookView;
+    };
+  }, [view]);
+
 
   useEffect(() => {
     writeWorldLoreFilters(filtersByTab);
@@ -398,13 +415,17 @@ export function useLorebookEditorState({
     [entries],
   );
 
+  const entryRefreshSeqRef = useRef(0);
   const refreshEntries = useCallback(async () => {
     if (!activeLorebookIdForEntry) return;
-    setEntries(await listLoreEntries(activeLorebookIdForEntry));
+    const seq = ++entryRefreshSeqRef.current;
+    const rows = await listLoreEntries(activeLorebookIdForEntry);
+    if (entryRefreshSeqRef.current === seq && activeLorebookIdRef.current === activeLorebookIdForEntry) setEntries(rows);
   }, [activeLorebookIdForEntry]);
 
   useEffect(() => {
     if (activeLorebookIdForEntry) void refreshEntries();
+    return () => { entryRefreshSeqRef.current += 1; };
   }, [activeLorebookIdForEntry, refreshEntries]);
 
   // ═══ Active-entry edit form (react-hook-form) ═══
@@ -429,6 +450,8 @@ export function useLorebookEditorState({
     "idle" | "saving" | "saved" | "error"
   >("idle");
 
+  const saveLane = useRef(new LoreEntrySaveLane());
+  const inflightSaves = useRef(new Map<string, { signature: string; promise: Promise<boolean> }>());
   const flushSave = useCallback(async () => {
     const entryId = activeEntryIdRef.current;
     const lbId = activeLorebookIdRef.current;
@@ -451,8 +474,16 @@ export function useLorebookEditorState({
     }
     if (Object.keys(patch).length === 0) return;
     setSavingState("saving");
+    const key = JSON.stringify([lbId, entryId]);
+    const signature = JSON.stringify(patch);
+    const existing = inflightSaves.current.get(key);
+    const promise = existing?.signature === signature
+      ? existing.promise
+      : saveLane.current.save(lbId, { entryId, patch: patch as Partial<LoreEntryRecord> });
+    inflightSaves.current.set(key, { signature, promise });
     try {
-      await updateLoreEntry(lbId, entryId, patch as Partial<LoreEntryRecord>);
+      const saved = await promise;
+      if (!saved) throw new Error("Entry save failed");
       // Only mark the form clean / flash "saved" if this entry is STILL active.
       // A save flushed just before an entry switch completes in the background
       // while the user is already on a different entry; resetting the (shared)
@@ -462,7 +493,7 @@ export function useLorebookEditorState({
       if (activeEntryIdRef.current !== entryId) return;
       // Mark the form clean: reset defaults to the just-saved values so
       // formState.isDirty clears and the save button leaves its dirty state.
-      form.reset(values);
+      if (JSON.stringify(form.getValues()) === JSON.stringify(values)) form.reset(values);
       setSavingState("saved");
       setTimeout(
         () => setSavingState((prev) => (prev === "saved" ? "idle" : prev)),
@@ -472,6 +503,8 @@ export function useLorebookEditorState({
       // Only surface the error if this entry is still active — a backgrounded
       // save of an entry the user already left shouldn't hijack the indicator.
       if (activeEntryIdRef.current === entryId) setSavingState("error");
+    } finally {
+      if (inflightSaves.current.get(key)?.promise === promise) inflightSaves.current.delete(key);
     }
   }, [form]);
 
@@ -506,6 +539,35 @@ export function useLorebookEditorState({
     });
     return () => sub.unsubscribe();
   }, [form, debouncedSave]);
+
+  const flushBeforeLeave = useCallback(() => {
+    debouncedSave.cancel();
+    void flushSave();
+  }, [debouncedSave, flushSave]);
+
+  const runEntryMutation = useCallback(<T,>(bookId: string, operation: () => Promise<T>) =>
+    saveLane.current.runSingle(bookId, operation), []);
+
+  const beforeBulkEntries = useCallback(async (bookId: string) => {
+    if (activeLorebookIdRef.current === bookId) void debouncedSave.flush();
+    return saveLane.current.beginBulk(bookId);
+  }, [debouncedSave]);
+
+  const reconcileBulkEntries = useCallback((bookId: string, rows: LoreEntryRecord[]) => {
+    if (activeLorebookIdRef.current !== bookId) return;
+    entryRefreshSeqRef.current += 1;
+    setEntries(rows);
+    const currentId = activeEntryIdRef.current;
+    if (!currentId) return;
+    const current = rows.find((row) => row.id === currentId);
+    if (current) form.reset(current);
+    else {
+      debouncedSave.cancel();
+      activeEntryIdRef.current = null;
+      _setActiveEntryId(null);
+      setView((prev) => prev === "editor" ? "list" : prev);
+    }
+  }, [debouncedSave, form]);
 
   // Fire any pending save on unmount.
   useEffect(() => {
@@ -558,6 +620,10 @@ export function useLorebookEditorState({
     // Autosave
     savingState,
     flushSave,
+    flushBeforeLeave,
+    runEntryMutation,
+    beforeBulkEntries,
+    reconcileBulkEntries,
     form,
   };
 }

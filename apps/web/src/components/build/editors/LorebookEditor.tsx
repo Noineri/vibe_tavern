@@ -24,7 +24,7 @@ import { cn } from "../../../lib/cn.js";
 import { ScrollArea } from "../../shared/scroll-area.js";
 import { toast } from "sonner";
 import { useT } from "../../../i18n/context.js";
-import { createLorebook, updateLorebookMeta, deleteLorebook, createLoreEntry, updateLoreEntry, reorderLoreEntries, duplicateLorebook, exportLorebookSt } from "../../../api/lorebook-api.js";
+import { createLorebook, updateLorebookMeta, deleteLorebook, createLoreEntry, duplicateLorebook, exportLorebookSt } from "../../../api/lorebook-api.js";
 import type { LoreEntryRecord } from "../../../api/types.js";
 
 import {
@@ -42,12 +42,14 @@ import { WorldLoreListHeader, WorldLoreOwnerFilter } from "./LorebookListHeader.
 import type { LinkTarget } from "../../shared/LinkBindingPopover.js";
 import { characterToLinkTarget, personaToLinkTarget } from "../../../lib/link-targets.js";
 import { LoreEntryEditor } from "./LoreEntryEditor.js";
+import { LoreEntryEditorHeader } from "./lore-entry-editor-header.js";
 import { LorebookImportModal } from "./LorebookImportModal.js";
 import { buildLorebookCreateBody } from "./lorebook-create-body.js";
 import { useAllCharacters, useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useBootstrapStore } from "../../../stores/api-actions/bootstrap-actions.js";
 import { useWorldLoreListFilters } from "./use-world-lore-list-filters.js";
 import { useLorebookBulkActions } from "./use-lorebook-bulk-actions.js";
+import { useLoreEntryBulkOwner } from "./use-lore-entry-bulk-owner.js";
 import { LorebookBulkBar, LorebookBulkDeleteModal, LorebookSelectionRow } from "./lorebook-selection-row.js";
 import { LorebookPickView } from "./lorebook-pick-view.js";
 import { LorebookSingleDeleteModal } from "./lorebook-single-delete-modal.js";
@@ -112,13 +114,18 @@ export function LorebookEditor({
     existingGroups,
     refreshEntries,
     savingState,
-    flushSave,
+    beforeBulkEntries,
+    reconcileBulkEntries,
+    flushBeforeLeave,
+    runEntryMutation,
     refreshLorebooks,
     closeRemovedLorebooks,
     handleSetLinks,
     seedLorebookLinks,
     form,
   } = useLorebookEditorState({ characterId, chatId, personaId });
+
+  const entryBulkOwner = useLoreEntryBulkOwner(reconcileBulkEntries, runEntryMutation);
 
   // Transition animations — event-driven phase machine (no setTimeout chain):
   //   handlePick → phase "fading" → pick card onAnimationEnd (lbFadeOut) →
@@ -139,16 +146,6 @@ export function LorebookEditor({
       return n;
     });
   };
-  useEffect(() => {
-    window.__setLorebookView = setView;
-    window.__setLorebookTab = setTab;
-    window.__getLorebookView = () => view;
-    return () => {
-      delete (window as Partial<Window>).__setLorebookView;
-      delete (window as Partial<Window>).__setLorebookTab;
-      delete (window as Partial<Window>).__getLorebookView;
-    };
-  }, [view]);
 
   useBuildScriptIntents(tab, scope, setTab, setScope);
 
@@ -319,23 +316,6 @@ export function LorebookEditor({
     setEditingLorebookId(null);
   };
 
-  const handleReorderEntries = async (
-    lorebookId: string,
-    updates: Array<{ id: string; sortOrder: number; position?: string }>
-  ) => {
-    return reorderLoreEntries(lorebookId, updates);
-  };
-
-  // Entry-level enabled toggle, called from the entry list row switch.
-  // Returns the updated record so the accordion can patch its local list.
-  const handleToggleEntryEnabled = async (
-    lorebookId: string,
-    entryId: string,
-    enabled: boolean,
-  ): Promise<LoreEntryRecord> => {
-    return updateLoreEntry(lorebookId, entryId, { enabled });
-  };
-
   const handleDeleteLb = async (id: string) => {
     await deleteLorebook(id);
     if (createdDraftLorebookId === id) setCreatedDraftLorebookId(null);
@@ -412,7 +392,7 @@ export function LorebookEditor({
       characterFilterExclude: false,
       matchSources: ["chat_messages"],
     };
-    void createLoreEntry(lorebookId, newEntry).then(async (created) => {
+    void runEntryMutation(lorebookId, () => createLoreEntry(lorebookId, newEntry)).then(async (created) => {
       if (created) {
         // Refetch so the new entry lands in `entries` before we switch to it.
         // activeLorebookIdForEntry may already be this lorebook (e.g. adding
@@ -442,7 +422,7 @@ export function LorebookEditor({
     // (the autosave invariant), so the original is persisted with the same
     // edits the copy was created from — nothing is lost.
     const { id: _id, lorebookId: _lb, sortOrder: _so, ...fields } = form.getValues();
-    void createLoreEntry(lorebookId, fields)
+    void runEntryMutation(lorebookId, () => createLoreEntry(lorebookId, fields))
       .then(async (created) => {
         if (!created) return;
         // We're already in this lorebook's editor, so activeLorebookIdForEntry
@@ -570,6 +550,8 @@ export function LorebookEditor({
           editLbName={editLbName}
           editLbScope={editLbScope}
           activeEntryId={view === "editor" ? activeEntryId : null}
+          beforeBulkEntries={beforeBulkEntries}
+          {...entryBulkOwner.propsFor(lb.id)}
           isMobile={isMobile}
           actionMenuOpen={actionMenuLorebookId === lb.id}
           onToggleActionMenu={() =>
@@ -606,8 +588,8 @@ export function LorebookEditor({
             handleUpdateLb(lb.id, { enabled: !lb.enabled })
           }
           onUpdateMeta={(body) => handleUpdateLb(lb.id, body)}
-          onReorderEntries={(updates) => handleReorderEntries(lb.id, updates)}
-          onToggleEntryEnabled={(entryId, enabled) => handleToggleEntryEnabled(lb.id, entryId, enabled)}
+          onReorderEntries={(updates) => entryBulkOwner.handleReorderEntries(lb.id, updates)}
+          onToggleEntryEnabled={(entryId, enabled) => entryBulkOwner.handleToggleEntryEnabled(lb.id, entryId, enabled)}
           onSetLinks={(links) => handleSetLinks(lb.id, links)}
           onDuplicate={() => handleDuplicateLb(lb.id)}
           onExport={() => handleExportLb(lb.id)}
@@ -657,73 +639,9 @@ export function LorebookEditor({
     />
   );
 
-  // ── Header bar (editor) ──
-  // Autosave indicator state. form.formState.isDirty (read during render)
-  // subscribes this component to dirty changes; `autosaveStatus` drives the
-  // passive indicator — mirrors ProviderModal: no manual save button, the
-  // debounced flushSave persists edits (floppy flashes on save, fades when
-  // idle + clean; error stays red and self-heals on the next edit / leave).
-  const dirty = form.formState.isDirty;
-  const autosaveStatus =
-    savingState === "saving"
-      ? "saving"
-      : savingState === "saved"
-        ? "saved"
-        : savingState === "error"
-          ? "error"
-          : dirty
-            ? "pending"
-            : "idle";
-  const editorHeader = (
-    <div
-      className="flex shrink-0 items-center gap-2 border-b border-border bg-surface"
-      style={{ padding: isMobile ? "10px 12px" : "10px 20px" }}
-    >
-      <div
-        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded text-t3 transition-all hover:bg-s2 hover:text-t1"
-        onClick={() => {
-          flushSave();
-          setView("list");
-          setActiveEntryId(null);
-          scriptPanel.setActiveScriptId(null);
-        }}
-      >
-        {Ic.caret("l")}
-      </div>
-      <span className="flex-1 truncate font-ui text-[var(--ui-fs)] font-semibold text-t1">
-        {tab === "lorebooks" ? activeEntry?.title || "" : ""}
-      </span>
-      {/* Autosave indicator — passive (mirrors ProviderModal): no manual
-          save button; the debounced flushSave persists edits. Floppy while
-          pending / saving, a check on saved; fades out when idle + clean.
-          Error stays red — the next edit or leaving the entry re-flushes. */}
-      <div
-        data-testid="autosave-indicator"
-        data-state={autosaveStatus}
-        className={cn(
-          "flex items-center gap-1.5 font-ui text-[calc(var(--ui-fs)-2px)] transition-opacity duration-300",
-          autosaveStatus === "idle"
-            ? "opacity-0"
-            : autosaveStatus === "saved"
-              ? "text-success-t opacity-100"
-              : autosaveStatus === "error"
-                ? "text-danger opacity-100"
-                : "text-t3 opacity-100",
-        )}
-      >
-        {autosaveStatus === "saved" ? Ic.check() : Ic.floppy()}
-        <span>
-          {autosaveStatus === "saving"
-            ? t("lore_saving")
-            : autosaveStatus === "saved"
-              ? t("lore_saved")
-              : autosaveStatus === "error"
-                ? t("retry")
-                : t("autosaving")}
-        </span>
-      </div>
-    </div>
-  );
+  const editorHeader = <LoreEntryEditorHeader isMobile={isMobile} isDirty={form.formState.isDirty}
+    savingState={savingState} title={tab === "lorebooks" ? activeEntry?.title || "" : ""} t={t}
+    onBack={() => { flushBeforeLeave(); setView("list"); setActiveEntryId(null); scriptPanel.setActiveScriptId(null); }} />;
 
   // ── Lorebook delete confirmation modal ──
   const confirmDeleteLorebookModal = confirmDeleteLorebook && (

@@ -35,6 +35,8 @@ import { CSS } from "@dnd-kit/utilities";
 import { cn } from "../../../lib/cn.js";
 import { TokenCounter } from "../../shared/TokenCounter.js";
 import { Toggle } from "../../shared/Toggle.js";
+import { Checkbox } from "../../shared/Checkbox.js";
+import type { BulkSelectionState } from "../../shared/use-bulk-selection.js";
 import { CustomTooltip } from "../../shared/Tooltip.js";
 import type { LoreEntryRecord } from "../../../api/types.js";
 import { useT, type TFunc } from "../../../i18n/context.js";
@@ -70,6 +72,8 @@ interface EntryCardVisualProps {
 	 *  sortOrder by index in the passed list, so it would collide with the
 	 *  hidden entries' preserved order). */
 	dragDisabled?: boolean;
+	selection?: BulkSelectionState;
+	selectionBusy?: boolean;
 }
 
 function EntryCardVisual({
@@ -87,6 +91,8 @@ function EntryCardVisual({
 	overlay = false,
 	onToggleEnabled,
 	dragDisabled = false,
+	selection,
+	selectionBusy = false,
 }: EntryCardVisualProps) {
 	return (
 		<div
@@ -132,6 +138,9 @@ function EntryCardVisual({
 			{/* Card content */}
 			<div className="min-w-0 flex-1 px-3.5 pt-3 pb-2.5">
 				<div className="flex items-center gap-2">
+					{selection && <Checkbox checked={selection.selectedIds.has(entry.id)} disabled={selectionBusy}
+						onChange={() => selection.toggle(entry.id)} aria-label={entry.title || t("lore_no_entries")}
+						onClick={(event) => event.stopPropagation()} />}
 					<span
 						className={cn(
 							"flex-1 truncate text-[calc(var(--ui-fs)-1px)] font-medium",
@@ -174,6 +183,7 @@ function EntryCardVisual({
 					>
 						<Toggle
 							checked={entry.enabled}
+							disabled={selectionBusy}
 							onChange={(v) => onToggleEnabled?.(entry.id, v)}
 						/>
 					</div>
@@ -221,6 +231,8 @@ function SortableEntryCard({
 	onClick,
 	onToggleEnabled,
 	dragDisabled = false,
+	selection,
+	selectionBusy,
 }: {
 	entry: LoreEntryRecord;
 	isActive: boolean;
@@ -229,6 +241,8 @@ function SortableEntryCard({
 	onClick: () => void;
 	onToggleEnabled?: (entryId: string, enabled: boolean) => void;
 	dragDisabled?: boolean;
+	selection?: BulkSelectionState;
+	selectionBusy?: boolean;
 }) {
 	const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
 		id: entry.id,
@@ -269,6 +283,8 @@ function SortableEntryCard({
 			onClick={onClick}
 			onToggleEnabled={onToggleEnabled}
 			dragDisabled={dragDisabled}
+			selection={selection}
+			selectionBusy={selectionBusy}
 			rootRef={handleRootRef}
 			style={style}
 			rootProps={!isMobile ? { ...attributes, ...listeners } : undefined}
@@ -292,6 +308,8 @@ interface LoreEntryListProps {
 	 *  Set while a list filter is active — reordering a filtered subset would
 	 *  corrupt global sortOrder (buildReorderUpdates is index-based). */
 	dndDisabled?: boolean;
+	selection?: BulkSelectionState;
+	selectionBusy?: boolean;
 }
 
 export function LoreEntryList({
@@ -303,6 +321,8 @@ export function LoreEntryList({
 	onReorder: commitReorder,
 	onToggleEnabled,
 	dndDisabled = false,
+	selection,
+	selectionBusy,
 }: LoreEntryListProps) {
 	const { tDynamic } = useT();
 	// Mechanics (sensors, active-drag id, optimistic/reconcile/rollback) live in
@@ -399,6 +419,8 @@ export function LoreEntryList({
 										onClick={() => onEntryClick(entry.id)}
 										onToggleEnabled={onToggleEnabled}
 										dragDisabled={dndDisabled}
+										selection={selection}
+										selectionBusy={selectionBusy}
 									/>
 								))}
 							</div>

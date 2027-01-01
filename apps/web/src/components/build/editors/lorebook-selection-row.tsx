@@ -12,6 +12,7 @@ import { Checkbox } from "../../shared/Checkbox.js";
 import { Toggle } from "../../shared/Toggle.js";
 import { LorebookBindingIndicator } from "./lorebook-binding-indicator.js";
 import type { LorebookBulkActions } from "./use-lorebook-bulk-actions.js";
+import { LoreBulkActionButtons } from "./lore-bulk-action-buttons.js";
 
 /**
  * Formats a lorebook's scope and current bindings so same-name global, entity,
@@ -152,12 +153,7 @@ export function LorebookBulkBar({ bulk, isMobile, t }: LorebookBulkBarProps) {
   const { selection, busy } = bulk;
   if (!selection.active) return null;
   const actionDisabled = busy || selection.selectedCount === 0;
-  const actionBtnCls = cn(
-    "inline-flex min-h-10 flex-1 items-center justify-center rounded-md border-0 bg-transparent px-2 py-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.3] transition-colors sm:min-h-[30px] @[50em]/selection-bar:flex-none @[50em]/selection-bar:whitespace-nowrap",
-    actionDisabled
-      ? "cursor-not-allowed text-t3"
-      : "cursor-pointer text-t2 hover:bg-s3 hover:text-t1",
-  );
+
 
   return (
     <BulkSelectionBar
@@ -173,26 +169,7 @@ export function LorebookBulkBar({ bulk, isMobile, t }: LorebookBulkBarProps) {
       compactLabel={isMobile}
       busy={busy}
       rowClassName={isMobile ? "pl-[25px] pr-3" : "pl-[37px] pr-6"}
-      actions={
-        <>
-          <button
-            type="button"
-            disabled={actionDisabled}
-            onClick={bulk.handleEnableSelected}
-            className={actionBtnCls}
-          >
-            {t("bulk_action_enable")}
-          </button>
-          <button
-            type="button"
-            disabled={actionDisabled}
-            onClick={bulk.handleDisableSelected}
-            className={actionBtnCls}
-          >
-            {t("bulk_action_disable")}
-          </button>
-        </>
-      }
+      actions={<LoreBulkActionButtons disabled={actionDisabled} onEnable={bulk.handleEnableSelected} onDisable={bulk.handleDisableSelected} t={t} />}
     />
   );
 }

@@ -8,6 +8,7 @@
  * On mobile — a context menu (⋮) instead of a button row.
  */
 import { useState, useEffect, useMemo } from "react";
+import { toast } from "sonner";
 import { ActionSheet } from "../../shared/ActionSheet.js";
 
 import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
@@ -22,7 +23,6 @@ import { SliderField } from "../../shared/SliderField.js";
 import { TokenCounter } from "../../shared/TokenCounter.js";
 import { NumberInput } from "../../shared/NumberInput.js";
 import { InlineRenameInput } from "../../shared/InlineRenameInput.js";
-import { listLoreEntries } from "../../../api/lorebook-api.js";
 import type { LorebookRecord, LoreEntryRecord, LorebookLinkRecord } from "../../../api/types.js";
 import { LoreEntryList } from "./LoreEntryList.js";
 import { ListSearchPanel } from "../../shared/ListSearchPanel.js";
@@ -32,6 +32,9 @@ import { LorebookActivationSettings } from "./lorebook-activation-settings.js";
 import { formatTokenCount, sumLoreEntryTokens } from "./lorebook-token-total.js";
 import type { TFunc } from "../../../i18n/locale-helpers.js";
 import { LorebookBindingIndicator } from "./lorebook-binding-indicator.js";
+import { useLoreEntryBulkActions } from "./lore-entry-bulk-actions.js";
+import { useLoreEntryFilter } from "./use-lore-entry-filter.js";
+import { useLoreEntryListData } from "./use-lore-entry-list-data.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -46,6 +49,11 @@ interface LorebookAccordionProps {
   editLbName: string;
   editLbScope: string;
   activeEntryId: string | null;
+  beforeBulkEntries?: (bookId: string) => Promise<{ ok: boolean; release: () => void }>;
+  reconcileBulkEntries?: (bookId: string, rows: LoreEntryRecord[]) => void;
+  reconciledEntries?: LoreEntryRecord[];
+  bulkEntriesBusy?: boolean;
+  onBulkEntriesBusyChange?: (bookId: string, busy: boolean) => void;
   isMobile: boolean;
   actionMenuOpen: boolean;
   onToggleActionMenu: () => void;
@@ -96,6 +104,11 @@ export function LorebookAccordion({
   editLbName,
   editLbScope,
   activeEntryId,
+  beforeBulkEntries,
+  reconcileBulkEntries,
+  reconciledEntries,
+  bulkEntriesBusy = false,
+  onBulkEntriesBusyChange,
   isMobile,
   actionMenuOpen,
   onToggleActionMenu,
@@ -119,78 +132,29 @@ export function LorebookAccordion({
   characters,
   personas,
 }: LorebookAccordionProps) {
-  // ── Entries: loaded up front (for the counter and token estimate in the header),
-  //    and remain available when expanded.
-  const [entries, setEntries] = useState<LoreEntryRecord[]>([]);
-
-  // ── In-accordion search: name/content text query + activation-key tag
-  //    filter. Owned here (not in the parent) because the accordion loads its
-  //    own entries and the filter is a local view concern. Reuses ListSearchPanel
-  //    (the sidebar character-search pattern); tag chips combine with AND.
-  const [searchQuery, setSearchQuery] = useState("");
-  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
-  // Secondary activation keys get their OWN combobox (a distinct input, not a
-  // merged pool) so users can target them specifically — primary and secondary
-  // are different activation surfaces in the lorebook model.
-  const [selectedSecondaryKeys, setSelectedSecondaryKeys] = useState<string[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    listLoreEntries(lorebook.id).then((data) => {
-      if (!cancelled) setEntries(data);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [lorebook.id]);
+  const { entries, setEntries, handleReorderEntries, handleToggleEntryEnabled } = useLoreEntryListData({ bookId: lorebook.id, reconciledEntries, onReorderEntries, onToggleEntryEnabled });
 
   // Total estimated tokens across all entries (by content) — the SUM of
   // per-entry cached counts (LC-5; derivation in lorebook-token-total.ts).
   const totalTokens = useMemo(() => sumLoreEntryTokens(entries), [entries]);
 
-  // Distinct activation keys across all entries — the tag pool for the
-  // search combobox. Sorted for stable dropdown order.
-  const availableKeys = useMemo(
-    () =>
-      Array.from(
-        new Set(entries.flatMap((e) => e.keys).filter((k): k is string => !!k)),
-      ).sort((a, b) => a.localeCompare(b)),
-    [entries],
-  );
+  const { searchQuery, setSearchQuery, selectedKeys, setSelectedKeys,
+    selectedSecondaryKeys, setSelectedSecondaryKeys, availableKeys, availableSecondaryKeys,
+    isFiltering, filteredEntries, searchOpen, setSearchOpen, activeFilterCount } = useLoreEntryFilter(entries);
 
-  // Same for secondary keys — a separate pool for the separate input.
-  const availableSecondaryKeys = useMemo(
-    () =>
-      Array.from(
-        new Set(entries.flatMap((e) => e.secondaryKeys).filter((k): k is string => !!k)),
-      ).sort((a, b) => a.localeCompare(b)),
-    [entries],
-  );
-
-  // Filtered view of entries for the expanded list. Text query matches title
-  // OR content (case-insensitive); primary key chips AND over entry.keys;
-  // secondary key chips AND over entry.secondaryKeys. The primary and secondary
-  // filters are independent (both must match). The header counter stays on the
-  // full `entries.length` (total), not the filtered count.
-  const isFiltering =
-    searchQuery.trim() !== "" ||
-    selectedKeys.length > 0 ||
-    selectedSecondaryKeys.length > 0;
-  const filteredEntries = useMemo(() => {
-    if (!isFiltering) return entries;
-    const q = searchQuery.trim().toLowerCase();
-    return entries.filter((e) => {
-      if (q && !`${e.title} ${e.content}`.toLowerCase().includes(q)) return false;
-      if (selectedKeys.length > 0 && !selectedKeys.every((k) => e.keys.includes(k)))
-        return false;
-      if (
-        selectedSecondaryKeys.length > 0 &&
-        !selectedSecondaryKeys.every((k) => e.secondaryKeys.includes(k))
-      )
-        return false;
-      return true;
-    });
-  }, [entries, isFiltering, searchQuery, selectedKeys, selectedSecondaryKeys]);
+  const bulk = useLoreEntryBulkActions({
+    bookId: lorebook.id,
+    bookName: lorebook.name,
+    filterKey: JSON.stringify([searchQuery, selectedKeys, selectedSecondaryKeys]),
+    entries: filteredEntries,
+    isMobile,
+    t,
+    externalBusy: bulkEntriesBusy,
+    onBusyChange: onBulkEntriesBusyChange ?? (() => {}),
+    beforeBulk: beforeBulkEntries ?? (async () => ({ ok: true, release: () => {} })),
+    reconcile: reconcileBulkEntries ?? (() => {}),
+    setEntries,
+  });
 
   // ── Advanced book settings (resweep step 6): min activations, depth max,
 //    max recursion steps, overflow alert. Collapsed by default, local state
@@ -264,35 +228,14 @@ export function LorebookAccordion({
     });
   };
 
-  // Search panel disclosure (owner request 2026-09-29): the panel is
-//    collapsed by default — the advanced-toggle pattern again. The badge on
-//    the toggle keeps an ACTIVE filter visible while collapsed (a filtered
-//    list with no visible reason is a trap).
-  const [searchOpen, setSearchOpen] = useState(false);
-  const activeFilterCount =
-    (searchQuery.trim() !== "" ? 1 : 0) + selectedKeys.length + selectedSecondaryKeys.length;
 
-  const handleReorderEntries = async (
-    updates: Array<{ id: string; sortOrder: number; position?: string }>
-  ) => {
-    const nextEntries = await onReorderEntries(updates);
-    setEntries(nextEntries);
+  const addEntry = () => {
+    if (bulk.busy) toast.info(t("bulk_failure_busy"));
+    else onAddEntry();
   };
-
-  // Toggle a single entry's enabled flag. Optimistically updates the local
-  // list so the switch flips immediately, then commits via the parent's
-  // updateLoreEntry call. On error we refetch to reconcile.
-  const handleToggleEntryEnabled = async (entryId: string, enabled: boolean) => {
-    const prev = entries;
-    setEntries((cur) => cur.map((e) => (e.id === entryId ? { ...e, enabled } : e)));
-    try {
-      const updated = await onToggleEntryEnabled(entryId, enabled);
-      setEntries((cur) => cur.map((e) => (e.id === entryId ? updated : e)));
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error("Failed to toggle lore entry enabled", error);
-      setEntries(prev);
-    }
+  const openEntry = (entryId: string) => {
+    if (bulk.busy) toast.info(t("bulk_failure_busy"));
+    else onEntryClick(entryId);
   };
 
   const showUnboundWarning = !editing && lorebook.scopeType === "entity" && linksLoaded && links.length === 0;
@@ -457,7 +400,7 @@ export function LorebookAccordion({
                   onClose={onToggleActionMenu}
                   title={lorebook.name}
                   items={[
-                    { icon: <Ic.plus />, label: t("lore_add_entry"), action: onAddEntry },
+                    { icon: <Ic.plus />, label: t("lore_add_entry"), action: addEntry },
                     { icon: <span>⧉</span>, label: t("lore_duplicate"), action: onDuplicate },
                     { icon: <Ic.download />, label: t("lore_export_st"), action: onExport },
                     { icon: <Ic.edit />, label: t("edit"), action: onStartEdit },
@@ -473,7 +416,7 @@ export function LorebookAccordion({
                     className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-t3 transition-all hover:bg-s2 hover:text-t1"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onAddEntry();
+                      addEntry();
                     }}
                   >
                     <Ic.plus />
@@ -805,20 +748,24 @@ export function LorebookAccordion({
               secondaryTagInputPlaceholder={t("lore_search_secondary_keys_placeholder")}
             />
           </AnimatedDisclosure>
+          {bulk.busy && <p role="status" className="text-[calc(var(--ui-fs)-2px)] text-t3">{t("bulk_failure_busy")}</p>}
+          {bulk.ui}
           <LoreEntryList
             entries={filteredEntries}
             activeEntryId={activeEntryId}
             isMobile={isMobile}
             t={t}
-            onEntryClick={onEntryClick}
+            onEntryClick={openEntry}
             onReorder={handleReorderEntries}
             onToggleEnabled={handleToggleEntryEnabled}
-            dndDisabled={isFiltering}
+            dndDisabled={isFiltering || bulk.selection.active}
+            selection={bulk.selection.active ? bulk.selection : undefined}
+            selectionBusy={bulk.busy}
           />
 
           {/* Add entry button */}
           <AddButton
-            onClick={onAddEntry}
+            onClick={addEntry}
             className="justify-center"
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8}>
