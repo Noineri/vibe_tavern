@@ -300,4 +300,14 @@ describe("LoreEntryEditor (RHF field binding)", () => {
     expect(form.getValues("keys")).toEqual([]);
     expect(form.getValues("caseFormsKeys")).toEqual([]);
   });
+
+  it("role segmented control exposes all three shared options and binds to the form", async () => {
+    const { form, getByText } = renderEditor(makeEntry({ role: "system" }));
+    fireEvent.click(getByText(/lore_advanced_settings/));
+    await clickSegment(getByText, "lore_role_label", "lore_role_user");
+    expect(form.getValues("role")).toBe("user");
+    expect(form.formState.isDirty).toBe(true);
+    await clickSegment(getByText, "lore_role_label", "lore_role_assistant");
+    expect(form.getValues("role")).toBe("assistant");
+  });
 });

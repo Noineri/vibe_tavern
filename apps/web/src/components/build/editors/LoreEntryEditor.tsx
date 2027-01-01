@@ -47,6 +47,7 @@ import { deleteLoreEntry } from "../../../api/lorebook-api.js";
 import { LoreKeysAiPill } from "./lore-keys-ai-pill.js";
 import { ActivationTestPanel } from "./activation-test-panel.js";
 import { CharacterFilterPicker } from "./character-filter-picker.js";
+import { getLoreEntryRoleOptions } from "./lore-entry-role-options.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -368,11 +369,7 @@ export function LoreEntryEditor({
                     {(field) => (
                       <SegmentedControl
                         value={field.value}
-                        options={[
-                          { value: "system", label: t("lore_role_system") },
-                          { value: "user", label: t("lore_role_user") },
-                          { value: "assistant", label: t("lore_role_assistant") },
-                        ]}
+                        options={getLoreEntryRoleOptions(t)}
                         onChange={field.onChange}
                         compact
                       />

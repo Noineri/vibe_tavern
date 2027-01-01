@@ -47,6 +47,7 @@ import {
 	buildReorderUpdates,
 	flatOrderBySection,
 } from "./lore-entry-reorder.js";
+import { getLoreEntryRoleLabel } from "./lore-entry-role-options.js";
 
 // ── Entry Card (presentational, drag-agnostic) ──────────────────────────
 
@@ -209,11 +210,26 @@ function EntryCardVisual({
 							{entry.content}
 						</div>
 					)}
-					{entry.content && (
-						<TokenCounter
-							text={entry.content}
-							className="mt-1 flex justify-end font-ui text-[calc(var(--ui-fs)-3px)] tabular-nums text-t3/50"
-						/>
+					{(selection || entry.content) && (
+						<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+							{selection && (
+								<span
+									data-testid="lore-entry-role"
+									className="mr-auto font-ui text-[calc(var(--ui-fs)-3px)] text-t2"
+								>
+									{t("lore_role_label")} · {getLoreEntryRoleLabel(entry.role, t)}
+								</span>
+							)}
+							{entry.content && (
+								<TokenCounter
+									text={entry.content}
+									className={cn(
+										"font-ui text-[calc(var(--ui-fs)-3px)] tabular-nums text-t3/50",
+										!selection && "ml-auto",
+									)}
+								/>
+							)}
+						</div>
 					)}
 				</div>
 			</div>

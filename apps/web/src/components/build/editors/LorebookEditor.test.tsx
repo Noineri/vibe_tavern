@@ -944,6 +944,7 @@ describe("LorebookEditor — bulk book actions (BC-23)", () => {
     const toolbar = utils.getByRole("group", { name: "lorebooks_card_title" });
     expect(toolbar.textContent).toContain("bulk_action_enable");
     expect(toolbar.textContent).toContain("bulk_action_disable");
+    expect(utils.queryByRole("button", { name: "bulk_action_change_role" })).toBeNull();
     expect(toolbar.textContent).not.toContain("role");
 
     // Same-name books have distinct accessible names reflecting scope and bindings.

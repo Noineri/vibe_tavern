@@ -760,7 +760,7 @@ export function LorebookAccordion({
             onToggleEnabled={handleToggleEntryEnabled}
             dndDisabled={isFiltering || bulk.selection.active}
             selection={bulk.selection.active ? bulk.selection : undefined}
-            selectionBusy={bulk.busy}
+            selectionBusy={bulk.busy || bulk.roleEditorOpen}
           />
 
           {/* Add entry button */}
